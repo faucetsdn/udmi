@@ -62,16 +62,19 @@ cleanup() {
     docker cp udmis:/tmp/udmis.log "$UDMI_ROOT/out/bridgehead_udmis.log" 2>/dev/null || true
     docker cp udmis:/tmp/tomcat.log "$UDMI_ROOT/out/bridgehead_tomcat.log" 2>/dev/null || true
     docker logs validator > "$UDMI_ROOT/out/bridgehead_validator.log" 2>&1 || true
+    docker logs proxy > "$UDMI_ROOT/out/bridgehead_proxy.log" 2>&1 || true
     docker logs pubber > "$UDMI_ROOT/out/bridgehead_pubber.log" 2>&1 || true
+    docker logs pubber_jwt > "$UDMI_ROOT/out/bridgehead_pubber_jwt.log" 2>&1 || true
     cp out/registrar_output.txt "$UDMI_ROOT/out/bridgehead_registrar.log" 2>/dev/null || true
     cp out/sequencer_output.txt "$UDMI_ROOT/out/bridgehead_sequencer.log" 2>/dev/null || true
+    cp out/sequencer_jwt_output.txt "$UDMI_ROOT/out/bridgehead_sequencer_jwt.log" 2>/dev/null || true
     
     if [ -f "$SITE_MODEL_PATH/devices/AHU-1/out/exceptions.txt" ]; then
         cp "$SITE_MODEL_PATH/devices/AHU-1/out/exceptions.txt" "$UDMI_ROOT/out/bridgehead_ahu1_exceptions.txt" 2>/dev/null || true
     fi
     
-    echo "Stopping Pubber container..."
-    docker stop pubber || true
+    echo "Stopping Pubber containers..."
+    docker stop pubber pubber_jwt 2>/dev/null || true
     
     echo "Fixing permissions..."
     docker exec validator chown -RH $(id -u):$(id -g) /root/site_model/ 2>/dev/null || true
@@ -97,10 +100,14 @@ docker network rm $(docker network ls -q) 2>/dev/null || true
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || { echo "ERROR: bridgehead/var still exists after stop_bridgehead --clean"; exit 1; }
 rm -rf "$SITE_MODEL_PATH" 2>/dev/null || true
 
-# Verify CLI fail-fast validation for version pinning and warm reset
+# Verify CLI fail-fast validation for version pinning, warm reset, and setup_device
 ! "$UDMI_ROOT/bin/start_bridgehead" --local --version latest "$SITE_MODEL_PATH" >/dev/null 2>&1 || { echo "ERROR: --local --version should fail"; exit 1; }
 ! "$UDMI_ROOT/bin/start_bridgehead" --version >/dev/null 2>&1 || { echo "ERROR: missing --version arg should fail"; exit 1; }
 ! "$UDMI_ROOT/bridgehead/bin/reset" unexpected_arg >/dev/null 2>&1 || { echo "ERROR: reset with extra arg should fail"; exit 1; }
+! "$UDMI_ROOT/bridgehead/bin/setup_device" --auth invalid GAT-123 >/dev/null 2>&1 || { echo "ERROR: invalid --auth mode should fail"; exit 1; }
+
+echo "Running Bridgehead JWT proxy unit and TLS integration tests..."
+"$UDMI_ROOT/udmis/gradlew" --no-daemon -p "$BRIDGEHEAD_DIR/proxy" check
 
 mkdir -p out
 
@@ -167,8 +174,8 @@ touch "$SITE_MODEL_PATH/out/stale_marker.txt"
 [ -f "$SITE_MODEL_PATH/reflector/ca.crt" ] || { echo "ERROR: bridgehead/bin/reset removed reflector CA certificate"; exit 1; }
 echo "Warm reset (bridgehead/bin/reset) completed."
 sleep 15
-"$UDMI_ROOT/bridgehead/bin/setup_device" GAT-123
-echo "Step 1: Device setup (bridgehead/bin/setup_device) completed."
+"$UDMI_ROOT/bridgehead/bin/setup_device" --auth basic GAT-123
+echo "Step 1: Device setup (bridgehead/bin/setup_device --auth basic) completed."
 
 # 2. Start Pubber container
 docker rm -f pubber 2>/dev/null || true
@@ -226,11 +233,53 @@ grep -q "Found 0 test failures, exit code 0" out/sequencer_output.txt || failed=
 [ -O "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" ] || failed=1
 [ -s "$SITE_MODEL_PATH/devices/GAT-123/ec_private.crt" ] || failed=1
 [ -O "$SITE_MODEL_PATH/devices/GAT-123/ec_private.crt" ] || failed=1
-jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and .client_id == "/r/ZZ-TRI-FECTA/d/GAT-123" and .topic_prefix == "/r/ZZ-TRI-FECTA/d/GAT-123" and (.auth_provider.basic.password | length == 8)' "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" >/dev/null || failed=1
+jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8884 and .client_id == "/r/ZZ-TRI-FECTA/d/GAT-123" and .topic_prefix == "/r/ZZ-TRI-FECTA/d/GAT-123" and (.auth_provider.basic.password | length == 8)' "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" >/dev/null || failed=1
 [ -s "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
 [ -s "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
+
+# 7. End-to-end 1-way TLS + RS256 JWT verification via Bridgehead proxy (:8883 -> mosquitto:8983)
+echo "Step 7: Verifying default JWT onboarding and E2E Pubber/Sequencer via proxy:8883..."
+"$UDMI_ROOT/bridgehead/bin/setup_device" AHU-1 || failed=1
+[ -s "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" ] || failed=1
+[ -O "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" ] || failed=1
+jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and (.client_id | test("^projects/.+/locations/.+/registries/ZZ-TRI-FECTA/devices/AHU-1$")) and (.auth_provider.jwt.audience | length > 0)' "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" >/dev/null || failed=1
+
+JWT_PROJECT=$(jq -r '.auth_provider.jwt.audience' "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json")
+jq -n \
+    --arg project "$JWT_PROJECT" \
+    --slurpfile ep "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" \
+    '{
+      sitePath: "site_model/",
+      deviceId: "AHU-1",
+      registryId: "ZZ-TRI-FECTA",
+      iotProject: $project,
+      serialNo: "852650",
+      endpoint: ($ep[0] | .hostname = "proxy")
+    }' > "$SITE_MODEL_PATH/out/pubber_jwt_config.json"
+
+docker rm -f pubber_jwt 2>/dev/null || true
+docker run -d --rm --name pubber_jwt --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
+docker exec -d pubber_jwt /bin/bash -c "bin/pubber site_model/out/pubber_jwt_config.json"
+sleep 15
+
+"$UDMI_ROOT/bridgehead/bin/sequencer" AHU-1 system_last_update > out/sequencer_jwt_output.txt 2>&1 || failed=1
+echo "Verifying JWT sequencer output..."
+cat out/sequencer_jwt_output.txt
+grep -q "RESULT pass system system_last_update" out/sequencer_jwt_output.txt || failed=1
+grep -q "Found 0 test failures, exit code 0" out/sequencer_jwt_output.txt || failed=1
+docker logs proxy 2>&1 | grep -q "devices/AHU-1: JWT authentication succeeded" || failed=1
+docker stop pubber_jwt 2>/dev/null || true
+
+# 8. Verify default JWT setup_device succeeds on public-key-only hardware DUT without overwriting rsa_public.pem
+echo "Step 8: Verifying JWT setup_device on public-key-only device..."
+AHU_PUB_SHA=$(sha256sum "$SITE_MODEL_PATH/devices/AHU-1/rsa_public.pem" | awk '{print $1}')
+rm -f "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pkcs8" "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pem" "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.crt"
+"$UDMI_ROOT/bridgehead/bin/setup_device" AHU-1 || failed=1
+[ "$(sha256sum "$SITE_MODEL_PATH/devices/AHU-1/rsa_public.pem" | awk '{print $1}')" = "$AHU_PUB_SHA" ] || failed=1
+[ ! -e "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pkcs8" ] || failed=1
+[ ! -e "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.crt" ] || failed=1
 
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"

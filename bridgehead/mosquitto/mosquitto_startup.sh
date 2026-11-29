@@ -25,6 +25,7 @@ mkdir -p $CERT_DIR
 if [[ -n "$HOST_IP" ]]; then
     sed -i -e "s|IP:127.0.0.1,|IP:127.0.0.1, IP:${HOST_IP},|" bin/keygen
 fi
+sed -i -e "s|DNS:udmis|DNS:udmis, DNS:proxy|" bin/keygen
 
 bin/setup_ca $site_model mosquitto  
 bin/start_mosquitto

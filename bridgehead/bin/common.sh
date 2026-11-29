@@ -4,7 +4,7 @@
 
 require_bridgehead_ready() {
     local container
-    for container in mosquitto udmis validator; do
+    for container in mosquitto proxy udmis validator; do
         if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || true)" != "true" ]]; then
             fail "Container '$container' is not running. Start Bridgehead first with: bin/start_bridgehead [site_model_path]"
         fi

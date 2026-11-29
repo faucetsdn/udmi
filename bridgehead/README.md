@@ -1,7 +1,8 @@
 # Core UDMI Services Environment Set Up
 
 This guide provides instructions for deploying the core UDMI services bundle. This bundle includes:
-- Mosquitto broker
+- MQTT JWT ingress proxy (`proxy`, host port `8883`: 1-way Server TLS + RS256/ES256 JWT)
+- Mosquitto broker (`mosquitto`, host port `8884`: mTLS + basic auth)
 - etcd server 
 - udmis service 
 - validator service (includes registrar tool)
@@ -83,6 +84,7 @@ If you prefer to configure `.env` or build and run containers manually:
 6. **Confirm all containers are running:** Run `docker ps` in the terminal, you should see the following containers in any order:
    - validator
    - udmis
+   - proxy
    - mosquitto
    - etcd
    - grafana
@@ -180,11 +182,17 @@ bridgehead/bin/sequencer GAT-123 system_last_update
 
 #### Optional: Onboarding / Refreshing a Device (`bridgehead/bin/setup_device`)
 
-If onboarding an unconfigured physical device (or refreshing device registration after editing `metadata.json` while Bridgehead is running), run:
+If onboarding a physical device (or refreshing device registration after editing `metadata.json` while Bridgehead is running), run:
 ```bash
+# Default: 1-way Server TLS + RS256/ES256 JWT via proxy (port 8883)
+# Works for both hardware-only public-key DUTs and generated-key devices:
 bridgehead/bin/setup_device AHU-1
+
+# Alternative: mTLS + basic auth directly to Mosquitto (port 8884):
+bridgehead/bin/setup_device --auth basic GAT-123
 ```
-This generates any missing keypair (from `cloud.auth_type` in `metadata.json` when no keys exist) and CA-signed client certificate, registers the device via `registrar` in `etcd` and Mosquitto, writes `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the 4 host files (`endpoint.json`, `reflector/ca.crt`, `*_private.crt`, `*_private.pem`) to copy onto the device.
+- **`--auth jwt` (default, port `8883`):** Preserves existing hardware `*_public.pem`/`*_cert.pem` files without requiring a local private key or client certificate (auto-generates keys from `cloud.auth_type` only if no keys exist), registers the device via `registrar`, writes a JWT `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the CA cert (`reflector/ca.crt`), client ID, and JWT audience.
+- **`--auth basic` (port `8884`):** Generates any missing keypair and CA-signed client certificate, registers the device via `registrar`, writes a basic-auth `endpoint.json`, and prints the 4 host files (`endpoint.json`, `reflector/ca.crt`, `*_private.crt`, `*_private.pem`).
 
 #### Optional: Fast Warm Reset Between Runs (`bridgehead/bin/reset`)
 

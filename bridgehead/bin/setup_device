@@ -7,16 +7,19 @@ INVOCATION_DIR="$PWD"
 source "$UDMI_ROOT/etc/shell_common.sh"
 source "$SCRIPT_DIR/common.sh"
 
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    echo "Usage: bridgehead/bin/$(basename "$0") <DEVICE_ID>"
+usage_msg() {
+    echo "Usage: bridgehead/bin/$(basename "$0") [--auth jwt|basic] <DEVICE_ID>"
     echo ""
-    echo "Onboards or refreshes a device for UDMI Bridgehead by generating its"
-    echo "keypair (from cloud.auth_type in metadata.json when no keys exist) and"
-    echo "CA-signed client certificate (if missing), registering it via registrar"
-    echo "in etcd and Mosquitto, writing site_model/out/devices/<DEVICE_ID>/endpoint.json,"
-    echo "and printing the host file paths to copy onto the device."
+    echo "Onboards or refreshes a device for UDMI Bridgehead:"
+    echo "  --auth jwt (default)  1-way Server TLS + RS256/ES256 JWT via proxy (port 8883)."
+    echo "                        Preserves hardware-only *_public.pem/*_cert.pem keys without"
+    echo "                        requiring a local private key or client certificate."
+    echo "  --auth basic          mTLS + basic username/password directly to Mosquitto (port 8884)."
+    echo "                        Generates missing keypair/client cert, registers via registrar,"
+    echo "                        and writes endpoint.json with 8-char SHA-256 key password."
     echo ""
     echo "Arguments:"
+    echo "  --auth <jwt|basic>      Authentication mode (default: jwt)."
     echo "  <DEVICE_ID>             Target device ID defined under site_model/devices/."
     echo "  -h, --help              Show this help message and exit."
     echo ""
@@ -25,20 +28,42 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "  SITE_MODEL_PATH         Override host site model path (default: active validator container mount)."
     echo ""
     echo "Examples:"
-    echo "  bridgehead/bin/$(basename "$0") AHU-1"
-    echo "  bridgehead/bin/$(basename "$0") GAT-123"
-    exit 0
-fi
+    echo "  bridgehead/bin/$(basename "$0") DDC-10"
+    echo "  bridgehead/bin/$(basename "$0") --auth jwt AHU-1"
+    echo "  bridgehead/bin/$(basename "$0") --auth basic GAT-123"
+}
 
-if [[ $# -ne 1 ]]; then
-    fail "Expected exactly one <DEVICE_ID> argument. Run 'bridgehead/bin/$(basename "$0") --help' for usage."
-fi
+AUTH_MODE="jwt"
+DEVICE_ID=""
 
-if [[ "$1" == -* ]]; then
-    fail "Unknown option '$1'. Run 'bridgehead/bin/$(basename "$0") --help' for usage."
-fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage_msg
+            exit 0
+            ;;
+        --auth)
+            [[ $# -ge 2 ]] || fail "--auth requires a value ('jwt' or 'basic')."
+            AUTH_MODE="$2"
+            shift 2
+            ;;
+        -*)
+            fail "Unknown option '$1'. Run 'bridgehead/bin/$(basename "$0") --help' for usage."
+            ;;
+        *)
+            [[ -z "$DEVICE_ID" ]] || fail "Expected exactly one <DEVICE_ID> argument. Run 'bridgehead/bin/$(basename "$0") --help' for usage."
+            DEVICE_ID="$1"
+            shift
+            ;;
+    esac
+done
 
-DEVICE_ID="$1"
+case "$AUTH_MODE" in
+    jwt|basic) ;;
+    *) fail "Unsupported --auth mode '$AUTH_MODE' (expected 'jwt' or 'basic')." ;;
+esac
+
+[[ -n "$DEVICE_ID" ]] || fail "Expected exactly one <DEVICE_ID> argument. Run 'bridgehead/bin/$(basename "$0") --help' for usage."
 
 require_bridgehead_ready
 resolve_bridgehead_device "$DEVICE_ID"
@@ -58,6 +83,90 @@ fi
 [[ -n "${HOST_IP:-}" ]] || fail "HOST_IP is not set in environment or '$UDMI_ROOT/bridgehead/.env'."
 
 TARGET_DIR="$SITE_MODEL_PATH/devices/$TARGET_ID"
+TARGET_METADATA="$TARGET_DIR/metadata.json"
+
+generate_missing_keypair() {
+    [[ -f "$TARGET_METADATA" ]] || fail "No device keys found and metadata file '$TARGET_METADATA' does not exist."
+    local auth_type
+    auth_type=$(docker exec -i validator jq -r '.cloud.auth_type // empty' < "$TARGET_METADATA")
+    case "$auth_type" in
+        RS256|RS256_X509|ES256|ES256_X509)
+            echo "=== Generating $auth_type keypair for '$TARGET_ID' ==="
+            docker exec validator bin/keygen "$auth_type" "site_model/devices/$TARGET_ID"
+            fix_bridgehead_permissions
+            ;;
+        *)
+            fail "No device keys found in '$TARGET_DIR' and cloud.auth_type ('$auth_type') in '$TARGET_METADATA' is missing or unsupported (expected RS256, RS256_X509, ES256, or ES256_X509)."
+            ;;
+    esac
+}
+
+register_device() {
+    echo "=== Registering device '$DEVICE_ID' in Bridgehead ==="
+    if [[ "$TARGET_ID" != "$DEVICE_ID" ]]; then
+        docker exec validator bin/registrar site_model/ //mqtt/mosquitto "$TARGET_ID" "$DEVICE_ID"
+    else
+        docker exec validator bin/registrar site_model/ //mqtt/mosquitto "$DEVICE_ID"
+    fi
+    fix_bridgehead_permissions
+}
+
+ENDPOINT_OUT="$SITE_MODEL_PATH/out/devices/$DEVICE_ID/endpoint.json"
+mkdir -p "$(dirname "$ENDPOINT_OUT")"
+
+if [[ "$AUTH_MODE" == "jwt" ]]; then
+    CLOUD_REGION=$(docker exec -i validator jq -r '.cloud_region // empty' < "$SITE_CONFIG")
+    [[ -n "$CLOUD_REGION" ]] || fail "cloud_region not defined in '$SITE_CONFIG'."
+    PROJECT_ID=$(docker exec -i validator jq -r '.project_id // "bridgehead"' < "$SITE_CONFIG")
+
+    HAS_PUBLIC_KEY=false
+    for pub in "$TARGET_DIR"/*_public.pem "$TARGET_DIR"/*_cert.pem; do
+        if [[ -f "$pub" ]]; then
+            HAS_PUBLIC_KEY=true
+            break
+        fi
+    done
+
+    if [[ "$HAS_PUBLIC_KEY" != "true" ]]; then
+        for existing in "$TARGET_DIR"/*_private.pkcs8 "$TARGET_DIR"/*_private.pem "$TARGET_DIR"/*_private.crt; do
+            if [[ -f "$existing" ]]; then
+                fail "Existing private key/cert '$existing' found without a *_public.pem or *_cert.pem in '$TARGET_DIR'. Refusing to overwrite existing device keys."
+            fi
+        done
+        generate_missing_keypair
+    fi
+
+    register_device
+
+    CLIENT_ID="projects/${PROJECT_ID}/locations/${CLOUD_REGION}/registries/${REGISTRY_ID}/devices/${TARGET_ID}"
+    docker exec validator jq -n \
+        --arg hostname "$HOST_IP" \
+        --arg client_id "$CLIENT_ID" \
+        --arg audience "$PROJECT_ID" \
+        '{
+          protocol: "mqtt",
+          transport: "ssl",
+          hostname: $hostname,
+          port: 8883,
+          client_id: $client_id,
+          auth_provider: {
+            jwt: {
+              audience: $audience
+            }
+          }
+        }' > "$ENDPOINT_OUT"
+
+    echo ""
+    echo "=== Device Endpoint Bundle (JWT / 1-Way TLS) ==="
+    echo "  endpoint.json : $ENDPOINT_OUT"
+    echo "  CA cert       : $CA_FILE"
+    echo "  Client ID     : $CLIENT_ID"
+    echo "  JWT audience  : $PROJECT_ID"
+    echo "=== Endpoint configured for device '$DEVICE_ID' on Bridgehead JWT proxy ($HOST_IP:8883) ==="
+    exit 0
+fi
+
+# --auth basic (mTLS + basic auth on host port 8884)
 KEY_PREFIX=""
 for prefix in rsa ec es; do
     if [[ -f "$TARGET_DIR/${prefix}_private.pkcs8" ]]; then
@@ -72,20 +181,7 @@ if [[ -z "$KEY_PREFIX" ]]; then
             fail "Existing key/cert file '$existing' found without a matching *_private.pkcs8 in '$TARGET_DIR'. Refusing to overwrite existing device keys or leave a mismatched certificate."
         fi
     done
-
-    TARGET_METADATA="$TARGET_DIR/metadata.json"
-    [[ -f "$TARGET_METADATA" ]] || fail "No device keys found and metadata file '$TARGET_METADATA' does not exist."
-    AUTH_TYPE=$(docker exec -i validator jq -r '.cloud.auth_type // empty' < "$TARGET_METADATA")
-    case "$AUTH_TYPE" in
-        RS256|RS256_X509|ES256|ES256_X509)
-            echo "=== Generating $AUTH_TYPE keypair for '$TARGET_ID' ==="
-            docker exec validator bin/keygen "$AUTH_TYPE" "site_model/devices/$TARGET_ID"
-            fix_bridgehead_permissions
-            ;;
-        *)
-            fail "No device keys found in '$TARGET_DIR' and cloud.auth_type ('$AUTH_TYPE') in '$TARGET_METADATA' is missing or unsupported (expected RS256, RS256_X509, ES256, or ES256_X509)."
-            ;;
-    esac
+    generate_missing_keypair
 
     for prefix in rsa ec es; do
         if [[ -f "$TARGET_DIR/${prefix}_private.pkcs8" ]]; then
@@ -108,21 +204,13 @@ if [[ ! -f "$CRT_FILE" ]]; then
     [[ -f "$CRT_FILE" ]] || fail "Failed to generate client certificate '$CRT_FILE'."
 fi
 
-echo "=== Registering device '$DEVICE_ID' in Bridgehead ==="
-if [[ "$TARGET_ID" != "$DEVICE_ID" ]]; then
-    docker exec validator bin/registrar site_model/ //mqtt/mosquitto "$TARGET_ID" "$DEVICE_ID"
-else
-    docker exec validator bin/registrar site_model/ //mqtt/mosquitto "$DEVICE_ID"
-fi
-fix_bridgehead_permissions
+register_device
 
 HASH_PASS=$(docker exec -i validator sha256sum < "$PKCS8_FILE")
 CLIENT_PASS="${HASH_PASS:0:8}"
 CLIENT_ID="/r/${REGISTRY_ID}/d/${TARGET_ID}"
 TOPIC_PREFIX="/r/${REGISTRY_ID}/d/${DEVICE_ID}"
 
-ENDPOINT_OUT="$SITE_MODEL_PATH/out/devices/$DEVICE_ID/endpoint.json"
-mkdir -p "$(dirname "$ENDPOINT_OUT")"
 docker exec validator jq -n \
     --arg hostname "$HOST_IP" \
     --arg client_id "$CLIENT_ID" \
@@ -132,7 +220,7 @@ docker exec validator jq -n \
       protocol: "mqtt",
       transport: "ssl",
       hostname: $hostname,
-      port: 8883,
+      port: 8884,
       client_id: $client_id,
       topic_prefix: $topic_prefix,
       auth_provider: {
@@ -144,9 +232,9 @@ docker exec validator jq -n \
     }' > "$ENDPOINT_OUT"
 
 echo ""
-echo "=== Device Endpoint Bundle (Host Paths) ==="
+echo "=== Device Endpoint Bundle (mTLS + Basic Auth) ==="
 echo "  endpoint.json : $ENDPOINT_OUT"
 echo "  CA cert       : $CA_FILE"
 echo "  Client cert   : $CRT_FILE"
 echo "  Client key    : $PEM_FILE"
-echo "=== Endpoint configured for device '$DEVICE_ID' on Bridgehead ($HOST_IP:8883) ==="
+echo "=== Endpoint configured for device '$DEVICE_ID' on Bridgehead Mosquitto ($HOST_IP:8884) ==="
