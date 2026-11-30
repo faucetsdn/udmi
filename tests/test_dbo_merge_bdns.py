@@ -138,33 +138,18 @@ class DboMergeBdnsDeviceIdTest(unittest.TestCase):
       )
       self.assertNotIn("system", vav1)
 
-  def test_idempotent_remerge_preserves_guid_and_legacy_ext_id(self):
+  def test_idempotent_remerge_preserves_guid_assigned_ids(self):
     with tempfile.TemporaryDirectory() as tmp:
       tmp_path = Path(tmp)
       site_dir = tmp_path / "site_model"
-      self._write_device(
-          site_dir,
-          "PMP-9",
-          {
-              "timestamp": "2026-01-01T00:00:00Z",
-              "version": "1.5.3",
-              "externals": {"dbo": {"ext_id": "guid-legacy"}},
-          },
-      )
       first_config = {
           "guid-b": {
               "code": "ZZ-TRI-FECTA:ASHP:HP 2-1B",
               "type": "HVAC/ASHP_SS",
           },
-          "guid-legacy": {
-              "code": "ZZ-TRI-FECTA:PMP:PCHWP_1",
-              "type": "HVAC/PMP_SS",
-          },
       }
       self._merge(tmp_path, site_dir, first_config)
       self.assertTrue((site_dir / "devices" / "ASHP-1").is_dir())
-      self.assertTrue((site_dir / "devices" / "PMP-9").is_dir())
-      self.assertFalse((site_dir / "devices" / "PMP-1").exists())
 
       # Adding an entity that sorts earlier must not rename guid-b from ASHP-1
       second_config = {

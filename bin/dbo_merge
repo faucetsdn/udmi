@@ -89,10 +89,6 @@ def _scan_existing_devices(devices_dir: Path):
       continue
     system = metadata.get("system")
     guid = system.get("guid") if isinstance(system, dict) else None
-    if not (isinstance(guid, str) and guid):
-      externals = metadata.get("externals")
-      dbo = externals.get("dbo") if isinstance(externals, dict) else None
-      guid = dbo.get("ext_id") if isinstance(dbo, dict) else None
     if isinstance(guid, str) and guid:
       guid_to_existing_id.setdefault(guid, dev_id)
       existing_id_to_guid[dev_id] = guid
