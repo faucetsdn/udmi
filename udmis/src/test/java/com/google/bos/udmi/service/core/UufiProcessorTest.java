@@ -1362,6 +1362,246 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertEquals(Level.ERROR.value(), nullHsCtrl.control.status.level);
   }
 
+  /**
+   * Test that PubSub UUFI Success Acks, Control Progress/Error replies, and BundleException
+   * error replies preserve providerId, subSetKey, and deviceGuid from the originating request.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void replyEnvelopePreservesProviderIdAndSubSetKeyOnPubSubTest() {
+    terminateAndWait();
+    UdmiServicePod.resetForTest();
+    super.resetAfter();
+
+    final String psRecv = "ps_meta_in";
+    final String psSend = "ps_meta_target";
+    final String sideQueue = "ps_meta_out";
+
+    EndpointConfiguration config = new EndpointConfiguration();
+    config.name = "uufi";
+    config.protocol = Protocol.LOCAL;
+    config.hostname = TEST_NAMESPACE;
+    config.recv_id = psRecv;
+    config.send_id = psSend;
+    config.side_id = sideQueue;
+
+    UufiProcessor psProcessor = new UufiProcessor(config);
+    psProcessor.setPubSubProtocolForTest(true);
+    UdmiServicePod.putComponent(ProcessorBase.IOT_ACCESS_COMPONENT, () -> provider);
+    psProcessor.activate();
+
+    EndpointConfiguration inPeerConfig = new EndpointConfiguration();
+    inPeerConfig.protocol = Protocol.LOCAL;
+    inPeerConfig.hostname = TEST_NAMESPACE;
+    inPeerConfig.send_id = psRecv;
+    final MessageDispatcherImpl inPeer = new MessageDispatcherImpl(inPeerConfig);
+
+    EndpointConfiguration sidePeerConfig = new EndpointConfiguration();
+    sidePeerConfig.protocol = Protocol.LOCAL;
+    sidePeerConfig.hostname = TEST_NAMESPACE;
+    sidePeerConfig.recv_id = sideQueue;
+    MessageDispatcherImpl sidePeer = new MessageDispatcherImpl(sidePeerConfig);
+    List<Entry<Envelope, Object>> sideMessages =
+        Collections.synchronizedList(new ArrayList<>());
+    sidePeer.registerHandler(Object.class, msg -> {
+      Envelope env = sidePeer.getContinuation(msg).getEnvelope();
+      sideMessages.add(new SimpleEntry<>(env, msg));
+    });
+    sidePeer.activate();
+
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+      return munger.apply(new SimpleEntry<>(0L, "{}"));
+    });
+
+    // 1. Device-scoped CONFIG write carrying subSetKey -> Success Ack preserves subSetKey
+    Envelope cfgEnv = new Envelope();
+    cfgEnv.subType = SubType.CONFIG;
+    cfgEnv.subFolder = SubFolder.POINTSET;
+    cfgEnv.deviceRegistryId = "reg-1";
+    cfgEnv.deviceId = "dev-1";
+    cfgEnv.subSetKey = "zone_temp";
+    cfgEnv.source = "pubsub+app";
+    cfgEnv.principal = "app@";
+    cfgEnv.transactionId = "UUFI:ps-subset-ack";
+    inPeer.publish(new Bundle(cfgEnv, Map.of("points", Map.of("zone_temp", Map.of()))));
+
+    // 2. Provider-scoped request (deviceId == null, providerId + subSetKey) -> Control Error reply
+    Envelope providerReq = new Envelope();
+    providerReq.subType = SubType.CONFIG;
+    providerReq.subFolder = SubFolder.DISCOVERY;
+    providerReq.deviceRegistryId = "reg-1";
+    providerReq.providerId = "zanzara";
+    providerReq.subSetKey = "model";
+    providerReq.source = "pubsub+app";
+    providerReq.principal = "app@";
+    providerReq.transactionId = "UUFI:ps-provider-err";
+    inPeer.publish(new Bundle(providerReq, Map.of("families", Map.of("iot", Map.of()))));
+
+    // 3. Interim Control Progress reply for provider-scoped request
+    psProcessor.sendControlProgress(providerReq, "app@", "UUFI:ps-provider-prog",
+        Category.SYSTEM_CONFIG_RECEIVE, "Processing provider request");
+
+    // 4. Malformed BundleException carrying providerId, subSetKey, and deviceGuid
+    Bundle malformedBundle = new Bundle();
+    malformedBundle.message = "While parsing json object";
+    malformedBundle.payload = "{not-json";
+    malformedBundle.attributesMap = new HashMap<>(Map.of(
+        "subType", "config",
+        "subFolder", "discovery",
+        "deviceRegistryId", "reg-1",
+        "providerId", "zanzara",
+        "subSetKey", "model",
+        "deviceGuid", "11111111-2222-3333-4444-555555555555",
+        "principal", "app@",
+        "transactionId", "UUFI:ps-bundle-meta"));
+    inPeer.publish(malformedBundle);
+
+    ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
+    ((MessageDispatcherImpl) psProcessor.getDispatcher()).awaitShutdown();
+    sidePeer.terminate();
+    sidePeer.awaitShutdown();
+    psProcessor.shutdown();
+
+    assertEquals(4, sideMessages.size(), "Expected 4 PubSub replies on sidecar");
+    Map<String, Envelope> envByTxn = new HashMap<>();
+    for (Entry<Envelope, Object> entry : sideMessages) {
+      envByTxn.put(entry.getKey().transactionId, entry.getKey());
+    }
+
+    Envelope subsetAck = envByTxn.get("UUFI:ps-subset-ack");
+    assertEquals("dev-1", subsetAck.deviceId);
+    assertNull(subsetAck.providerId);
+    assertEquals("zone_temp", subsetAck.subSetKey,
+        "Success Ack must preserve subSetKey");
+
+    Envelope providerErr = envByTxn.get("UUFI:ps-provider-err");
+    assertNull(providerErr.deviceId);
+    assertEquals("zanzara", providerErr.providerId,
+        "Control Error reply must preserve providerId");
+    assertEquals("model", providerErr.subSetKey,
+        "Control Error reply must preserve subSetKey");
+
+    Envelope providerProg = envByTxn.get("UUFI:ps-provider-prog");
+    assertNull(providerProg.deviceId);
+    assertEquals("zanzara", providerProg.providerId,
+        "Control Progress reply must preserve providerId");
+    assertEquals("model", providerProg.subSetKey,
+        "Control Progress reply must preserve subSetKey");
+
+    Envelope bundleErr = envByTxn.get("UUFI:ps-bundle-meta");
+    assertEquals("zanzara", bundleErr.providerId,
+        "BundleException Control Error reply must preserve providerId");
+    assertEquals("model", bundleErr.subSetKey,
+        "BundleException Control Error reply must preserve subSetKey");
+    assertEquals("11111111-2222-3333-4444-555555555555", bundleErr.deviceGuid,
+        "BundleException Control Error reply must preserve deviceGuid");
+  }
+
+  /**
+   * Test that MQTT UUFI replies preserve subSetKey and providerId in both the transport envelope
+   * and the serialized JSON wrapper.
+   */
+  @Test
+  public void mqttReplyPreservesProviderIdAndSubSetKeyTest() {
+    Envelope deviceTransport = new Envelope();
+    deviceTransport.source = "app-1";
+    deviceTransport.gatewayId = "uufi";
+    deviceTransport.deviceRegistryId = "reg-1";
+    deviceTransport.deviceId = "dev-1";
+    deviceTransport.subType = SubType.CONFIG;
+    deviceTransport.subFolder = SubFolder.POINTSET;
+
+    Map<String, Object> subsetWrapper = new HashMap<>();
+    subsetWrapper.put("subType", "config");
+    subsetWrapper.put("subFolder", "pointset");
+    subsetWrapper.put("deviceRegistryId", "reg-1");
+    subsetWrapper.put("deviceId", "dev-1");
+    subsetWrapper.put("subSetKey", "zone_temp");
+    subsetWrapper.put("principal", TEST_PRINCIPAL);
+    subsetWrapper.put("transactionId", "UUFI:mqtt-subset-err");
+    subsetWrapper.put("payload", "bogus_token");
+
+    Envelope providerTransport = new Envelope();
+    providerTransport.source = "app-1";
+    providerTransport.gatewayId = "uufi";
+    providerTransport.deviceRegistryId = "reg-1";
+    providerTransport.subType = SubType.CONFIG;
+    providerTransport.subFolder = SubFolder.DISCOVERY;
+
+    Map<String, Object> providerWrapper = new HashMap<>();
+    providerWrapper.put("subType", "config");
+    providerWrapper.put("subFolder", "discovery");
+    providerWrapper.put("deviceRegistryId", "reg-1");
+    providerWrapper.put("providerId", "zanzara");
+    providerWrapper.put("subSetKey", "model");
+    providerWrapper.put("principal", TEST_PRINCIPAL);
+    providerWrapper.put("transactionId", "UUFI:mqtt-provider-err");
+    providerWrapper.put("payload", Map.of("families", Map.of("iot", Map.of())));
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(deviceTransport, subsetWrapper));
+      getReverseDispatcher().publish(new Bundle(providerTransport, providerWrapper));
+    });
+
+    assertEquals(2, captured.size(), "expected 2 MQTT Control Error replies");
+    Map<String, Envelope> envByTxn = new HashMap<>();
+    Map<String, Map<String, Object>> mapByTxn = new HashMap<>();
+    for (int i = 0; i < captured.size(); i++) {
+      Envelope env = capturedEnvelopes.get(i);
+      envByTxn.put(env.transactionId, env);
+      mapByTxn.put(env.transactionId, toMap(captured.get(i)));
+    }
+
+    assertEquals("zone_temp", envByTxn.get("UUFI:mqtt-subset-err").subSetKey);
+    assertEquals("zone_temp", mapByTxn.get("UUFI:mqtt-subset-err").get("subSetKey"));
+    assertNull(envByTxn.get("UUFI:mqtt-subset-err").providerId);
+
+    assertEquals("zanzara", envByTxn.get("UUFI:mqtt-provider-err").providerId);
+    assertEquals("zanzara", mapByTxn.get("UUFI:mqtt-provider-err").get("providerId"));
+    assertEquals("model", envByTxn.get("UUFI:mqtt-provider-err").subSetKey);
+    assertEquals("model", mapByTxn.get("UUFI:mqtt-provider-err").get("subSetKey"));
+    assertNull(envByTxn.get("UUFI:mqtt-provider-err").deviceId);
+  }
+
+  /**
+   * Test that outbound UUFI broadcasts preserve providerId and subSetKey (e.g. site model
+   * discovery events with deviceId == null, providerId == "zanzara", subSetKey == "model").
+   */
+  @Test
+  public void outboundBroadcastPreservesProviderIdAndSubSetKeyTest() {
+    Envelope outbound = new Envelope();
+    outbound.subType = SubType.EVENTS;
+    outbound.subFolder = SubFolder.DISCOVERY;
+    outbound.deviceRegistryId = "reg-1";
+    outbound.deviceId = null;
+    outbound.providerId = "zanzara";
+    outbound.subSetKey = "model";
+    outbound.transactionId = "2026-11-25T00:00:00Z";
+
+    Map<String, Object> payload = Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-25T00:00:00Z",
+        "family", "iot",
+        "event_no", 0);
+
+    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(outbound, payload)));
+
+    assertEquals(1, captured.size(), "expected 1 outbound UUFI broadcast");
+    Envelope outEnv = capturedEnvelopes.get(0);
+    assertNull(outEnv.deviceId);
+    assertNull(outEnv.principal);
+    assertEquals("zanzara", outEnv.providerId,
+        "Outbound UUFI broadcast must preserve providerId");
+    assertEquals("model", outEnv.subSetKey,
+        "Outbound UUFI broadcast must preserve subSetKey");
+    Map<String, Object> wrapped = toMap(captured.get(0));
+    assertEquals("zanzara", wrapped.get("providerId"),
+        "Outbound UUFI MQTT wrapper must preserve providerId");
+    assertEquals("model", wrapped.get("subSetKey"),
+        "Outbound UUFI MQTT wrapper must preserve subSetKey");
+  }
+
   private UufiProcessor getProcessor() {
     return (UufiProcessor) UdmiServicePod.getComponent(UufiProcessor.class);
   }

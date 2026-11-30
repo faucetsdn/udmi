@@ -143,13 +143,17 @@ public class UufiProcessor extends ProcessorBase {
       return;
     }
     final String principal = attrs.get("principal");
-    final String transactionId = attrs.get("transactionId");
+    final String transactionId = attrs.get(Common.TRANSACTION_KEY);
     Envelope reqEnv = new Envelope();
-    reqEnv.subType = catchToNull(() -> SubType.fromValue(attrs.get("subType")));
-    reqEnv.subFolder = catchToNull(() -> SubFolder.fromValue(attrs.get("subFolder")));
-    reqEnv.deviceRegistryId = attrs.get("deviceRegistryId");
-    reqEnv.deviceId = attrs.get("deviceId");
-    reqEnv.projectId = attrs.get("projectId");
+    reqEnv.subType = catchToNull(() -> SubType.fromValue(attrs.get(Common.SUBTYPE_PROPERTY_KEY)));
+    reqEnv.subFolder = catchToNull(
+        () -> SubFolder.fromValue(attrs.get(Common.SUBFOLDER_PROPERTY_KEY)));
+    reqEnv.deviceRegistryId = attrs.get(Common.REGISTRY_ID_PROPERTY_KEY);
+    reqEnv.deviceId = attrs.get(Common.DEVICE_ID_KEY);
+    reqEnv.deviceGuid = attrs.get(Common.DEVICE_GUID_KEY);
+    reqEnv.providerId = attrs.get(Common.PROVIDER_ID_KEY);
+    reqEnv.subSetKey = attrs.get(Common.SUBSET_KEY);
+    reqEnv.projectId = attrs.get(Common.PROJECT_ID_PROPERTY_KEY);
     reqEnv.principal = principal;
     reqEnv.transactionId = transactionId;
 
@@ -627,17 +631,24 @@ public class UufiProcessor extends ProcessorBase {
     publishUufiMessage(replyEnvelope, payload);
   }
 
+  private Envelope copyCoordinates(Envelope source) {
+    Envelope target = new Envelope();
+    if (source != null) {
+      target.subType = source.subType;
+      target.subFolder = source.subFolder;
+      target.deviceRegistryId = source.deviceRegistryId;
+      target.deviceId = source.deviceId;
+      target.deviceGuid = source.deviceGuid;
+      target.providerId = source.providerId;
+      target.subSetKey = source.subSetKey;
+      target.projectId = source.projectId;
+    }
+    return target;
+  }
+
   private Envelope makeReplyEnvelope(Envelope requestEnvelope, String principal,
       String transactionId) {
-    Envelope reply = new Envelope();
-    if (requestEnvelope != null) {
-      reply.subType = requestEnvelope.subType;
-      reply.subFolder = requestEnvelope.subFolder;
-      reply.deviceRegistryId = requestEnvelope.deviceRegistryId;
-      reply.deviceId = requestEnvelope.deviceId;
-      reply.deviceGuid = requestEnvelope.deviceGuid;
-      reply.projectId = requestEnvelope.projectId;
-    }
+    Envelope reply = copyCoordinates(requestEnvelope);
     reply.source = UDMIS_SOURCE;
     reply.principal = principal;
     reply.transactionId = transactionId;
@@ -758,13 +769,7 @@ public class UufiProcessor extends ProcessorBase {
       outboundMessage = payloadMap;
     }
 
-    Envelope uufiEnvelope = new Envelope();
-    uufiEnvelope.subType = envelope.subType;
-    uufiEnvelope.subFolder = envelope.subFolder;
-    uufiEnvelope.deviceRegistryId = envelope.deviceRegistryId;
-    uufiEnvelope.deviceId = envelope.deviceId;
-    uufiEnvelope.deviceGuid = envelope.deviceGuid;
-    uufiEnvelope.projectId = envelope.projectId;
+    Envelope uufiEnvelope = copyCoordinates(envelope);
     uufiEnvelope.transactionId = envelope.transactionId;
     uufiEnvelope.publishTime = envelope.publishTime;
     uufiEnvelope.source = UDMIS_SOURCE;
