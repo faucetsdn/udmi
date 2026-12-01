@@ -36,6 +36,21 @@ def _is_facility(entity) -> bool:
   return isinstance(etype, str) and etype.startswith("FACILITIES/")
 
 
+def _has_entity_type(entity, expected_type: str) -> bool:
+  if not isinstance(entity, dict):
+    return False
+  etype = entity.get("type")
+  if isinstance(etype, list):
+    return expected_type in etype
+  return etype == expected_type
+
+
+def _normalize_num_id(value) -> str:
+  if value is None or isinstance(value, bool):
+    return ""
+  return str(value).strip()
+
+
 def _extract_bdns_prefix(entity: dict) -> str:
   """Derives a 2-6 uppercase letter BDNS type prefix from a DBO entity."""
   candidates = []
@@ -58,11 +73,18 @@ def _extract_bdns_prefix(entity: dict) -> str:
 
 
 def _scan_existing_devices(devices_dir: Path):
-  """Scans existing device dirs for names and GUID mappings."""
+  """Scans existing device dirs for names, GUIDs, and cloud.num_id mappings."""
   existing_dirs = set()
   guid_to_existing_id = {}
+  existing_id_to_guid = {}
+  num_id_to_existing_id = {}
   if not devices_dir.is_dir():
-    return existing_dirs, guid_to_existing_id
+    return (
+        existing_dirs,
+        guid_to_existing_id,
+        existing_id_to_guid,
+        num_id_to_existing_id,
+    )
   for dev_dir in sorted(devices_dir.iterdir()):
     if not dev_dir.is_dir():
       continue
@@ -86,7 +108,19 @@ def _scan_existing_devices(devices_dir: Path):
       guid = dbo.get("ext_id") if isinstance(dbo, dict) else None
     if isinstance(guid, str) and guid:
       guid_to_existing_id.setdefault(guid, dev_id)
-  return existing_dirs, guid_to_existing_id
+      existing_id_to_guid[dev_id] = guid
+    cloud = metadata.get("cloud")
+    num_id = _normalize_num_id(
+        cloud.get("num_id") if isinstance(cloud, dict) else None
+    )
+    if num_id:
+      num_id_to_existing_id.setdefault(num_id, dev_id)
+  return (
+      existing_dirs,
+      guid_to_existing_id,
+      existing_id_to_guid,
+      num_id_to_existing_id,
+  )
 
 
 def _allocate_bdns_id(prefix: str, reserved_ids: set) -> str:
@@ -134,14 +168,19 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
     # First pass: map every GUID to a unique ID
     guid_to_id = {}
     used_ids = set()
-    existing_dirs, guid_to_existing_id = _scan_existing_devices(devices_dir)
+    (
+        existing_dirs,
+        guid_to_existing_id,
+        existing_id_to_guid,
+        num_id_to_existing_id,
+    ) = _scan_existing_devices(devices_dir)
 
     # Priority 1: CSV-mapped devices (authoritative)
     for guid, entity in config.items():
       if guid == "CONFIG_METADATA" or not isinstance(entity, dict):
         continue
-      cloud_id = str(entity.get("cloud_device_id", ""))
-      if cloud_id in csv_map:
+      cloud_id = _normalize_num_id(entity.get("cloud_device_id"))
+      if cloud_id and cloud_id in csv_map:
         dev_id = csv_map[cloud_id]
         guid_to_id[guid] = dev_id
         used_ids.add(dev_id)
@@ -157,6 +196,25 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
         continue
       existing_id = guid_to_existing_id.get(guid)
       if existing_id and existing_id not in used_ids:
+        guid_to_id[guid] = existing_id
+        used_ids.add(existing_id)
+
+    # Priority 2b: Existing devices matched by cloud.num_id when not in CSV
+    for guid, entity in config.items():
+      if (
+          guid == "CONFIG_METADATA"
+          or not isinstance(entity, dict)
+          or guid in guid_to_id
+          or _is_facility(entity)
+      ):
+        continue
+      cloud_id = _normalize_num_id(entity.get("cloud_device_id"))
+      existing_id = num_id_to_existing_id.get(cloud_id) if cloud_id else None
+      if (
+          existing_id
+          and existing_id not in used_ids
+          and existing_id_to_guid.get(existing_id) in (None, guid)
+      ):
         guid_to_id[guid] = existing_id
         used_ids.add(existing_id)
 
@@ -339,19 +397,13 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
             continue
           target_id = guid_to_id.get(target_guid, str(target_guid))
           target_entity = config.get(target_guid)
-          target_type = (
-              target_entity.get("type")
-              if isinstance(target_entity, dict)
-              else None
-          )
-
-          if target_type == "FACILITIES/BUILDING":
+          if _has_entity_type(target_entity, "FACILITIES/BUILDING"):
             loc = metadata.setdefault("system", {}).setdefault("location", {})
             loc["site"] = target_id
-          elif target_type == "FACILITIES/FLOOR":
+          elif _has_entity_type(target_entity, "FACILITIES/FLOOR"):
             loc = metadata.setdefault("system", {}).setdefault("location", {})
             loc["floor"] = target_id
-          elif target_type == "FACILITIES/ROOM":
+          elif _has_entity_type(target_entity, "FACILITIES/ROOM"):
             loc = metadata.setdefault("system", {}).setdefault("location", {})
             loc["room"] = target_id
 
@@ -385,11 +437,7 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
                 if isinstance(t_guid, (list, tuple)):
                   continue
                 t_entity = config.get(t_guid)
-                if (
-                    t_entity
-                    and isinstance(t_entity, dict)
-                    and t_entity.get("type") == "FACILITIES/BUILDING"
-                ):
+                if _has_entity_type(t_entity, "FACILITIES/BUILDING"):
                   loc["site"] = guid_to_id.get(t_guid, str(t_guid))
                   break
             if "site" in loc:
@@ -398,11 +446,7 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
         # Final fallback: pick the first building in the config
         if "site" not in loc:
           for f_guid, f_entity in config.items():
-            if (
-                f_entity
-                and isinstance(f_entity, dict)
-                and f_entity.get("type") == "FACILITIES/BUILDING"
-            ):
+            if _has_entity_type(f_entity, "FACILITIES/BUILDING"):
               loc["site"] = guid_to_id.get(f_guid, str(f_guid))
               break
 
@@ -512,10 +556,13 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
         code = fac_entity.pop("code", guid_to_id.get(guid, str(guid)))
         fac_entity.pop("connections", None)
         fac_out = {"guid": guid}
+        safe_code = sanitize_id(code) or sanitize_id(str(guid))
+        if safe_code != code:
+          fac_out["code"] = code
         if guid in facility_connections:
           fac_out["connections"] = facility_connections[guid]
         fac_out.update(fac_entity)
-        fac_path = facilities_dir / f"{code}.json"
+        fac_path = facilities_dir / f"{safe_code}.json"
         with open(fac_path, "w", encoding="utf-8") as f:
           json.dump(fac_out, f, indent=2)
           f.write("\n")

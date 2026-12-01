@@ -263,6 +263,186 @@ class DboMergeBdnsDeviceIdTest(unittest.TestCase):
       self.assertEqual(vav1, original_meta)
       self.assertEqual(vav2["system"]["guid"], "guid-virt")
 
+  def test_cloud_num_id_fallback_when_discovery_csv_absent(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      self._write_device(
+          site_dir,
+          "AHU-5",
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.3",
+              "cloud": {"num_id": 123456789},
+          },
+      )
+      self._write_device(
+          site_dir,
+          "VAV-7",
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.3",
+              "cloud": {"num_id": "987654321"},
+          },
+      )
+      self._write_device(
+          site_dir,
+          "PMP-3",
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.3",
+              "system": {"guid": "guid-other"},
+              "cloud": {"num_id": "555555"},
+          },
+      )
+      dbo_config = {
+          "guid-ahu": {
+              "cloud_device_id": "123456789",
+              "code": "ZZ-TRI-FECTA:AHU:AHU 5",
+              "type": "HVAC/AHU_SS",
+          },
+          "guid-vav": {
+              "cloud_device_id": 987654321,
+              "code": "ZZ-TRI-FECTA:VAV:VAV 7",
+              "type": "HVAC/VAV_SD",
+          },
+          "guid-pmp-conflict": {
+              "cloud_device_id": "555555",
+              "code": "ZZ-TRI-FECTA:PMP:PMP 3",
+              "type": "HVAC/PMP_SS",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      device_dirs = sorted(p.name for p in (site_dir / "devices").iterdir())
+      self.assertEqual(device_dirs, ["AHU-5", "PMP-1", "PMP-3", "VAV-7"])
+      ahu5 = json.loads(
+          (site_dir / "devices" / "AHU-5" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      vav7 = json.loads(
+          (site_dir / "devices" / "VAV-7" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      pmp3 = json.loads(
+          (site_dir / "devices" / "PMP-3" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      pmp1 = json.loads(
+          (site_dir / "devices" / "PMP-1" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      self.assertEqual(ahu5["system"]["guid"], "guid-ahu")
+      self.assertEqual(vav7["system"]["guid"], "guid-vav")
+      self.assertEqual(pmp3["system"]["guid"], "guid-other")
+      self.assertEqual(pmp1["system"]["guid"], "guid-pmp-conflict")
+
+  def test_discovery_csv_takes_precedence_over_cloud_num_id(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      self._write_device(
+          site_dir,
+          "AHU-5",
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.3",
+              "cloud": {"num_id": "123456789"},
+          },
+      )
+      (site_dir / "discovery.csv").write_text(
+          "device_registry_id,device_id,device_num_id\n"
+          "ZZ-TRI-FECTA,AHU-9,123456789\n",
+          encoding="utf-8",
+      )
+      dbo_config = {
+          "guid-ahu": {
+              "cloud_device_id": "123456789",
+              "code": "ZZ-TRI-FECTA:AHU:AHU 9",
+              "type": "HVAC/AHU_SS",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      device_dirs = sorted(p.name for p in (site_dir / "devices").iterdir())
+      self.assertEqual(device_dirs, ["AHU-5", "AHU-9"])
+      ahu9 = json.loads(
+          (site_dir / "devices" / "AHU-9" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      self.assertEqual(ahu9["system"]["guid"], "guid-ahu")
+
+  def test_facility_code_with_slash_is_sanitized_for_filename(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      dbo_config = {
+          "guid-room": {
+              "code": "SITE-10-N/A",
+              "type": "FACILITIES/ROOM",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      fac_path = site_dir / "externals" / "facilities" / "SITE-10-N_A.json"
+      self.assertTrue(fac_path.is_file())
+      fac_data = json.loads(fac_path.read_text(encoding="utf-8"))
+      self.assertEqual(fac_data["guid"], "guid-room")
+      self.assertEqual(fac_data["code"], "SITE-10-N/A")
+
+  def test_list_typed_facility_locations_populate_device_location(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      dbo_config = {
+          "guid-bldg": {
+              "code": "ZZ-TRI-FECTA",
+              "type": ["FACILITIES/BUILDING"],
+          },
+          "guid-floor": {
+              "code": "ZZ-TRI-FECTA-1",
+              "type": ["FACILITIES/FLOOR"],
+              "connections": {"guid-bldg": "CONTAINS"},
+          },
+          "guid-room": {
+              "code": "ZZ-TRI-FECTA-1-101",
+              "type": ["FACILITIES/ROOM"],
+              "connections": {"guid-floor": "CONTAINS"},
+          },
+          "guid-dev": {
+              "code": "ZZ-TRI-FECTA:VAV:VAV 1",
+              "type": "HVAC/VAV_SD",
+              "connections": {
+                  "guid-floor": "CONTAINS",
+                  "guid-room": "CONTAINS",
+              },
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      vav1 = json.loads(
+          (site_dir / "devices" / "VAV-1" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      self.assertEqual(
+          vav1["system"]["location"],
+          {
+              "site": "ZZ-TRI-FECTA",
+              "floor": "ZZ-TRI-FECTA-1",
+              "room": "ZZ-TRI-FECTA-1-101",
+          },
+      )
+
   def test_edge_cases_null_system_corrupt_json_and_newline_code(self):
     with tempfile.TemporaryDirectory() as tmp:
       tmp_path = Path(tmp)
