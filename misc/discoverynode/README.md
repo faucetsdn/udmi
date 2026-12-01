@@ -30,8 +30,8 @@ runs at a time. A bacnet scan whose start overlaps another is skipped for that
 generation and reports a `status` entry naming the running scan.
 
 A `bacnet` scan without `addrs` is a broadcast scan. With `addrs` it is a
-targetted scan of the given IPv4 addresses and netblocks (e.g.
-`192.168.1.0/24`). Each netblock is expanded to its host addresses, which are
+targeted scan of the given IPv4 addresses and subnets (e.g.
+`192.168.1.0/24`). Each subnet is expanded to its host addresses, which are
 probed individually. Any other `addrs` value fails the scan with a `status`
 entry naming the value.
 
