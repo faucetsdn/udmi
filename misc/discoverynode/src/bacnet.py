@@ -22,7 +22,7 @@ def main():
   parser = argparse.ArgumentParser(description="BACnet scan sample")
   parser.add_argument("ip", help="bacnet ip address")
   parser.add_argument("--depth", default="system", help="scan depth, one of: device,system,points")
-  parser.add_argument("--addrs", default=None, help="comma seperated ip address targets" )
+  parser.add_argument("--addrs", default=None, help="comma seperated ip address or netblock targets" )
   args = parser.parse_args()
 
   state = udmi.schema.state.Discovery()
