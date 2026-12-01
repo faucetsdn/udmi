@@ -150,7 +150,7 @@ public abstract class ProcessorTestBase extends MessageTestBase {
     }
   }
 
-  private void resultHandler(Object message) {
+  private synchronized void resultHandler(Object message) {
     captured.add(message);
     capturedEnvelopes.add(getReverseDispatcher().getContinuation(message).getEnvelope());
   }

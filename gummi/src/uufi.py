@@ -189,20 +189,25 @@ class GummiUUFIClient:
         payload: Union[Dict[str, Any], str],
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
+        sub_set_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Publishes configuration update via the UUFI MCP client."""
         tx_id = str(uuid.uuid4())
-        topic = f"/uufi/r/{registry_id}/d/{device_id}/c/config/{sub_folder}"
+        suffix = f"/{sub_set_key}" if sub_set_key else ""
+        topic = f"/uufi/r/{registry_id}/d/{device_id}/c/config/{sub_folder}{suffix}"
 
         if self.mock_mode:
-            self.broadcast_event("config_dispatched", {
+            event_payload: Dict[str, Any] = {
                 "registry_id": registry_id,
                 "device_id": device_id,
                 "sub_folder": sub_folder,
                 "transaction_id": tx_id,
                 "dispatched": False,
                 "simulated": True,
-            })
+            }
+            if sub_set_key is not None:
+                event_payload["sub_set_key"] = sub_set_key
+            self.broadcast_event("config_dispatched", event_payload)
             return {
                 "status": "SIMULATED",
                 "transaction_id": tx_id,
@@ -213,17 +218,13 @@ class GummiUUFIClient:
         if not self.uufi:
             raise ConnectionError("UUFI client is not configured or unavailable")
 
+        kwargs: Dict[str, Any] = {}
         if wait_for_ack:
-            res = self.uufi.publish_config(
-                registry_id,
-                device_id,
-                sub_folder,
-                payload,
-                wait_for_ack=True,
-                timeout_sec=timeout_sec,
-            )
-        else:
-            res = self.uufi.publish_config(registry_id, device_id, sub_folder, payload)
+            kwargs["wait_for_ack"] = True
+            kwargs["timeout_sec"] = timeout_sec
+        if sub_set_key is not None:
+            kwargs["sub_set_key"] = sub_set_key
+        res = self.uufi.publish_config(registry_id, device_id, sub_folder, payload, **kwargs)
         if not isinstance(res, dict) or res.get("status") not in ("DISPATCHED", "ACKNOWLEDGED"):
             err_msg = res.get("error") if isinstance(res, dict) else "Unknown dispatch error"
             raise RuntimeError(f"Failed to dispatch config to UUFI bus: {err_msg}")

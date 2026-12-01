@@ -67,6 +67,7 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
         deviceId=""
         subType=""
         subFolder=""
+        subSetKey=""
 
         if [[ $r_idx -ge 0 ]]; then
             registryId=${array[r_idx+1]:-}
@@ -78,6 +79,7 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
         if [[ $c_idx -ge 0 ]]; then
             subType=${array[c_idx+1]:-}
             subFolder=${array[c_idx+2]:-}
+            subSetKey=${array[c_idx+3]:-}
         else
             if [[ $d_idx -ge 0 ]]; then
                 subType=${array[d_idx+2]:-}
@@ -95,6 +97,8 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
         [[ -n $subType ]] || subType=events
         [[ $subType != "null" ]] || subType=events
 
+        subSetKey=$(echo "$subSetKey" | xargs)
+
 
         if [[ $deviceId == "" ]]; then
             deviceId=empty
@@ -106,18 +110,19 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
           --arg regId "$registryId" \
           --arg subF "$subFolder" \
           --arg subT "$subType" \
+          --arg subK "$subSetKey" \
           --arg ts "$timestamp" \
           --arg projId "$projectId" \
           --arg rawPayload "$payload" \
           '{
-            envelope: {
+            envelope: ({
               deviceId: $devId,
               deviceRegistryId: $regId,
               subFolder: $subF,
               subType: $subT,
               publishTime: $ts,
               projectId: $projId
-            },
+            } + (if $subK != "" then {subSetKey: $subK} else {} end)),
             payload: (try ($rawPayload | fromjson) catch $rawPayload)
           }' -c
     done

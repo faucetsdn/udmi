@@ -23,6 +23,9 @@ import org.junit.jupiter.api.Test;
 import udmi.schema.DiscoveryConfig;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
+import udmi.schema.Envelope;
+import udmi.schema.Envelope.SubFolder;
+import udmi.schema.Envelope.SubType;
 import udmi.schema.GatewayConfig;
 import udmi.schema.LocalnetModel;
 import udmi.schema.PointsetEvents;
@@ -80,6 +83,35 @@ public class MessageDispatcherImplTest {
     assertEquals(1, dispatcher.getHandlerCount(GatewayConfig.class), "processed GatewayConfig");
     assertEquals(0, dispatcher.getHandlerCount(DiscoveryConfig.class), "processed DiscoveryConfig");
     assertEquals(2, devNullCapture.size());
+  }
+
+  @Test
+  public void registryScopedModelDiscoveryConfigDispatchesTypedHandler() throws Exception {
+    MessageDispatcherImpl dispatcher = new TestingDispatcher();
+    CompletableFuture<DiscoveryConfig> future = new CompletableFuture<>();
+    CompletableFuture<Envelope> envFuture = new CompletableFuture<>();
+    dispatcher.registerHandler(DiscoveryConfig.class, message -> {
+      envFuture.complete(dispatcher.getContinuation(message).getEnvelope());
+      future.complete(message);
+    });
+    dispatcher.activate();
+
+    Envelope env = new Envelope();
+    env.deviceRegistryId = MessagePipeTestBase.TEST_REGISTRY;
+    env.deviceId = null;
+    env.subType = SubType.CONFIG;
+    env.subFolder = SubFolder.DISCOVERY;
+    env.subSetKey = "model";
+
+    MessageDispatcherImpl reversed = new MessageDispatcherImpl(getConfiguration(true));
+    reversed.withEnvelope(env).publish(new DiscoveryConfig());
+
+    DiscoveryConfig received = future.get(GET_TIMEOUT_SEC, TimeUnit.SECONDS);
+    Envelope receivedEnv = envFuture.get(GET_TIMEOUT_SEC, TimeUnit.SECONDS);
+    assertNotNull(received);
+    assertEquals("model", receivedEnv.subSetKey);
+    assertEquals(null, receivedEnv.deviceId);
+    assertEquals(1, dispatcher.getHandlerCount(DiscoveryConfig.class));
   }
 
   class TestingDispatcher extends MessageDispatcherImpl {

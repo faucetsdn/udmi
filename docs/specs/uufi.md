@@ -45,7 +45,10 @@ Without adding any extra properties to `schema/envelope.json`, the tuple `{ sour
   - `control.status.level < 500` (e.g., `200` `INFO`, `300` `NOTICE`, `400` `WARNING`): interim progress or advisory notice; the client MUST keep the pending `transactionId` open.
   - `control.status.level >= 500` (e.g., `500` `ERROR`): terminal failure; the client MUST close and fail the pending `transactionId`.
   - Clients MUST NOT send payloads with a root `"control"` key; any client-originated `"control"` message is dropped without reply.
-- **String Sentinel Transport:** Because all standard UDMI message schemas (including `control_uufi.json`) are strictly JSON objects, a bare JSON `String` payload is recognized at the UUFI transport layer as a sentinel value without overloading `null`. The UUFI protocol layer safely transports string sentinels between Client and System; specific token names and semantics are defined and validated by lower handler layers (unrecognized client strings fail fast with a `status.level = 500` Control Ack).
+- **String Sentinel Transport:** Because all standard UDMI message schemas (including `control_uufi.json` and value-only partial config entry schemas) are strictly JSON objects, a bare JSON `String` payload is recognized at the UUFI transport layer as a sentinel value without overloading `null`. The UUFI protocol layer safely transports string sentinels between Client and System; specific token names and semantics are defined and validated by lower handler layers (unrecognized client strings fail fast with a `status.level = 500` Control Ack). For device-scoped partial configuration operations (`config/<subFolder>/<subSetKey>`), the canonical sentinels are:
+  - **`"delete"`** *(Client → System)*: Removes `<subSetKey>` from the target container (`pointset.points`, `discovery.scans`, or `blobset.blobs`), preserving sibling entries and block-level fields.
+  - **`"deleted"`** *(System → Client Ack)*: Returned on the same channel when `"delete"` removed an existing entry.
+  - **`"missing"`** *(System → Client Ack)*: Returned on the same channel when `"delete"` targeted an already-absent entry (no config write is performed) or when a single-entry or whole-block Query finds no stored entry.
 - **Exclusion of `events/error`:** Internal error channels (`subFolder: error` and `subType: errors`) are excluded from both inbound and outbound UUFI paths. All client-visible request failures are reported on the originating resource channel via `schema/control_uufi.json`.
 
 ## 2. Connectivity
@@ -67,6 +70,7 @@ Format: `scheme://[user@]host[:port][/path]`
 - **Principal:** The `user` component with a trailing `@` (e.g., `user@`).
 - **Path:** First component maps to the root topic name (default: `udmi_uufi`).
 - **Subscription:** `{topic}+{user}`.
+- **Subset Scoping (`subSetKey`):** For partial configuration operations or scoped streams, `"subSetKey": "<key>"` is carried in `PubsubMessage.attributesMap` (and omitted when not scoped).
 - **Filtering:** Subscriptions should filter for messages where the `principal` attribute matches the local identity or is absent.
 - **Constraint:** `:port` is prohibited.
 - **Authentication:** Authentication and authorization for the `pubsub://` transport is managed out-of-band using standard Cloud IAM and Application Default Credentials (ADC). The connection string specifies the project and topic routing coordinates, whereas credential resolution is a transport-level prerequisite.
@@ -76,8 +80,8 @@ Format: `scheme://[user@]host[:port][/path]`
 - **SSL/TLS & Mutual Authentication:** When a secure connection is requested (via the `mqtts://` scheme, or secure ports like `8883`):
   - The connection MUST utilize SSL/TLS with mutual certificate-based authentication (mTLS) where applicable.
   - Implementations MUST treat `mqtts://` with the same routing, parsing, and topic mapping rules as `mqtt://`, differing only in the enforcement of SSL/TLS.
-- **Topic Structure:** `[/{prefix}]/uufi/[r/{deviceRegistryId}/[d/{deviceId}/]]c/{subType}/{subFolder}`
-  - **Rigid Segment Presence:** Every UUFI topic path MUST include both a subtype (`subType`) and a subfolder (`subFolder`) segment without exception. Topic paths MUST be formatted strictly as `[/{prefix}]/uufi/c/{subType}/{subFolder}` (for common channels) or `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/{subType}/{subFolder}` (for registry/device scoped channels). Omitting the subfolder segment or truncating suffixes (e.g. `/c/{subType}`) is strictly prohibited.
+- **Topic Structure:** `[/{prefix}]/uufi/[r/{deviceRegistryId}/[d/{deviceId}/]]c/{subType}/{subFolder}[/{subSetKey}]`
+  - **Rigid Segment Presence:** Every UUFI topic path MUST include both a subtype (`subType`) and a subfolder (`subFolder`) segment without exception, with an optional trailing `subSetKey` segment for scoped channels. Topic paths MUST be formatted strictly as `[/{prefix}]/uufi/c/{subType}/{subFolder}` (for common channels) or `[/{prefix}]/uufi/r/{deviceRegistryId}/[d/{deviceId}/]c/{subType}/{subFolder}[/{subSetKey}]` (for registry/device scoped channels). Omitting the subfolder segment, truncating suffixes (e.g. `/c/{subType}`), or passing an empty trailing `subSetKey` segment is strictly prohibited.
   - **Handshake Subfolder Suffix:** For standard registry-less handshakes, the subfolder segment MUST be explicitly set to `"udmi"`. Thus, the handshake topics MUST be exactly `[/{prefix}]/uufi/c/state/udmi` and `[/{prefix}]/uufi/c/config/udmi`.
   - **Prohibition of Alternative Topic Structures:** Principal-scoped patterns (such as `[/{prefix}]/uufi/p/{principal}/...`) and any other custom or arbitrary routing hierarchies are strictly prohibited. All system components MUST standardize exclusively on the common and registry-scoped topic channels to ensure interoperability.
 - **Prefix Isolation:** The `prefix` MUST be used to isolate different environments sharing the same broker. If provided, it MUST be the leading part of the topic path (e.g. matching all segments of the path provided in the connection string). Implementations MUST support multi-segment prefixes and MUST NOT omit the prefix if provided in the connection string. All active subscriptions MUST be scoped to the provided prefix to ensure environmental isolation. Prefix enforcement MUST be strict: implementations MUST NOT publish to or subscribe from topics outside their designated prefix tree. To avoid collisions and support standard broker authorization structures, implementations MUST construct unique MQTT Client IDs adhering to a standardized format:
@@ -90,6 +94,7 @@ Format: `scheme://[user@]host[:port][/path]`
     - Cloud Model (non-secret metadata; `password` and `credentials` removed): `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/model/cloud`
     - Cached State: `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/state/{subFolder}`
     - Active Config: `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/config/{subFolder}`
+    - Scoped Config Entry (`pointset`, `discovery`, `blobset`): `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/config/{subFolder}/{subSetKey}` (returns the value-only entry object or `"missing"` sentinel)
   - **Response:** The System replies on the **exact same channel** with `source: "udmis"`, copying the caller's `principal` and `transactionId`, returning either the matching domain payload (conforming to `<subType>_<subFolder>.json`), a lower-layer string sentinel if the target resource is absent, or a `schema/control_uufi.json` Control Ack on error. If no response is received within 15 seconds, the Client SHOULD consider the query timed out.
   - **Retirement of `subType: query`:** Channel-switching `query/*` topics (`query/system`, `query/state`) are retired on UUFI and MUST NOT be used.
 - **Telemetry and Event Service:**
@@ -206,13 +211,15 @@ The System publishes a UDMI `config` message to `/uufi/c/config/udmi`.
 All messages are wrapped in a UUFI Envelope.
 
 ### Mandatory Payload Fields
-Inner JSON object `payload` (for Writes, Streams, Success Acks, and Control Acks) MUST include:
+Inner JSON object `payload` (for whole-block Writes, Streams, Success Acks, and Control Acks) MUST include:
 - `timestamp`: RFC 3339 (minimal precision).
 - `version`: UDMI schema version.
 
+Device-scoped partial configuration messages (`deviceId != null`, `subType == "config"`, `subSetKey != null`) carry **value-only entry payloads** conforming directly to `schema/config_pointset_point.json` (`pointset` -> `points.<subSetKey>`), `schema/config_discovery_family.json` (`discovery` -> `scans.<subSetKey>`), or `schema/config_blobset_blob.json` (`blobset` -> `blobs.<subSetKey>`). These value-only entry objects enforce `additionalProperties: false` and MUST NOT include root `version` or `timestamp` (transport `publishTime` remains on the envelope). Any other `subFolder` fails fast with a level-500 Control Ack.
+
 Special non-object payload forms:
 - `null` (MQTT `"payload": null`, PubSub `"null"` or empty data): signifies a single-channel **Query (Read)**.
-- Bare JSON `String`: signifies a lower-layer **String Sentinel** value transported intact without object metadata injection.
+- Bare JSON `String`: signifies a lower-layer **String Sentinel** value (`"delete"`, `"deleted"`, or `"missing"` for partial config operations) transported intact without object metadata injection.
 
 ### Transport Mapping
 
@@ -222,7 +229,7 @@ Special non-object payload forms:
 | **MQTT** | JSON Wrapper | Payload `payload` key (JSON object, `null`, or JSON `String`) |
 
 #### MQTT Constraints
-- **Envelope Consistency & Header Duplication Rule:** Senders MUST populate and duplicate all defined envelope header fields (`subType`, `subFolder`, and when applicable `deviceRegistryId`, `deviceId`) within the JSON envelope payload object across all transport mechanisms. The envelope structure MUST be identical across both MQTT and PubSub transports. For MQTT transport, omitting any of these mandatory envelope header fields from the JSON payload object, or providing envelope fields that conflict with the topic path coordinates, MUST be treated as a validation error, and the message MUST be rejected.
+- **Envelope Consistency & Header Duplication Rule:** Senders MUST populate and duplicate all defined envelope header fields (`subType`, `subFolder`, and when applicable `deviceRegistryId`, `deviceId`, `subSetKey`) within the JSON envelope payload object across all transport mechanisms. The envelope structure MUST be identical across both MQTT and PubSub transports. For MQTT transport, omitting any of these mandatory envelope header fields from the JSON payload object (including omitting `"subSetKey"` when the topic includes a trailing `subSetKey` segment, or setting `"subSetKey"` in the wrapper when the topic omits it), or providing envelope fields that conflict with the topic path coordinates, MUST be treated as a validation error, and the message MUST be rejected.
 - **Mandatory Envelope Fields:**
   - **Outgoing Messages (System → Client):** Outgoing messages MUST populate standard envelope fields (`subType`, `subFolder`, `deviceRegistryId`, `deviceId`, `projectId`, `transactionId`, `publishTime`, `source: "udmis"`, and `payload`), setting `principal` to the caller's identity on Acks and omitting `principal` on broadcast Streams.
   - **Incoming Messages (Client → System):** All incoming client messages MUST contain mandatory envelope fields (`subType`, `subFolder`, `deviceRegistryId`, `deviceId`, `projectId`, `transactionId`, `publishTime`, `source`, and **`principal`**). Client messages omitting `principal` MUST be dropped and logged without reply. If required routing coordinates are omitted or mismatch the topic path, the System rejects the request with a `schema/control_uufi.json` Control Ack (provided `principal` is present).
@@ -273,8 +280,9 @@ To report a device's actual or currently running software subsystem version, imp
 | :--- | :--- | :--- | :--- | :--- |
 | Handshake State | `state` | `udmi` | Publish | Layer 1 flat `UdmiState` (Step 1) |
 | Handshake Config | `config` | `udmi` | Receive | Layer 1 flat `UdmiConfig` (Step 2) |
-| Config Write / Ack | `config` | *varies* | Publish / Receive | Domain object (or sentinel) Write; same-channel Success Ack or `control_uufi.json` Control Ack |
-| Config Query / Reply | `config` | *varies* | Publish / Receive | `payload: null` Query; same-channel domain payload (or sentinel) Success Ack |
+| Config Write / Ack | `config` | *varies* | Publish / Receive | Domain object Write; same-channel Success Ack or `control_uufi.json` Control Ack |
+| Partial Config Write / Delete (`subSetKey`) | `config` | `pointset`, `discovery`, `blobset` | Publish / Receive | Value-only entry object replaces `<container>.<subSetKey>` (Ack returns entry); `"delete"` removes `<subSetKey>` (Ack returns `"deleted"` or `"missing"`) |
+| Config Query / Reply | `config` | *varies* | Publish / Receive | `payload: null` Query; same-channel domain payload (or value-only entry when `subSetKey` is set) or `"missing"` sentinel |
 | State Stream | `state` | *varies* | Receive | Broadcast Stream (`principal: null`) |
 | State Query / Reply | `state` | *varies* | Publish / Receive | `payload: null` Query; same-channel cached state (or sentinel) Success Ack |
 | Telemetry Stream | `events` | `pointset` | Receive | Broadcast Stream (`principal: null`) |
@@ -845,6 +853,60 @@ Data:
 }
 ```
 
+### A.1.11. Partial Configuration Updates (`subSetKey`)
+
+**MQTT Value-Only Replace** (`/uufi/r/reg-1/d/dev-1/c/config/pointset/zone_temp`):
+```json
+{
+  "subType": "config",
+  "subFolder": "pointset",
+  "subSetKey": "zone_temp",
+  "deviceRegistryId": "reg-1",
+  "deviceId": "dev-1",
+  "projectId": "vibrant",
+  "transactionId": "UUFI:sess123:008",
+  "publishTime": "2026-11-30T19:00:00Z",
+  "source": "client-id",
+  "principal": "client-id",
+  "payload": {
+    "set_value": 22.5
+  }
+}
+```
+
+**MQTT Single-Entry Delete Request & Ack** (`/uufi/r/reg-1/d/dev-1/c/config/pointset/zone_temp`):
+```json
+{
+  "subType": "config",
+  "subFolder": "pointset",
+  "subSetKey": "zone_temp",
+  "deviceRegistryId": "reg-1",
+  "deviceId": "dev-1",
+  "projectId": "vibrant",
+  "transactionId": "UUFI:sess123:009",
+  "publishTime": "2026-11-30T19:01:00Z",
+  "source": "client-id",
+  "principal": "client-id",
+  "payload": "delete"
+}
+```
+System Ack (`source: "udmis"`): `"payload": "deleted"` when removed, or `"payload": "missing"` if already absent.
+
+**PubSub Partial Config Attributes** (`projects/<proj>/topics/udmi_uufi`):
+```json
+{
+  "subType": "config",
+  "subFolder": "blobset",
+  "subSetKey": "_iot_endpoint_config",
+  "deviceRegistryId": "reg-1",
+  "deviceId": "dev-1",
+  "transactionId": "UUFI:sess123:010",
+  "source": "client-id",
+  "principal": "client-id@"
+}
+```
+Data: `{"phase": "final", "generation": "2026-11-30T19:02:00Z"}` (replace), `"\"delete\""` (delete), or `"null"` (single-entry query).
+
 ## A.2. Authoritative Schemas
 
 UUFI implementations MUST adhere to the following schemas from the UDMI repository:
@@ -857,6 +919,9 @@ UUFI implementations MUST adhere to the following schemas from the UDMI reposito
 | **Handshake Config** | `schema/config_udmi.json` |
 | **System Model** | `schema/model_system.json` |
 | **Pointset Config** | `schema/config_pointset.json` |
+| **Pointset Entry (`subSetKey`)** | `schema/config_pointset_point.json` |
 | **Discovery Config** | `schema/config_discovery.json` |
+| **Discovery Scan Entry (`subSetKey`)** | `schema/config_discovery_family.json` |
 | **Blobset Config** | `schema/config_blobset.json` |
+| **Blobset Entry (`subSetKey`)** | `schema/config_blobset_blob.json` |
 | **Blobset State** | `schema/state_blobset.json` |

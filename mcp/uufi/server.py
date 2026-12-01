@@ -72,12 +72,22 @@ MCP_TOOLS = [
                     "type": "string",
                     "description": "Configuration subFolder (e.g. 'system', 'pointset', 'blobset')",
                 },
+                "sub_set_key": {
+                    "type": "string",
+                    "description": (
+                        "Optional subSetKey scoping a partial config entry "
+                        "(e.g. point name, scan name, or blob key)"
+                    ),
+                },
                 "payload": {
                     "oneOf": [
                         {"type": "object"},
                         {"type": "string"},
                     ],
-                    "description": "UDMI-compliant configuration payload dictionary or string sentinel",
+                    "description": (
+                        "UDMI-compliant configuration payload dictionary (whole-block or "
+                        "value-only entry when sub_set_key is set) or string sentinel ('delete')"
+                    ),
                 },
                 "wait_for_ack": {
                     "type": "boolean",
@@ -89,6 +99,39 @@ MCP_TOOLS = [
                 },
             },
             "required": ["registry_id", "device_id", "sub_folder", "payload"],
+        },
+    },
+    {
+        "name": "query_config",
+        "description": (
+            "Query active device configuration on the UUFI bus via canonical single-channel "
+            "null-payload request on config/<sub_folder>[/<sub_set_key>] and await correlated reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "registry_id": {
+                    "type": "string",
+                    "description": "Target device registry identifier",
+                },
+                "device_id": {
+                    "type": "string",
+                    "description": "Target device identifier",
+                },
+                "sub_folder": {
+                    "type": "string",
+                    "description": "Target config subFolder (e.g. 'pointset', 'discovery', 'blobset')",
+                },
+                "sub_set_key": {
+                    "type": "string",
+                    "description": "Optional subSetKey scoping a single config entry query",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "description": "Query response timeout in seconds (default: 15.0)",
+                },
+            },
+            "required": ["registry_id", "device_id", "sub_folder"],
         },
     },
     {
@@ -196,6 +239,11 @@ MCP_TOOLS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional filter for subFolders (e.g. ['pointset', 'status', 'discovery'])",
+                },
+                "sub_set_keys": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional filter for subSetKeys (e.g. ['zone_temp', 'model'])",
                 },
                 "registry_id": {
                     "type": "string",
@@ -329,6 +377,15 @@ class UUFIMcpServer:
                 payload=args["payload"],
                 wait_for_ack=bool(args.get("wait_for_ack", False)),
                 timeout_sec=float(args.get("timeout_sec", 15.0)),
+                sub_set_key=args.get("sub_set_key"),
+            )
+        if name == "query_config":
+            return self.provider.query_config(
+                registry_id=args["registry_id"],
+                device_id=args["device_id"],
+                sub_folder=args["sub_folder"],
+                sub_set_key=args.get("sub_set_key"),
+                timeout_sec=float(args.get("timeout_sec", 15.0)),
             )
         if name == "query_state":
             return self.provider.query_state(
@@ -357,6 +414,7 @@ class UUFIMcpServer:
                 sub_folders=args.get("sub_folders"),
                 registry_id=args.get("registry_id"),
                 device_id=args.get("device_id"),
+                sub_set_keys=args.get("sub_set_keys"),
             )
         raise ValueError(f"Unknown tool or method: {name}")
 
@@ -513,6 +571,7 @@ def main():
     pub_parser.add_argument("device_id", help="Device ID")
     pub_parser.add_argument("sub_folder", help="Configuration subFolder (e.g. system, pointset)")
     pub_parser.add_argument("payload", help="JSON payload or filepath")
+    pub_parser.add_argument("--sub-set-key", default=None, help="Optional subSetKey for partial config")
     pub_parser.add_argument("--project-spec", default=None, help="Target project spec")
     pub_parser.add_argument("--wait-for-ack", action="store_true", help="Await UDMIS Ack")
     pub_parser.add_argument("--timeout", type=float, default=15.0, help="Ack wait timeout seconds")
@@ -573,6 +632,7 @@ def main():
                 payload_data,
                 wait_for_ack=args.wait_for_ack,
                 timeout_sec=args.timeout,
+                sub_set_key=args.sub_set_key,
             )
             print(json.dumps(res, indent=2))
         finally:

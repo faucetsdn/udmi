@@ -175,21 +175,36 @@ public class SimpleMqttPipe extends MessageBase {
   }
 
   private static Map<String, String> parseUufiTopic(String topic) {
-    String[] parts = topic.split("/", 12);
+    String[] parts = topic.split("/", -1);
     int start = Strings.isNullOrEmpty(parts[0]) ? 1 : 0;
     Envelope envelope = new Envelope();
 
-    // UUFI topic: [/namespace]/uufi/[r/REG/d/DEV/]c/TYPE/FOLDER
+    // UUFI topic: [/namespace]/uufi/[r/REG/[d/DEV/]]c/TYPE/FOLDER[/SUBSET_KEY]
     int base = start + 1;
+    checkState(parts.length > base, "unexpected UUFI topic length: " + topic);
     if ("r".equals(parts[base])) {
+      checkState(parts.length > base + 2, "unexpected UUFI topic length: " + topic);
+      checkState(!parts[base + 1].isEmpty(), "empty deviceRegistryId in topic: " + topic);
       envelope.deviceRegistryId = nullAsNull(parts[base + 1]);
-      checkState("d".equals(parts[base + 2]), "expected devices");
-      envelope.deviceId = nullAsNull(parts[base + 3]);
-      base += 4;
+      base += 2;
+      if ("d".equals(parts[base])) {
+        checkState(parts.length > base + 2, "unexpected UUFI topic length: " + topic);
+        checkState(!parts[base + 1].isEmpty(), "empty deviceId in topic: " + topic);
+        envelope.deviceId = nullAsNull(parts[base + 1]);
+        base += 2;
+      }
     }
     checkState("c".equals(parts[base]), "expected commands");
+    checkState(parts.length >= base + 3 && parts.length <= base + 4,
+        "unexpected UUFI topic length: " + topic);
+    checkState(!parts[base + 1].isEmpty(), "empty subType in topic: " + topic);
+    checkState(!parts[base + 2].isEmpty(), "empty subFolder in topic: " + topic);
     envelope.subType = convertSubType(parts[base + 1]);
     envelope.subFolder = convertSubFolder(parts[base + 2]);
+    if (parts.length == base + 4) {
+      checkState(!parts[base + 3].isEmpty(), "empty subSetKey in topic: " + topic);
+      envelope.subSetKey = nullAsNull(parts[base + 3]);
+    }
     envelope.gatewayId = "uufi";
     return toStringMap(envelope);
   }
@@ -364,18 +379,26 @@ public class SimpleMqttPipe extends MessageBase {
     return envelope == null ? makeTopic(EXCEPTION_ENVELOPE) : makeTopic(envelope);
   }
 
+  static String makeUufiTopic(String topicNamespace, Envelope envelope) {
+    String topic = isNotEmpty(topicNamespace) && !DEFAULT_NAMESPACE.equals(topicNamespace)
+        ? "/" + topicNamespace : "";
+    topic += "/uufi";
+    if (envelope.deviceRegistryId != null) {
+      topic += "/r/" + envelope.deviceRegistryId;
+      if (envelope.deviceId != null) {
+        topic += "/d/" + envelope.deviceId;
+      }
+    }
+    topic += "/c/" + envelope.subType + "/" + envelope.subFolder;
+    if (isNotEmpty(envelope.subSetKey)) {
+      topic += "/" + envelope.subSetKey;
+    }
+    return topic;
+  }
+
   private String makeTopic(Envelope envelope) {
     if ("uufi".equals(envelope.gatewayId)) {
-      String topic = isNotEmpty(namespace) && !"default".equals(namespace) ? "/" + namespace : "";
-      topic += "/uufi";
-      if (envelope.deviceRegistryId != null) {
-        topic += "/r/" + envelope.deviceRegistryId;
-        if (envelope.deviceId != null) {
-          topic += "/d/" + envelope.deviceId;
-        }
-      }
-      topic += "/c/" + envelope.subType + "/" + envelope.subFolder;
-      return topic;
+      return makeUufiTopic(namespace, envelope);
     }
 
     String topic = "";

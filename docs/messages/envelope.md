@@ -18,7 +18,15 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
   origin with `deviceId`. Back-end services emitting registry-scoped messages set `providerId`
   instead and omit `deviceId`. The envelope schema enforces mutual exclusion so an envelope
   cannot set both fields.
-* **`subSetKey`**: An optional snake-case identifier matching `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`
-  that scopes a logical subset of messages within a `subFolder`. For example, site model
-  discovery sets `subFolder` to `discovery` and `subSetKey` to `model` so consumers can
-  distinguish model discovery streams from standard network discovery scans.
+* **`subSetKey`**: An optional snake-case identifier matching `^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$`
+  that scopes a logical subset of messages within a `subFolder`.
+  * For registry-scoped provider streams (`deviceId` omitted), site model discovery sets
+    `subFolder` to `discovery` and `subSetKey` to `model` so consumers can distinguish model
+    discovery streams from standard network discovery scans.
+  * For device-scoped partial configuration operations (`deviceId` set, `subType` set to `config`),
+    `subSetKey` scopes an individual entry within `pointset.points`, `discovery.scans`, or
+    `blobset.blobs` using value-only entry payloads (`config_pointset_point.json`,
+    `config_discovery_family.json`, or `config_blobset_blob.json`) or the string sentinels
+    `"delete"`, `"deleted"`, and `"missing"`. The optional leading underscore accommodates system
+    blob keys (such as `_iot_endpoint_config`); `pointset` and `discovery` keys must start with a
+    lowercase letter (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`).

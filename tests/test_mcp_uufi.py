@@ -39,6 +39,15 @@ class TestUUFIProvider(unittest.TestCase):
         t2 = self.provider.get_topic("config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
         self.assertEqual(t2, "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset")
 
+        t2_sub = self.provider.get_topic(
+            "config",
+            "pointset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_set_key="zone_temp",
+        )
+        self.assertEqual(t2_sub, "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp")
+
         provider_ns = UUFIProvider(
             project_spec="//mqtt/localhost:18833/my_prefix",
             prefix="my_prefix",
@@ -46,6 +55,18 @@ class TestUUFIProvider(unittest.TestCase):
         )
         t3 = provider_ns.get_topic("model", "system", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
         self.assertEqual(t3, "/my_prefix/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/model/system")
+
+        t3_sub = provider_ns.get_topic(
+            "config",
+            "blobset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_set_key="_iot_endpoint_config",
+        )
+        self.assertEqual(
+            t3_sub,
+            "/my_prefix/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/blobset/_iot_endpoint_config",
+        )
 
     def test_pubsub_uri_parsing_and_port_rejection(self):
         """Verifies canonical pubsub:// parsing, :port prohibition, and //pubsub/ rejection."""
@@ -106,8 +127,24 @@ class TestUUFIProvider(unittest.TestCase):
             registry_id="ZZ-TRI-FECTA",
             device_id="AHU-1",
             inner_payload="delete",
+            sub_set_key="zone_temp",
         )
         self.assertEqual(s_env["payload"], "delete")
+        self.assertEqual(s_env["subSetKey"], "zone_temp")
+
+        # Value-only config entry dict with sub_set_key must NOT inject version/timestamp
+        v_env = self.provider.create_envelope(
+            sub_type="config",
+            sub_folder="pointset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            inner_payload={"set_value": 22.5},
+            sub_set_key="zone_temp",
+        )
+        self.assertEqual(v_env["subSetKey"], "zone_temp")
+        self.assertEqual(v_env["payload"], {"set_value": 22.5})
+        self.assertNotIn("version", v_env["payload"])
+        self.assertNotIn("timestamp", v_env["payload"])
 
     def test_publish_config_records_publication(self):
         """Verifies publish_config constructs compliant message and records it."""
@@ -620,6 +657,136 @@ class TestUUFIProvider(unittest.TestCase):
             "_published_messages must be bounded to prevent unbounded memory growth",
         )
 
+    def test_subset_key_publish_delete_query_and_event_filtering(self):
+        """Verifies value-only sub_set_key writes, delete/missing sentinels, query_config, and sub_set_keys filter."""
+        # 1. Value-only write with wait_for_ack
+        def _sim_replace_ack():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            self.assertEqual(
+                rec["topic"],
+                "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+            )
+            env = rec["envelope"]
+            self.assertEqual(env["subSetKey"], "zone_temp")
+            self.assertEqual(env["payload"], {"set_value": 22.5})
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "subSetKey": "zone_temp",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {"set_value": 22.5},
+                },
+            )
+
+        w1 = threading.Thread(target=_sim_replace_ack)
+        w1.start()
+        res_set = self.provider.publish_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            sub_set_key="zone_temp",
+            payload={"set_value": 22.5},
+            wait_for_ack=True,
+            timeout_sec=2.0,
+        )
+        w1.join()
+        self.assertEqual(res_set["status"], "ACKNOWLEDGED")
+        self.assertEqual(res_set["sub_set_key"], "zone_temp")
+        self.assertEqual(res_set["ack"], {"set_value": 22.5})
+
+        # 2. Delete sentinel -> "deleted" Ack
+        def _sim_delete_ack():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            env = rec["envelope"]
+            self.assertEqual(env["payload"], "delete")
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "subSetKey": "zone_temp",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": "deleted",
+                },
+            )
+
+        w2 = threading.Thread(target=_sim_delete_ack)
+        w2.start()
+        res_del = self.provider.publish_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            sub_set_key="zone_temp",
+            payload="delete",
+            wait_for_ack=True,
+            timeout_sec=2.0,
+        )
+        w2.join()
+        self.assertEqual(res_del["ack"], "deleted")
+
+        # 3. query_config with sub_set_key -> "missing" sentinel (and PubSub attribute check)
+        ps = UUFIProvider(project_spec="pubsub://tester@my-proj/udmi_uufi", auto_connect=False)
+
+        def _sim_ps_query():
+            time.sleep(0.05)
+            rec = ps.get_published_messages()[-1]
+            self.assertEqual(rec["data"], b"null")
+            self.assertEqual(rec["attributes"]["subType"], "config")
+            self.assertEqual(rec["attributes"]["subFolder"], "pointset")
+            self.assertEqual(rec["attributes"]["subSetKey"], "zone_temp")
+            ps.inject_inbound_pubsub_message(
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "subSetKey": "zone_temp",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": rec["attributes"]["transactionId"],
+                    "source": "udmis",
+                    "principal": "tester@",
+                },
+                "missing",
+            )
+
+        w3 = threading.Thread(target=_sim_ps_query)
+        w3.start()
+        q_res = ps.query_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            sub_set_key="zone_temp",
+            timeout_sec=2.0,
+        )
+        w3.join()
+        self.assertEqual(q_res, "missing")
+
+        # 4. MQTT topic fallback extracts subSetKey and poll_events filters by sub_set_keys
+        self.provider.inject_inbound_message(
+            "/uufi/r/ZZ-TRI-FECTA/c/events/discovery/model",
+            {
+                "subType": "events",
+                "subFolder": "discovery",
+                "deviceRegistryId": "ZZ-TRI-FECTA",
+                "payload": {"event_no": 0},
+            },
+        )
+        polled = self.provider.poll_events(cursor=0, sub_set_keys=["model"])
+        self.assertEqual(len(polled["events"]), 1)
+        self.assertEqual(polled["events"][0]["subSetKey"], "model")
+        self.assertEqual(polled["events"][0]["envelope"]["subSetKey"], "model")
+
 
 class TestUUFIJsonRpcProtocol(unittest.TestCase):
     """Verifies JSON-RPC 2.0 protocol handling in UUFIMcpServer."""
@@ -650,6 +817,7 @@ class TestUUFIJsonRpcProtocol(unittest.TestCase):
         self.assertIn("health", names)
         self.assertIn("handshake", names)
         self.assertIn("publish_config", names)
+        self.assertIn("query_config", names)
         self.assertIn("query_state", names)
         self.assertIn("query_system_model", names)
         self.assertIn("update_system_model", names)
@@ -790,6 +958,37 @@ class TestUUFIHttpServerAndClient(unittest.TestCase):
         ):
             with self.assertRaises((TimeoutError, SystemExit)):
                 uufi_server.main()
+        mock_provider.disconnect.assert_called_once()
+
+    def test_cli_publish_config_passes_sub_set_key(self):
+        """Verifies CLI publish-config forwards --sub-set-key to provider.publish_config."""
+        import mcp.uufi.server as uufi_server
+
+        mock_provider = MagicMock()
+        mock_provider.publish_config.return_value = {"status": "DISPATCHED"}
+        argv = [
+            "server.py",
+            "publish-config",
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            '{"set_value": 22.5}',
+            "--sub-set-key",
+            "zone_temp",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            uufi_server, "UUFIProvider", return_value=mock_provider
+        ):
+            uufi_server.main()
+        mock_provider.publish_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            {"set_value": 22.5},
+            wait_for_ack=False,
+            timeout_sec=15.0,
+            sub_set_key="zone_temp",
+        )
         mock_provider.disconnect.assert_called_once()
 
 

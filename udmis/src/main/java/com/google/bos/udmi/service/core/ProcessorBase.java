@@ -40,6 +40,7 @@ import com.google.bos.udmi.service.messaging.ConfigUpdate;
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
 import com.google.bos.udmi.service.messaging.MessageDispatcher.HandlerSpecification;
+import com.google.bos.udmi.service.messaging.MessageDispatcher.SentinelPayload;
 import com.google.bos.udmi.service.messaging.StateUpdate;
 import com.google.bos.udmi.service.messaging.impl.MessageBase;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
@@ -58,6 +59,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import org.jetbrains.annotations.TestOnly;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
@@ -71,6 +73,19 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
 
   public static final String IOT_ACCESS_COMPONENT = "iot-access";
   public static final String PAYLOAD_KEY = "payload";
+  static final Pattern SUBSET_KEY_ENVELOPE_PATTERN =
+      Pattern.compile("^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$");
+  static final Pattern SUBSET_KEY_STRICT_PATTERN =
+      Pattern.compile("^[a-z][a-z0-9]*(_[a-z0-9]+)*$");
+  static final String DELETE_SENTINEL = "delete";
+  static final String DELETED_SENTINEL = "deleted";
+  static final String MISSING_SENTINEL = "missing";
+  static final String CONTROL_KEY = "control";
+  private static final Map<SubFolder, SubSetConfigSpec> SUBSET_CONFIG_SPECS = Map.of(
+      SubFolder.POINTSET, new SubSetConfigSpec("points", SUBSET_KEY_STRICT_PATTERN),
+      SubFolder.DISCOVERY, new SubSetConfigSpec("scans", SUBSET_KEY_STRICT_PATTERN),
+      SubFolder.BLOBSET, new SubSetConfigSpec("blobs", SUBSET_KEY_ENVELOPE_PATTERN)
+  );
   private static final String RESET_CONFIG_VALUE = "reset_config";
   private static final String BREAK_CONFIG_VALUE = "break_json";
   private static final String EXTRA_FIELD_KEY = "extra_field";
@@ -149,14 +164,75 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return null;
   }
 
+  static boolean isDeviceScopedSubSet(Envelope envelope) {
+    return envelope != null && isNotEmpty(envelope.deviceId) && envelope.subSetKey != null;
+  }
+
+  static SubSetConfigSpec validateSubSetConfigRequest(SubFolder subFolder, String subSetKey) {
+    SubSetConfigSpec spec = subFolder == null ? null : SUBSET_CONFIG_SPECS.get(subFolder);
+    if (spec == null) {
+      throw new IllegalArgumentException(
+          "Partial subSetKey config updates are not supported for subFolder: " + subFolder);
+    }
+    if (!isNotEmpty(subSetKey) || !spec.keyPattern().matcher(subSetKey).matches()) {
+      throw new IllegalArgumentException(
+          "Invalid subSetKey '" + subSetKey + "' for config/" + subFolder);
+    }
+    return spec;
+  }
+
+  private static boolean isDeleteSentinel(Object rawPayload) {
+    if (rawPayload instanceof SentinelPayload sentinel) {
+      return DELETE_SENTINEL.equals(sentinel.value);
+    }
+    return rawPayload instanceof String str && DELETE_SENTINEL.equals(str);
+  }
+
+  private static void validateSubSetPayload(Object rawPayload) {
+    if (rawPayload instanceof SentinelPayload sentinel) {
+      if (!DELETE_SENTINEL.equals(sentinel.value)) {
+        throw new IllegalArgumentException(
+            "Unsupported string sentinel payload '" + sentinel.value
+                + "' for partial config update");
+      }
+      return;
+    }
+    if (rawPayload instanceof String str) {
+      if (!DELETE_SENTINEL.equals(str)) {
+        throw new IllegalArgumentException(
+            "Unsupported string sentinel payload '" + str + "' for partial config update");
+      }
+      return;
+    }
+    if (rawPayload instanceof Map<?, ?> payloadMap) {
+      if (payloadMap.containsKey(CONTROL_KEY)) {
+        throw new IllegalArgumentException(
+            "Client-originated control payload is not permitted on config writes");
+      }
+      return;
+    }
+    throw new IllegalArgumentException(
+        "Partial config update payload must be a JSON object or '" + DELETE_SENTINEL + "'");
+  }
+
   protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
     // TODO: This should really be pushed down to ReflectProcessor, not sure why it's here.
     SubFolder subFolder = envelope.subFolder;
+    boolean partialSubSet = newLastStart == null && isDeviceScopedSubSet(envelope);
+    SubSetConfigSpec subSetSpec = null;
+    if (partialSubSet) {
+      subSetSpec = validateSubSetConfigRequest(subFolder, envelope.subSetKey);
+      validateSubSetPayload(payload);
+    }
+
     debug(format("Modifying device config %s/%s/%s %s", envelope.deviceRegistryId,
         envelope.deviceId, subFolder, envelope.transactionId));
 
+    final SubSetConfigSpec activeSpec = subSetSpec;
     String configUpdate = iotAccess.modifyConfig(
-        envelope, previous -> updateConfig(previous, envelope, payload, newLastStart));
+        envelope, previous -> partialSubSet
+            ? updateSubSetConfig(previous, envelope, payload, activeSpec)
+            : updateConfig(previous, envelope, payload, newLastStart));
 
     if (configUpdate == null) {
       return null;
@@ -164,6 +240,9 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     Envelope useAttributes = deepCopy(envelope);
     ifNotNullThen(newLastStart, start -> useAttributes.subType = SubType.CONFIG);
     useAttributes.subFolder = UPDATE;
+    if (partialSubSet) {
+      useAttributes.subSetKey = null;
+    }
     checkState(useAttributes.subType == SubType.CONFIG);
     debug("Acknowledging config/%s %s %s", subFolder, useAttributes.transactionId,
         isoConvert(newLastStart));
@@ -296,6 +375,45 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return envelope;
   }
 
+  private String updateSubSetConfig(Entry<Long, String> previous, Envelope attributes,
+      Object rawPayload, SubSetConfigSpec spec) {
+    final Map<String, Object> fullConfig;
+    try {
+      String prevVal = previous != null ? previous.getValue() : null;
+      fullConfig = asMap(isNotEmpty(prevVal) ? prevVal : EMPTY_JSON);
+    } catch (Exception e) {
+      throw new PreviousParseException("parsing previous config", e);
+    }
+
+    String subFolderKey = attributes.subFolder.value();
+    String subSetKey = attributes.subSetKey;
+    final String reason;
+    if (isDeleteSentinel(rawPayload)) {
+      Map<String, Object> subFolderMap = getSubMapNull(fullConfig, subFolderKey);
+      Map<String, Object> entriesMap = getSubMapNull(subFolderMap, spec.containerField());
+      if (entriesMap == null || !entriesMap.containsKey(subSetKey)) {
+        return null;
+      }
+      entriesMap.remove(subSetKey);
+      reason = subFolderKey + "/" + subSetKey + ":delete";
+    } else {
+      Map<String, Object> entryMap = new HashMap<>(mapCast(rawPayload));
+      Map<String, Object> subFolderMap = getSubMapDefault(fullConfig, subFolderKey);
+      Map<String, Object> entriesMap = getSubMapDefault(subFolderMap, spec.containerField());
+      entriesMap.put(subSetKey, entryMap);
+      reason = subFolderKey + "/" + subSetKey;
+    }
+
+    String updateTimestamp = isoConvert();
+    fullConfig.put(TIMESTAMP_KEY, updateTimestamp);
+    fullConfig.put(VERSION_KEY, UDMI_VERSION);
+
+    Long prevVersion = previous != null ? previous.getKey() : null;
+    augmentPayload(fullConfig, attributes.transactionId, prevVersion);
+    mungeConfigDebug(attributes, updateTimestamp, reason);
+    return compressJsonString(fullConfig, MAX_CONFIG_LENGTH);
+  }
+
   private String updateConfig(Entry<Long, String> previous, Envelope attributes,
       Object rawPayload, Date newLastStart) {
     if (rawPayload instanceof String stringPayload) {
@@ -425,6 +543,9 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     if (sidecar != null) {
       sidecar.shutdown();
     }
+  }
+
+  record SubSetConfigSpec(String containerField, Pattern keyPattern) {
   }
 
   /**

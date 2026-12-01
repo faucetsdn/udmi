@@ -107,6 +107,7 @@ class UUFIClient:
         payload: Union[Dict[str, Any], str],
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
+        sub_set_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Publish device configuration update to the UUFI bus."""
         params: Dict[str, Any] = {
@@ -115,6 +116,8 @@ class UUFIClient:
             "sub_folder": sub_folder,
             "payload": payload,
         }
+        if sub_set_key is not None:
+            params["sub_set_key"] = sub_set_key
         if wait_for_ack:
             params["wait_for_ack"] = True
             params["timeout_sec"] = timeout_sec
@@ -122,6 +125,29 @@ class UUFIClient:
             "publish_config",
             params,
             timeout=(timeout_sec + 5.0) if wait_for_ack else None,
+        )
+
+    def query_config(
+        self,
+        registry_id: str,
+        device_id: str,
+        sub_folder: str,
+        sub_set_key: Optional[str] = None,
+        timeout_sec: float = 15.0,
+    ) -> Any:
+        """Query active device configuration on the UUFI bus and wait for correlated reply."""
+        params: Dict[str, Any] = {
+            "registry_id": registry_id,
+            "device_id": device_id,
+            "sub_folder": sub_folder,
+            "timeout_sec": timeout_sec,
+        }
+        if sub_set_key is not None:
+            params["sub_set_key"] = sub_set_key
+        return self.call_rpc(
+            "query_config",
+            params,
+            timeout=timeout_sec + 5.0,
         )
 
     def query_state(
@@ -184,17 +210,21 @@ class UUFIClient:
         sub_folders: Optional[List[str]] = None,
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
+        sub_set_keys: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Poll inbound device messages delivered over the UUFI bus."""
+        params: Dict[str, Any] = {
+            "cursor": cursor,
+            "timeout_sec": timeout_sec,
+            "sub_types": sub_types,
+            "sub_folders": sub_folders,
+            "registry_id": registry_id,
+            "device_id": device_id,
+        }
+        if sub_set_keys is not None:
+            params["sub_set_keys"] = sub_set_keys
         return self.call_rpc(
             "poll_events",
-            {
-                "cursor": cursor,
-                "timeout_sec": timeout_sec,
-                "sub_types": sub_types,
-                "sub_folders": sub_folders,
-                "registry_id": registry_id,
-                "device_id": device_id,
-            },
+            params,
             timeout=(timeout_sec + 5.0) if timeout_sec > 0 else None,
         )

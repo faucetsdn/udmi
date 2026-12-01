@@ -1424,7 +1424,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     cfgEnv.source = "pubsub+app";
     cfgEnv.principal = "app@";
     cfgEnv.transactionId = "UUFI:ps-subset-ack";
-    inPeer.publish(new Bundle(cfgEnv, Map.of("points", Map.of("zone_temp", Map.of()))));
+    inPeer.publish(new Bundle(cfgEnv, Map.of("set_value", 22.5)));
 
     // 2. Provider-scoped request (deviceId == null, providerId + subSetKey) -> Control Error reply
     Envelope providerReq = new Envelope();
@@ -1511,6 +1511,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     deviceTransport.deviceId = "dev-1";
     deviceTransport.subType = SubType.CONFIG;
     deviceTransport.subFolder = SubFolder.POINTSET;
+    deviceTransport.subSetKey = "zone_temp";
 
     Map<String, Object> subsetWrapper = new HashMap<>();
     subsetWrapper.put("subType", "config");
@@ -1528,6 +1529,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     providerTransport.deviceRegistryId = "reg-1";
     providerTransport.subType = SubType.CONFIG;
     providerTransport.subFolder = SubFolder.DISCOVERY;
+    providerTransport.subSetKey = "model";
 
     Map<String, Object> providerWrapper = new HashMap<>();
     providerWrapper.put("subType", "config");
@@ -1600,6 +1602,578 @@ public class UufiProcessorTest extends ProcessorTestBase {
         "Outbound UUFI MQTT wrapper must preserve providerId");
     assertEquals("model", wrapped.get("subSetKey"),
         "Outbound UUFI MQTT wrapper must preserve subSetKey");
+  }
+
+  /**
+   * Test value-only partial config updates for pointset.points, discovery.scans, and blobset.blobs,
+   * verifying wholesale entry replacement, sibling & block-level field preservation, and clean
+   * bus/reflect envelope subSetKey clearing.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void subSetKeyReplacePreservesSiblingsAcrossSubFoldersTest() {
+    final String[] storedConfig = {
+        stringify(Map.of(
+            "version", TEST_VERSION,
+            "timestamp", "2026-11-24T19:00:00Z",
+            "pointset", Map.of(
+                "sample_rate_sec", 10,
+                "points", Map.of(
+                    "existing_pt", Map.of("set_value", 10),
+                    "zone_temp", Map.of("set_value", 19, "units", "C"))),
+            "discovery", Map.of(
+                "generation", "2026-11-24T00:00:00Z",
+                "scans", Map.of("existing_scan", Map.of("family", "ipv4"))),
+            "blobset", Map.of(
+                "blobs", Map.of("existing_blob", Map.of("phase", "final")))))
+    };
+
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      synchronized (storedConfig) {
+        Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+        String updated = munger.apply(new SimpleEntry<>(1L, storedConfig[0]));
+        if (updated != null) {
+          storedConfig[0] = updated;
+        }
+        return updated;
+      }
+    });
+
+    Envelope ptTransport = new Envelope();
+    ptTransport.source = "app-1";
+    ptTransport.gatewayId = "uufi";
+    ptTransport.deviceRegistryId = "reg-1";
+    ptTransport.deviceId = "dev-1";
+    ptTransport.subType = SubType.CONFIG;
+    ptTransport.subFolder = SubFolder.POINTSET;
+    ptTransport.subSetKey = "zone_temp";
+
+    Map<String, Object> ptReq = new HashMap<>();
+    ptReq.put("subType", "config");
+    ptReq.put("subFolder", "pointset");
+    ptReq.put("deviceRegistryId", "reg-1");
+    ptReq.put("deviceId", "dev-1");
+    ptReq.put("subSetKey", "zone_temp");
+    ptReq.put("principal", TEST_PRINCIPAL);
+    ptReq.put("transactionId", "UUFI:sub-pt");
+    ptReq.put("payload", Map.of("set_value", 22.5));
+
+    Envelope discTransport = new Envelope();
+    discTransport.source = "app-1";
+    discTransport.gatewayId = "uufi";
+    discTransport.deviceRegistryId = "reg-1";
+    discTransport.deviceId = "dev-1";
+    discTransport.subType = SubType.CONFIG;
+    discTransport.subFolder = SubFolder.DISCOVERY;
+    discTransport.subSetKey = "bacnet_nightly";
+
+    Map<String, Object> discReq = new HashMap<>();
+    discReq.put("subType", "config");
+    discReq.put("subFolder", "discovery");
+    discReq.put("deviceRegistryId", "reg-1");
+    discReq.put("deviceId", "dev-1");
+    discReq.put("subSetKey", "bacnet_nightly");
+    discReq.put("principal", TEST_PRINCIPAL);
+    discReq.put("transactionId", "UUFI:sub-disc");
+    discReq.put("payload", Map.of("family", "bacnet", "scan_duration_sec", 60));
+
+    Envelope blobTransport = new Envelope();
+    blobTransport.source = "app-1";
+    blobTransport.gatewayId = "uufi";
+    blobTransport.deviceRegistryId = "reg-1";
+    blobTransport.deviceId = "dev-1";
+    blobTransport.subType = SubType.CONFIG;
+    blobTransport.subFolder = SubFolder.BLOBSET;
+    blobTransport.subSetKey = "_iot_endpoint_config";
+
+    Map<String, Object> blobReq = new HashMap<>();
+    blobReq.put("subType", "config");
+    blobReq.put("subFolder", "blobset");
+    blobReq.put("deviceRegistryId", "reg-1");
+    blobReq.put("deviceId", "dev-1");
+    blobReq.put("subSetKey", "_iot_endpoint_config");
+    blobReq.put("principal", TEST_PRINCIPAL);
+    blobReq.put("transactionId", "UUFI:sub-blob");
+    blobReq.put("payload", Map.of("phase", "final", "generation", "2026-11-30T00:00:00Z"));
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(ptTransport, ptReq));
+      getReverseDispatcher().publish(new Bundle(discTransport, discReq));
+      getReverseDispatcher().publish(new Bundle(blobTransport, blobReq));
+    });
+
+    Map<String, Object> finalConfig = toMap(storedConfig[0]);
+    Map<String, Object> pointset = (Map<String, Object>) finalConfig.get("pointset");
+    assertEquals(10, pointset.get("sample_rate_sec"), "block-level field must be preserved");
+    Map<String, Object> points = (Map<String, Object>) pointset.get("points");
+    assertEquals(Map.of("set_value", 10), points.get("existing_pt"));
+    assertEquals(Map.of("set_value", 22.5), points.get("zone_temp"),
+        "zone_temp must be wholesale replaced without stale 'units' field");
+
+    Map<String, Object> discovery = (Map<String, Object>) finalConfig.get("discovery");
+    assertEquals("2026-11-24T00:00:00Z", discovery.get("generation"));
+    Map<String, Object> scans = (Map<String, Object>) discovery.get("scans");
+    assertEquals(Map.of("family", "ipv4"), scans.get("existing_scan"));
+    assertEquals(Map.of("family", "bacnet", "scan_duration_sec", 60),
+        scans.get("bacnet_nightly"));
+
+    Map<String, Object> blobset = (Map<String, Object>) finalConfig.get("blobset");
+    Map<String, Object> blobs = (Map<String, Object>) blobset.get("blobs");
+    assertEquals(Map.of("phase", "final"), blobs.get("existing_blob"));
+    assertEquals(Map.of("phase", "final", "generation", "2026-11-30T00:00:00Z"),
+        blobs.get("_iot_endpoint_config"));
+
+    // Verify UUFI Acks return value-only entry payloads (no version/timestamp) and internal bus
+    // publishes clear subSetKey.
+    Map<String, Map<String, Object>> uufiAcks = new HashMap<>();
+    int busCount = 0;
+    for (int i = 0; i < captured.size(); i++) {
+      Envelope env = capturedEnvelopes.get(i);
+      if ("uufi".equals(env.gatewayId)) {
+        uufiAcks.put(env.transactionId, toMap(captured.get(i)));
+      } else {
+        busCount++;
+        assertNull(env.subFolder, "Internal bus config publish must have null subFolder");
+        assertNull(env.subSetKey, "Internal bus config publish must clear subSetKey");
+      }
+    }
+    assertEquals(3, busCount, "Expected 3 internal bus config forwards");
+    assertEquals(3, uufiAcks.size(), "Expected 3 UUFI value-only Acks");
+
+    Map<String, Object> ptAck = (Map<String, Object>) uufiAcks.get("UUFI:sub-pt").get("payload");
+    assertEquals(Map.of("set_value", 22.5), ptAck);
+    assertFalse(ptAck.containsKey("version"));
+    assertFalse(ptAck.containsKey("timestamp"));
+    assertEquals("zone_temp", uufiAcks.get("UUFI:sub-pt").get("subSetKey"));
+
+    Map<String, Object> discAck =
+        (Map<String, Object>) uufiAcks.get("UUFI:sub-disc").get("payload");
+    assertEquals(Map.of("family", "bacnet", "scan_duration_sec", 60), discAck);
+    assertEquals("bacnet_nightly", uufiAcks.get("UUFI:sub-disc").get("subSetKey"));
+
+    Map<String, Object> blobAck =
+        (Map<String, Object>) uufiAcks.get("UUFI:sub-blob").get("payload");
+    assertEquals(Map.of("phase", "final", "generation", "2026-11-30T00:00:00Z"), blobAck);
+    assertEquals("_iot_endpoint_config", uufiAcks.get("UUFI:sub-blob").get("subSetKey"));
+
+    // Verify UDMI-REFLECT config/update messages cleared subSetKey
+    ArgumentCaptor<String> cmdCaptor = ArgumentCaptor.forClass(String.class);
+    verify(provider, times(3)).sendCommand(any(Envelope.class), eq(SubFolder.UDMI),
+        cmdCaptor.capture());
+    for (String cmd : cmdCaptor.getAllValues()) {
+      Map<String, Object> reflectedEnv = toMap(cmd);
+      assertEquals("update", reflectedEnv.get("subFolder"));
+      assertNull(reflectedEnv.get("subSetKey"), "Reflected config/update must clear subSetKey");
+    }
+  }
+
+  /**
+   * Test "delete" sentinel on present key returns "deleted" and mutates config, while second
+   * "delete" on absent key skips config write/reflect/bus and returns "missing".
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void subSetKeyDeletePresentAndAbsentTest() {
+    final String[] storedConfig = {
+        stringify(Map.of(
+            "version", TEST_VERSION,
+            "timestamp", "2026-11-24T19:00:00Z",
+            "pointset", Map.of("points", Map.of(
+                "keep_pt", Map.of("set_value", 1),
+                "drop_pt", Map.of("set_value", 2)))))
+    };
+    final int[] persistCount = {0};
+
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+      String updated = munger.apply(new SimpleEntry<>(1L, storedConfig[0]));
+      if (updated != null) {
+        storedConfig[0] = updated;
+        persistCount[0]++;
+      }
+      return updated;
+    });
+
+    Envelope transport = new Envelope();
+    transport.source = "app-1";
+    transport.gatewayId = "uufi";
+    transport.deviceRegistryId = "reg-1";
+    transport.deviceId = "dev-1";
+    transport.subType = SubType.CONFIG;
+    transport.subFolder = SubFolder.POINTSET;
+    transport.subSetKey = "drop_pt";
+
+    Map<String, Object> del1 = new HashMap<>();
+    del1.put("subType", "config");
+    del1.put("subFolder", "pointset");
+    del1.put("deviceRegistryId", "reg-1");
+    del1.put("deviceId", "dev-1");
+    del1.put("subSetKey", "drop_pt");
+    del1.put("principal", TEST_PRINCIPAL);
+    del1.put("transactionId", "UUFI:del-1");
+    del1.put("payload", "delete");
+
+    Map<String, Object> del2 = new HashMap<>(del1);
+    del2.put("transactionId", "UUFI:del-2");
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(transport, del1));
+      // Wait for first delete to complete before sending second delete
+      long deadline = System.currentTimeMillis() + 5000;
+      while (persistCount[0] == 0 && System.currentTimeMillis() < deadline) {
+        try {
+          Thread.sleep(10);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          break;
+        }
+      }
+      getReverseDispatcher().publish(new Bundle(transport, del2));
+    });
+
+    assertEquals(1, persistCount[0], "Second delete of absent key must skip config write");
+    Map<String, Object> points = (Map<String, Object>)
+        ((Map<String, Object>) toMap(storedConfig[0]).get("pointset")).get("points");
+    assertEquals(Map.of("set_value", 1), points.get("keep_pt"));
+    assertFalse(points.containsKey("drop_pt"), "drop_pt must be removed");
+
+    Map<String, Map<String, Object>> uufiReplies = new HashMap<>();
+    int busCount = 0;
+    for (int i = 0; i < captured.size(); i++) {
+      Envelope env = capturedEnvelopes.get(i);
+      if ("uufi".equals(env.gatewayId)) {
+        uufiReplies.put(env.transactionId, toMap(captured.get(i)));
+      } else {
+        busCount++;
+        assertNull(env.subSetKey);
+      }
+    }
+    assertEquals(1, busCount, "Only the mutating delete should publish to internal bus");
+    assertEquals("deleted", uufiReplies.get("UUFI:del-1").get("payload"));
+    assertEquals("drop_pt", uufiReplies.get("UUFI:del-1").get("subSetKey"));
+    assertEquals("missing", uufiReplies.get("UUFI:del-2").get("payload"));
+    assertEquals("drop_pt", uufiReplies.get("UUFI:del-2").get("subSetKey"));
+    verify(provider, times(1)).sendCommand(any(Envelope.class), eq(SubFolder.UDMI), any());
+  }
+
+  /**
+   * Test single-entry subSetKey Query returns value-only entry when present, "missing" when absent,
+   * and rejects non-CONFIG subSetKey queries.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void subSetKeySingleEntryQueryTest() {
+    String storedConfig = stringify(Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:00Z",
+        "pointset", Map.of("points", Map.of("zone_temp", Map.of("set_value", 21.5))),
+        "blobset", Map.of("blobs", Map.of("_iot_endpoint_config", Map.of("phase", "final")))));
+    when(provider.fetchConfig("reg-1", "dev-1")).thenReturn(new SimpleEntry<>(1L, storedConfig));
+
+    Envelope ptPresentT = new Envelope();
+    ptPresentT.source = "app-1";
+    ptPresentT.gatewayId = "uufi";
+    ptPresentT.deviceRegistryId = "reg-1";
+    ptPresentT.deviceId = "dev-1";
+    ptPresentT.subType = SubType.CONFIG;
+    ptPresentT.subFolder = SubFolder.POINTSET;
+    ptPresentT.subSetKey = "zone_temp";
+
+    Map<String, Object> queryPresent = new HashMap<>();
+    queryPresent.put("subType", "config");
+    queryPresent.put("subFolder", "pointset");
+    queryPresent.put("deviceRegistryId", "reg-1");
+    queryPresent.put("deviceId", "dev-1");
+    queryPresent.put("subSetKey", "zone_temp");
+    queryPresent.put("principal", TEST_PRINCIPAL);
+    queryPresent.put("transactionId", "UUFI:q-present");
+    queryPresent.put("payload", null);
+
+    Envelope ptAbsentT = new Envelope();
+    ptAbsentT.source = "app-1";
+    ptAbsentT.gatewayId = "uufi";
+    ptAbsentT.deviceRegistryId = "reg-1";
+    ptAbsentT.deviceId = "dev-1";
+    ptAbsentT.subType = SubType.CONFIG;
+    ptAbsentT.subFolder = SubFolder.POINTSET;
+    ptAbsentT.subSetKey = "absent_pt";
+
+    Map<String, Object> queryAbsent = new HashMap<>(queryPresent);
+    queryAbsent.put("subSetKey", "absent_pt");
+    queryAbsent.put("transactionId", "UUFI:q-absent");
+
+    Envelope blobT = new Envelope();
+    blobT.source = "app-1";
+    blobT.gatewayId = "uufi";
+    blobT.deviceRegistryId = "reg-1";
+    blobT.deviceId = "dev-1";
+    blobT.subType = SubType.CONFIG;
+    blobT.subFolder = SubFolder.BLOBSET;
+    blobT.subSetKey = "_iot_endpoint_config";
+
+    Map<String, Object> queryBlob = new HashMap<>(queryPresent);
+    queryBlob.put("subFolder", "blobset");
+    queryBlob.put("subSetKey", "_iot_endpoint_config");
+    queryBlob.put("transactionId", "UUFI:q-blob");
+
+    Envelope stateT = new Envelope();
+    stateT.source = "app-1";
+    stateT.gatewayId = "uufi";
+    stateT.deviceRegistryId = "reg-1";
+    stateT.deviceId = "dev-1";
+    stateT.subType = SubType.STATE;
+    stateT.subFolder = SubFolder.POINTSET;
+    stateT.subSetKey = "zone_temp";
+
+    Map<String, Object> queryStateErr = new HashMap<>(queryPresent);
+    queryStateErr.put("subType", "state");
+    queryStateErr.put("transactionId", "UUFI:q-state-err");
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(ptPresentT, queryPresent));
+      getReverseDispatcher().publish(new Bundle(ptAbsentT, queryAbsent));
+      getReverseDispatcher().publish(new Bundle(blobT, queryBlob));
+      getReverseDispatcher().publish(new Bundle(stateT, queryStateErr));
+    });
+
+    assertEquals(4, captured.size(), "Expected 4 query replies");
+    Map<String, Map<String, Object>> byTxn = new HashMap<>();
+    for (Object item : captured) {
+      Map<String, Object> m = toMap(item);
+      byTxn.put((String) m.get("transactionId"), m);
+    }
+
+    Map<String, Object> presentPayload =
+        (Map<String, Object>) byTxn.get("UUFI:q-present").get("payload");
+    assertEquals(Map.of("set_value", 21.5), presentPayload);
+    assertFalse(presentPayload.containsKey("version"));
+    assertFalse(presentPayload.containsKey("timestamp"));
+
+    assertEquals("missing", byTxn.get("UUFI:q-absent").get("payload"));
+    assertEquals(Map.of("phase", "final"), byTxn.get("UUFI:q-blob").get("payload"));
+
+    UufiControl stateErrCtrl =
+        convertTo(UufiControl.class, byTxn.get("UUFI:q-state-err").get("payload"));
+    assertNotNull(stateErrCtrl.control);
+    assertEquals(Level.ERROR.value(), stateErrCtrl.control.status.level);
+  }
+
+  /**
+   * Test fail-fast rejection for unsupported subFolders, invalid subSetKey patterns,
+   * invalid client string sentinels, and topic/wrapper subSetKey mismatches.
+   */
+  @Test
+  public void subSetKeyValidationAndMismatchRejectionTest() {
+    // 1. Unsupported subFolder (config/system/foo)
+    Envelope sysT = new Envelope();
+    sysT.source = "app-1";
+    sysT.gatewayId = "uufi";
+    sysT.deviceRegistryId = "reg-1";
+    sysT.deviceId = "dev-1";
+    sysT.subType = SubType.CONFIG;
+    sysT.subFolder = SubFolder.SYSTEM;
+    sysT.subSetKey = "foo";
+    Map<String, Object> sysReq = new HashMap<>();
+    sysReq.put("subType", "config");
+    sysReq.put("subFolder", "system");
+    sysReq.put("deviceRegistryId", "reg-1");
+    sysReq.put("deviceId", "dev-1");
+    sysReq.put("subSetKey", "foo");
+    sysReq.put("principal", TEST_PRINCIPAL);
+    sysReq.put("transactionId", "UUFI:err-sys");
+    sysReq.put("payload", Map.of("min_loglevel", 200));
+
+    // 2. Leading underscore rejected on pointset
+    Envelope leadT = new Envelope();
+    leadT.source = "app-1";
+    leadT.gatewayId = "uufi";
+    leadT.deviceRegistryId = "reg-1";
+    leadT.deviceId = "dev-1";
+    leadT.subType = SubType.CONFIG;
+    leadT.subFolder = SubFolder.POINTSET;
+    leadT.subSetKey = "_bad_point";
+    Map<String, Object> leadReq = new HashMap<>(sysReq);
+    leadReq.put("subFolder", "pointset");
+    leadReq.put("subSetKey", "_bad_point");
+    leadReq.put("transactionId", "UUFI:err-lead");
+    leadReq.put("payload", Map.of("set_value", 1));
+
+    // 3. Invalid client string sentinel ("deleted")
+    Envelope sentT = new Envelope();
+    sentT.source = "app-1";
+    sentT.gatewayId = "uufi";
+    sentT.deviceRegistryId = "reg-1";
+    sentT.deviceId = "dev-1";
+    sentT.subType = SubType.CONFIG;
+    sentT.subFolder = SubFolder.POINTSET;
+    sentT.subSetKey = "zone_temp";
+    Map<String, Object> sentReq = new HashMap<>(leadReq);
+    sentReq.put("subSetKey", "zone_temp");
+    sentReq.put("transactionId", "UUFI:err-sentinel");
+    sentReq.put("payload", "deleted");
+
+    // 4. Topic has subSetKey, wrapper omits subSetKey
+    Map<String, Object> omitReq = new HashMap<>(sentReq);
+    omitReq.remove("subSetKey");
+    omitReq.put("transactionId", "UUFI:err-omit");
+    omitReq.put("payload", Map.of("set_value", 1));
+
+    // 5. Topic has no subSetKey, wrapper includes subSetKey
+    Envelope noKeyT = new Envelope();
+    noKeyT.source = "app-1";
+    noKeyT.gatewayId = "uufi";
+    noKeyT.deviceRegistryId = "reg-1";
+    noKeyT.deviceId = "dev-1";
+    noKeyT.subType = SubType.CONFIG;
+    noKeyT.subFolder = SubFolder.POINTSET;
+    Map<String, Object> extraKeyReq = new HashMap<>(sentReq);
+    extraKeyReq.put("transactionId", "UUFI:err-extra");
+    extraKeyReq.put("payload", Map.of("set_value", 1));
+
+    // 6. Topic subSetKey != wrapper subSetKey
+    Map<String, Object> mismatchReq = new HashMap<>(sentReq);
+    mismatchReq.put("subSetKey", "other_key");
+    mismatchReq.put("transactionId", "UUFI:err-mismatch");
+    mismatchReq.put("payload", Map.of("set_value", 1));
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(sysT, sysReq));
+      getReverseDispatcher().publish(new Bundle(leadT, leadReq));
+      getReverseDispatcher().publish(new Bundle(sentT, sentReq));
+      getReverseDispatcher().publish(new Bundle(sentT, omitReq));
+      getReverseDispatcher().publish(new Bundle(noKeyT, extraKeyReq));
+      getReverseDispatcher().publish(new Bundle(sentT, mismatchReq));
+    });
+
+    verify(provider, never()).modifyConfig(any(Envelope.class), any());
+    assertEquals(6, captured.size(), "Expected 6 Control Error replies");
+    for (Object item : captured) {
+      Map<String, Object> wrapper = toMap(item);
+      UufiControl ctrl = convertTo(UufiControl.class, wrapper.get("payload"));
+      assertNotNull(ctrl.control, "Expected UufiControl reply for " + wrapper.get("transactionId"));
+      assertEquals(Level.ERROR.value(), ctrl.control.status.level);
+    }
+  }
+
+  /**
+   * Test PubSub subSetKey delete (present -> "deleted", absent -> "missing") and invalid key error.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void subSetKeyPubSubDeleteAndValidationTest() {
+    terminateAndWait();
+    UdmiServicePod.resetForTest();
+    super.resetAfter();
+
+    final String psRecv = "ps_sub_in";
+    final String psSend = "ps_sub_target";
+    final String sideQueue = "ps_sub_out";
+
+    EndpointConfiguration config = new EndpointConfiguration();
+    config.name = "uufi";
+    config.protocol = Protocol.LOCAL;
+    config.hostname = TEST_NAMESPACE;
+    config.recv_id = psRecv;
+    config.send_id = psSend;
+    config.side_id = sideQueue;
+
+    UufiProcessor psProcessor = new UufiProcessor(config);
+    psProcessor.setPubSubProtocolForTest(true);
+    UdmiServicePod.putComponent(ProcessorBase.IOT_ACCESS_COMPONENT, () -> provider);
+    psProcessor.activate();
+
+    EndpointConfiguration inPeerConfig = new EndpointConfiguration();
+    inPeerConfig.protocol = Protocol.LOCAL;
+    inPeerConfig.hostname = TEST_NAMESPACE;
+    inPeerConfig.send_id = psRecv;
+    final MessageDispatcherImpl inPeer = new MessageDispatcherImpl(inPeerConfig);
+
+    EndpointConfiguration sidePeerConfig = new EndpointConfiguration();
+    sidePeerConfig.protocol = Protocol.LOCAL;
+    sidePeerConfig.hostname = TEST_NAMESPACE;
+    sidePeerConfig.recv_id = sideQueue;
+    MessageDispatcherImpl sidePeer = new MessageDispatcherImpl(sidePeerConfig);
+    List<Entry<Envelope, Object>> sideMessages =
+        Collections.synchronizedList(new ArrayList<>());
+    sidePeer.registerHandler(Object.class, msg -> {
+      Envelope env = sidePeer.getContinuation(msg).getEnvelope();
+      sideMessages.add(new SimpleEntry<>(env, msg));
+    });
+    sidePeer.activate();
+
+    final String[] storedConfig = {
+        stringify(Map.of(
+            "version", TEST_VERSION,
+            "pointset", Map.of("points", Map.of("zone_temp", Map.of("set_value", 20)))))
+    };
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      synchronized (storedConfig) {
+        Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+        String updated = munger.apply(new SimpleEntry<>(1L, storedConfig[0]));
+        if (updated != null) {
+          storedConfig[0] = updated;
+        }
+        return updated;
+      }
+    });
+
+    Envelope delPresent = new Envelope();
+    delPresent.subType = SubType.CONFIG;
+    delPresent.subFolder = SubFolder.POINTSET;
+    delPresent.deviceRegistryId = "reg-1";
+    delPresent.deviceId = "dev-1";
+    delPresent.subSetKey = "zone_temp";
+    delPresent.source = "pubsub+app";
+    delPresent.principal = "app@";
+    delPresent.transactionId = "UUFI:ps-del-1";
+
+    Envelope delAbsent = new Envelope();
+    delAbsent.subType = SubType.CONFIG;
+    delAbsent.subFolder = SubFolder.POINTSET;
+    delAbsent.deviceRegistryId = "reg-1";
+    delAbsent.deviceId = "dev-1";
+    delAbsent.subSetKey = "no_such_pt";
+    delAbsent.source = "pubsub+app";
+    delAbsent.principal = "app@";
+    delAbsent.transactionId = "UUFI:ps-del-2";
+
+    Envelope badKey = new Envelope();
+    badKey.subType = SubType.CONFIG;
+    badKey.subFolder = SubFolder.POINTSET;
+    badKey.deviceRegistryId = "reg-1";
+    badKey.deviceId = "dev-1";
+    badKey.subSetKey = "Bad-Key";
+    badKey.source = "pubsub+app";
+    badKey.principal = "app@";
+    badKey.transactionId = "UUFI:ps-bad-key";
+
+    inPeer.publish(new Bundle(delPresent, MessageDispatcher.sentinelPayload("delete")));
+    inPeer.publish(new Bundle(delAbsent, MessageDispatcher.sentinelPayload("delete")));
+    inPeer.publish(new Bundle(badKey, Map.of("set_value", 1)));
+
+    ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
+    ((MessageDispatcherImpl) psProcessor.getDispatcher()).awaitShutdown();
+    sidePeer.terminate();
+    sidePeer.awaitShutdown();
+    psProcessor.shutdown();
+
+    assertEquals(3, sideMessages.size(), "Expected 3 PubSub replies");
+    Map<String, Entry<Envelope, Object>> byTxn = new HashMap<>();
+    for (Entry<Envelope, Object> entry : sideMessages) {
+      byTxn.put(entry.getKey().transactionId, entry);
+    }
+
+    assertTrue(byTxn.get("UUFI:ps-del-1").getValue() instanceof SentinelPayload);
+    assertEquals("deleted", ((SentinelPayload) byTxn.get("UUFI:ps-del-1").getValue()).value);
+    assertEquals("zone_temp", byTxn.get("UUFI:ps-del-1").getKey().subSetKey);
+
+    assertTrue(byTxn.get("UUFI:ps-del-2").getValue() instanceof SentinelPayload);
+    assertEquals("missing", ((SentinelPayload) byTxn.get("UUFI:ps-del-2").getValue()).value);
+    assertEquals("no_such_pt", byTxn.get("UUFI:ps-del-2").getKey().subSetKey);
+
+    UufiControl badKeyCtrl = convertTo(UufiControl.class, byTxn.get("UUFI:ps-bad-key").getValue());
+    assertNotNull(badKeyCtrl.control);
+    assertEquals(Level.ERROR.value(), badKeyCtrl.control.status.level);
   }
 
   private UufiProcessor getProcessor() {

@@ -17,7 +17,7 @@
     "subSetKey": {
       "description": "Optional key scoping a logical subset of messages within a subFolder",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+      "pattern": "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "deviceGuid": {
       "description": "Globally unique identifier for the device",

@@ -4,6 +4,8 @@ import static com.google.bos.udmi.service.pod.UdmiServicePod.UDMI_VERSION;
 import static com.google.udmi.util.GeneralUtils.catchToNull;
 import static com.google.udmi.util.GeneralUtils.deepCopy;
 import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
+import static com.google.udmi.util.GeneralUtils.getSubMapNull;
+import static com.google.udmi.util.GeneralUtils.isNotEmpty;
 import static com.google.udmi.util.JsonUtil.convertTo;
 import static com.google.udmi.util.JsonUtil.fromString;
 import static com.google.udmi.util.JsonUtil.isoConvert;
@@ -55,8 +57,6 @@ public class UufiProcessor extends ProcessorBase {
   private static final String UDMIS_SOURCE = "udmis";
   private static final String PUBSUB_UDMIS_SOURCE =
       PubSubPipe.PUBSUB_SOURCE + Common.SOURCE_SEPARATOR + UDMIS_SOURCE;
-  private static final String CONTROL_KEY = "control";
-  private static final String MISSING_SENTINEL = "missing";
 
   private boolean pubSubProtocol;
 
@@ -85,6 +85,12 @@ public class UufiProcessor extends ProcessorBase {
 
   private static boolean hasControlRoot(Object payload) {
     return payload instanceof Map<?, ?> payloadMap && payloadMap.containsKey(CONTROL_KEY);
+  }
+
+  private static void validateEnvelopeSubSetKey(String subSetKey) {
+    if (subSetKey != null && !SUBSET_KEY_ENVELOPE_PATTERN.matcher(subSetKey).matches()) {
+      throw new IllegalArgumentException("Invalid subSetKey: " + subSetKey);
+    }
   }
 
   private static String extractString(Object primary, String fallback) {
@@ -255,6 +261,7 @@ public class UufiProcessor extends ProcessorBase {
             "Missing required UUFI envelope fields: subType=%s, subFolder=%s",
             envelope.subType, envelope.subFolder));
       }
+      validateEnvelopeSubSetKey(envelope.subSetKey);
       Envelope innerEnvelope = deepCopy(envelope);
       innerEnvelope.payload = null;
       innerEnvelope.gatewayId = null;
@@ -380,14 +387,16 @@ public class UufiProcessor extends ProcessorBase {
     Envelope replyCoords = deepCopy(envelope);
     try {
       Envelope innerEnvelope = convertTo(Envelope.class, mutableMap);
-      boolean hasTopicPath = envelope.subType != null || envelope.subFolder != null;
+      boolean hasTopicPath = envelope.subType != null || envelope.subFolder != null
+          || envelope.subSetKey != null;
       if (innerEnvelope.subType == null || innerEnvelope.subFolder == null
           || (envelope.deviceRegistryId != null && innerEnvelope.deviceRegistryId == null)
-          || (envelope.deviceId != null && innerEnvelope.deviceId == null)) {
+          || (envelope.deviceId != null && innerEnvelope.deviceId == null)
+          || (envelope.subSetKey != null && innerEnvelope.subSetKey == null)) {
         String msg = String.format("Missing required UUFI envelope fields: "
-            + "subType=%s, subFolder=%s, registry=%s, device=%s",
+            + "subType=%s, subFolder=%s, registry=%s, device=%s, subSetKey=%s",
             innerEnvelope.subType, innerEnvelope.subFolder,
-            innerEnvelope.deviceRegistryId, innerEnvelope.deviceId);
+            innerEnvelope.deviceRegistryId, innerEnvelope.deviceId, innerEnvelope.subSetKey);
         throw new IllegalArgumentException(msg);
       }
       boolean registryMismatch = hasTopicPath
@@ -398,15 +407,19 @@ public class UufiProcessor extends ProcessorBase {
           ? !Objects.equals(envelope.deviceId, innerEnvelope.deviceId)
           : (envelope.deviceId != null
               && !Objects.equals(envelope.deviceId, innerEnvelope.deviceId));
+      boolean subSetKeyMismatch = hasTopicPath
+          ? !Objects.equals(envelope.subSetKey, innerEnvelope.subSetKey)
+          : (envelope.subSetKey != null
+              && !Objects.equals(envelope.subSetKey, innerEnvelope.subSetKey));
       if ((envelope.subType != null && innerEnvelope.subType != envelope.subType)
           || (envelope.subFolder != null && innerEnvelope.subFolder != envelope.subFolder)
-          || registryMismatch || deviceMismatch) {
-        String msg = String.format("Mismatch between topic coordinates (%s/%s/%s/%s) "
-            + "and inner envelope fields (%s/%s/%s/%s)",
+          || registryMismatch || deviceMismatch || subSetKeyMismatch) {
+        String msg = String.format("Mismatch between topic coordinates (%s/%s/%s/%s/%s) "
+            + "and inner envelope fields (%s/%s/%s/%s/%s)",
             envelope.deviceRegistryId, envelope.deviceId,
-            envelope.subType, envelope.subFolder,
+            envelope.subType, envelope.subFolder, envelope.subSetKey,
             innerEnvelope.deviceRegistryId, innerEnvelope.deviceId,
-            innerEnvelope.subType, innerEnvelope.subFolder);
+            innerEnvelope.subType, innerEnvelope.subFolder, innerEnvelope.subSetKey);
         throw new IllegalArgumentException(msg);
       }
 
@@ -421,6 +434,7 @@ public class UufiProcessor extends ProcessorBase {
       innerEnvelope.principal = reqPrincipal;
       innerEnvelope.transactionId = reqTxnId;
       replyCoords = innerEnvelope;
+      validateEnvelopeSubSetKey(innerEnvelope.subSetKey);
 
       Object innerPayload = (payloadRaw instanceof String strPayload)
           ? MessageDispatcher.sentinelPayload(strPayload) : payloadRaw;
@@ -479,10 +493,13 @@ public class UufiProcessor extends ProcessorBase {
       }
       Envelope busEnvelope = deepCopy(innerEnvelope);
       busEnvelope.subFolder = null;
+      busEnvelope.subSetKey = null;
       Map<String, Object> fullConfig = toMap(configUpdate);
       publish(busEnvelope, fullConfig);
 
-      Object ackPayload = extractSubBlockPayload(fullConfig, innerEnvelope.subFolder);
+      Object ackPayload = isNotEmpty(innerEnvelope.subSetKey)
+          ? extractSubSetEntryPayload(fullConfig, innerEnvelope.subFolder, innerEnvelope.subSetKey)
+          : extractSubBlockPayload(fullConfig, innerEnvelope.subFolder);
       sendUufiSuccessReply(innerEnvelope, reqPrincipal, reqTxnId, ackPayload);
       return;
     }
@@ -492,6 +509,32 @@ public class UufiProcessor extends ProcessorBase {
 
   private void handleStringSentinelWrite(Envelope innerEnvelope, SentinelPayload sentinel,
       String reqPrincipal, String reqTxnId) {
+    if (innerEnvelope.subType == SubType.CONFIG && isDeviceScopedSubSet(innerEnvelope)) {
+      if (Strings.isNullOrEmpty(innerEnvelope.deviceRegistryId)) {
+        throw new IllegalArgumentException(
+            "Missing required deviceRegistryId/deviceId for UUFI config write");
+      }
+      validateSubSetConfigRequest(innerEnvelope.subFolder, innerEnvelope.subSetKey);
+      if (!DELETE_SENTINEL.equals(sentinel.value)) {
+        throw new IllegalArgumentException(
+            "Unsupported string sentinel payload '" + sentinel.value + "' for "
+                + innerEnvelope.subType + "/" + innerEnvelope.subFolder
+                + "/" + innerEnvelope.subSetKey);
+      }
+      String configUpdate = processConfigChange(innerEnvelope, sentinel, null);
+      if (configUpdate != null) {
+        Envelope busEnvelope = deepCopy(innerEnvelope);
+        busEnvelope.subFolder = null;
+        busEnvelope.subSetKey = null;
+        publish(busEnvelope, toMap(configUpdate));
+        sendUufiSuccessReply(innerEnvelope, reqPrincipal, reqTxnId,
+            MessageDispatcher.sentinelPayload(DELETED_SENTINEL));
+      } else {
+        sendUufiSuccessReply(innerEnvelope, reqPrincipal, reqTxnId,
+            MessageDispatcher.sentinelPayload(MISSING_SENTINEL));
+      }
+      return;
+    }
     throw new IllegalArgumentException(
         "Unsupported string sentinel payload '" + sentinel.value + "' for "
             + innerEnvelope.subType + "/" + innerEnvelope.subFolder);
@@ -504,13 +547,27 @@ public class UufiProcessor extends ProcessorBase {
       throw new IllegalArgumentException(
           "Missing required deviceRegistryId/deviceId for UUFI query");
     }
+    if (isNotEmpty(requestEnvelope.subSetKey) && requestEnvelope.subType != SubType.CONFIG) {
+      throw new IllegalArgumentException(
+          "subSetKey queries are only supported for subType 'config', got: "
+              + requestEnvelope.subType);
+    }
 
     switch (requestEnvelope.subType) {
       case CONFIG -> {
+        if (isNotEmpty(requestEnvelope.subSetKey)) {
+          validateSubSetConfigRequest(requestEnvelope.subFolder, requestEnvelope.subSetKey);
+        }
         Map.Entry<Long, String> entry = iotAccess.fetchConfig(registryId, deviceId);
-        Object replyPayload = (entry == null || Strings.isNullOrEmpty(entry.getValue()))
-            ? MessageDispatcher.sentinelPayload(MISSING_SENTINEL)
-            : extractSubBlockPayload(toMap(entry.getValue()), requestEnvelope.subFolder);
+        Object replyPayload;
+        if (entry == null || Strings.isNullOrEmpty(entry.getValue())) {
+          replyPayload = MessageDispatcher.sentinelPayload(MISSING_SENTINEL);
+        } else if (isNotEmpty(requestEnvelope.subSetKey)) {
+          replyPayload = extractSubSetEntryPayload(
+              toMap(entry.getValue()), requestEnvelope.subFolder, requestEnvelope.subSetKey);
+        } else {
+          replyPayload = extractSubBlockPayload(toMap(entry.getValue()), requestEnvelope.subFolder);
+        }
         sendUufiSuccessReply(requestEnvelope, reqPrincipal, reqTxnId, replyPayload);
       }
       case STATE -> {
@@ -560,6 +617,18 @@ public class UufiProcessor extends ProcessorBase {
       default -> throw new IllegalArgumentException(
           "UUFI query not supported for subType: " + requestEnvelope.subType);
     }
+  }
+
+  private Object extractSubSetEntryPayload(Map<String, Object> fullDocument, SubFolder subFolder,
+      String subSetKey) {
+    SubSetConfigSpec spec = validateSubSetConfigRequest(subFolder, subSetKey);
+    Map<String, Object> subBlock = getSubMapNull(fullDocument, subFolder.value());
+    Map<String, Object> container = getSubMapNull(subBlock, spec.containerField());
+    if (container == null || !container.containsKey(subSetKey)
+        || container.get(subSetKey) == null) {
+      return MessageDispatcher.sentinelPayload(MISSING_SENTINEL);
+    }
+    return toMap(container.get(subSetKey));
   }
 
   private Object extractSubBlockPayload(Map<String, Object> fullDocument, SubFolder subFolder) {

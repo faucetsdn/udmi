@@ -6,6 +6,7 @@ import static com.google.udmi.util.Common.GATEWAY_ID_KEY;
 import static com.google.udmi.util.Common.REGISTRY_ID_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SOURCE_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
+import static com.google.udmi.util.Common.SUBSET_KEY;
 import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -172,5 +173,68 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     deviceEvents.subType = SubType.EVENTS;
     assertFalse(SimpleMqttPipe.shouldRetainMessage(new Bundle(deviceEvents, Map.of())),
         "Event messages must not be retained");
+  }
+
+  @Test
+  public void uufiTopicSubSetKeyParsingAndFormatting() {
+    Map<String, String> wholeBlock = parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/pointset");
+    assertEquals("reg", wholeBlock.get(REGISTRY_ID_PROPERTY_KEY));
+    assertEquals("dev", wholeBlock.get(DEVICE_ID_KEY));
+    assertEquals("config", wholeBlock.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("pointset", wholeBlock.get(SUBFOLDER_PROPERTY_KEY));
+    assertNull(wholeBlock.get(SUBSET_KEY));
+    assertEquals("uufi", wholeBlock.get(GATEWAY_ID_KEY));
+
+    Map<String, String> pointSubset =
+        parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/pointset/zone_temp");
+    assertEquals("reg", pointSubset.get(REGISTRY_ID_PROPERTY_KEY));
+    assertEquals("dev", pointSubset.get(DEVICE_ID_KEY));
+    assertEquals("config", pointSubset.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("pointset", pointSubset.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("zone_temp", pointSubset.get(SUBSET_KEY));
+    assertEquals("uufi", pointSubset.get(GATEWAY_ID_KEY));
+
+    Map<String, String> blobSubset =
+        parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/blobset/_iot_endpoint_config");
+    assertEquals("_iot_endpoint_config", blobSubset.get(SUBSET_KEY));
+
+    Map<String, String> registrySubset =
+        parseEnvelopeTopic("/uufi/r/reg/c/events/discovery/model");
+    assertEquals("reg", registrySubset.get(REGISTRY_ID_PROPERTY_KEY));
+    assertNull(registrySubset.get(DEVICE_ID_KEY));
+    assertEquals("events", registrySubset.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("discovery", registrySubset.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("model", registrySubset.get(SUBSET_KEY));
+
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/pointset/"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/pointset/zone_temp/extra"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config"));
+
+    Envelope deviceEnv = new Envelope();
+    deviceEnv.gatewayId = "uufi";
+    deviceEnv.deviceRegistryId = "reg";
+    deviceEnv.deviceId = "dev";
+    deviceEnv.subType = SubType.CONFIG;
+    deviceEnv.subFolder = SubFolder.POINTSET;
+    assertEquals("/uufi/r/reg/d/dev/c/config/pointset",
+        SimpleMqttPipe.makeUufiTopic("default", deviceEnv));
+
+    deviceEnv.subSetKey = "zone_temp";
+    assertEquals("/uufi/r/reg/d/dev/c/config/pointset/zone_temp",
+        SimpleMqttPipe.makeUufiTopic("default", deviceEnv));
+    assertEquals("/ns/uufi/r/reg/d/dev/c/config/pointset/zone_temp",
+        SimpleMqttPipe.makeUufiTopic("ns", deviceEnv));
+
+    Envelope registryEnv = new Envelope();
+    registryEnv.gatewayId = "uufi";
+    registryEnv.deviceRegistryId = "reg";
+    registryEnv.subType = SubType.EVENTS;
+    registryEnv.subFolder = SubFolder.DISCOVERY;
+    registryEnv.subSetKey = "model";
+    assertEquals("/uufi/r/reg/c/events/discovery/model",
+        SimpleMqttPipe.makeUufiTopic("default", registryEnv));
   }
 }

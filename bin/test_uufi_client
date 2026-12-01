@@ -321,6 +321,132 @@ if [ $GOT_ERR -eq 0 ]; then
     exit 1
 fi
 
+# 2d. Partial subSetKey Config Replacement, Sibling Preservation, Delete & Query
+echo "Starting subSetKey partial config lifecycle test..."
+SUBSET_KEY="cooling_request_count"
+SUBSET_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset/$SUBSET_KEY"
+WHOLE_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset"
+
+uufi_config_rpc() {
+    local topic="$1"
+    local txn="$2"
+    local message="$3"
+    local out_file="$4"
+    local fifo=""
+    create_fifo fifo
+    mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_sub" -t "$topic" -F "%p" > "$fifo" &
+    local mosq_pid=$!
+    BG_PIDS+=("$mosq_pid")
+    (
+        while read -r line; do
+            local r_src r_txn
+            r_src=$(echo "$line" | jq -r '.source // empty' 2>/dev/null || true)
+            r_txn=$(echo "$line" | jq -r '.transactionId // empty' 2>/dev/null || true)
+            if [[ "$r_src" == "udmis" && "$r_txn" == "$txn" ]]; then
+                echo "$line" > "$out_file"
+                kill -USR1 $$ 2>/dev/null || true
+                exit 0
+            fi
+        done < "$fifo"
+    ) &
+    local watch_pid=$!
+    BG_PIDS+=("$watch_pid")
+
+    GOT_RPC=0
+    trap "GOT_RPC=1" USR1
+    sleep 2
+    mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_pub" -t "$topic" -m "$message"
+
+    local timeout=20
+    while [ $GOT_RPC -eq 0 ] && [ $timeout -gt 0 ]; do
+        sleep 1
+        timeout=$((timeout - 1))
+    done
+    stop_watcher "$mosq_pid" "$watch_pid"
+    if [ $GOT_RPC -eq 0 ]; then
+        echo "Timed out waiting for UUFI reply on $topic (txn: $txn)" >&2
+        exit 1
+    fi
+}
+
+SUBSET_REPLY_FILE=$(mktemp)
+TEMP_FILES+=("$SUBSET_REPLY_FILE")
+
+# 2d-1. Value-only subSetKey replacement
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_SET_TXN="${TXN_ID}-subset-set"
+SUB_SET_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"set_value\":5}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_SET_TXN" "$SUB_SET_MSG" "$SUBSET_REPLY_FILE"
+SUB_ACK_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_VER=$(jq -r '.payload.version // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_ACK_KEY" != "$SUBSET_KEY" || "$SUB_ACK_VAL" != "5" || -n "$SUB_ACK_VER" ]]; then
+    echo "ERROR: Unexpected subSetKey replace Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey value-only replace SUCCESS!"
+
+# 2d-2. Verify sibling preservation via whole-block query
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_SIB_TXN="${TXN_ID}-subset-sib"
+SUB_SIB_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SIB_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
+uufi_config_rpc "$WHOLE_TOPIC" "$SUB_SIB_TXN" "$SUB_SIB_MSG" "$SUBSET_REPLY_FILE"
+SIB_ORIG=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$SUBSET_REPLY_FILE")
+SIB_NEW=$(jq -r ".payload.points.${SUBSET_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+if [[ "$SIB_ORIG" != "42" || "$SIB_NEW" != "5" ]]; then
+    echo "ERROR: Sibling preservation check failed: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey sibling preservation SUCCESS!"
+
+# 2d-3. Single-entry subSetKey Query (present)
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_QRY1_TXN="${TXN_ID}-subset-qry1"
+SUB_QRY1_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_QRY1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY1_TXN" "$SUB_QRY1_MSG" "$SUBSET_REPLY_FILE"
+SUB_QRY1_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_QRY1_VAL" != "5" ]]; then
+    echo "ERROR: Unexpected single-entry query reply: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey single-entry Query (present) SUCCESS!"
+
+# 2d-4. First "delete" -> "deleted"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_DEL1_TXN="${TXN_ID}-subset-del1"
+SUB_DEL1_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_DEL1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":\"delete\"}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL1_TXN" "$SUB_DEL1_MSG" "$SUBSET_REPLY_FILE"
+SUB_DEL1_PAY=$(jq -r '.payload // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_DEL1_PAY" != "deleted" ]]; then
+    echo "ERROR: Expected 'deleted' Ack on first delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey first delete -> 'deleted' SUCCESS!"
+
+# 2d-5. Second "delete" -> "missing"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_DEL2_TXN="${TXN_ID}-subset-del2"
+SUB_DEL2_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_DEL2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":\"delete\"}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL2_TXN" "$SUB_DEL2_MSG" "$SUBSET_REPLY_FILE"
+SUB_DEL2_PAY=$(jq -r '.payload // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_DEL2_PAY" != "missing" ]]; then
+    echo "ERROR: Expected 'missing' Ack on second delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey second delete -> 'missing' SUCCESS!"
+
+# 2d-6. Single-entry Query after deletion -> "missing"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_QRY2_TXN="${TXN_ID}-subset-qry2"
+SUB_QRY2_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_QRY2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY2_TXN" "$SUB_QRY2_MSG" "$SUBSET_REPLY_FILE"
+SUB_QRY2_PAY=$(jq -r '.payload // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_QRY2_PAY" != "missing" ]]; then
+    echo "ERROR: Expected 'missing' on post-delete query, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey post-delete Query -> 'missing' SUCCESS!"
+
 # 3. System Model Write Rejection Test (inbound model/system write -> UufiControl level 500)
 echo "Starting System Model Write Rejection test..."
 cp "$METADATA_FILE" "${METADATA_FILE}.bak"
