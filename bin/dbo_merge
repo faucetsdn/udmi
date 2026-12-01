@@ -58,18 +58,11 @@ def _extract_bdns_prefix(entity: dict) -> str:
 
 
 def _scan_existing_devices(devices_dir: Path):
-  """Scans existing device dirs for names, GUIDs, and unreadable dirs."""
+  """Scans existing device dirs for names and GUID mappings."""
   existing_dirs = set()
   guid_to_existing_id = {}
-  existing_id_to_guid = {}
-  unreadable_dirs = set()
   if not devices_dir.is_dir():
-    return (
-        existing_dirs,
-        guid_to_existing_id,
-        existing_id_to_guid,
-        unreadable_dirs,
-    )
+    return existing_dirs, guid_to_existing_id
   for dev_dir in sorted(devices_dir.iterdir()):
     if not dev_dir.is_dir():
       continue
@@ -82,22 +75,18 @@ def _scan_existing_devices(devices_dir: Path):
       with open(metadata_path, "r", encoding="utf-8") as f:
         metadata = json.load(f)
     except (OSError, json.JSONDecodeError):
-      unreadable_dirs.add(dev_id)
       continue
     if not isinstance(metadata, dict):
-      unreadable_dirs.add(dev_id)
       continue
     system = metadata.get("system")
     guid = system.get("guid") if isinstance(system, dict) else None
+    if not (isinstance(guid, str) and guid):
+      externals = metadata.get("externals")
+      dbo = externals.get("dbo") if isinstance(externals, dict) else None
+      guid = dbo.get("ext_id") if isinstance(dbo, dict) else None
     if isinstance(guid, str) and guid:
       guid_to_existing_id.setdefault(guid, dev_id)
-      existing_id_to_guid[dev_id] = guid
-  return (
-      existing_dirs,
-      guid_to_existing_id,
-      existing_id_to_guid,
-      unreadable_dirs,
-  )
+  return existing_dirs, guid_to_existing_id
 
 
 def _allocate_bdns_id(prefix: str, reserved_ids: set) -> str:
@@ -145,9 +134,7 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
     # First pass: map every GUID to a unique ID
     guid_to_id = {}
     used_ids = set()
-    existing_dirs, guid_to_existing_id, existing_id_to_guid, unreadable_dirs = (
-        _scan_existing_devices(devices_dir)
-    )
+    existing_dirs, guid_to_existing_id = _scan_existing_devices(devices_dir)
 
     # Priority 1: CSV-mapped devices (authoritative)
     for guid, entity in config.items():
@@ -205,22 +192,21 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
     )
 
     # Preserve codes that are already valid BDNS IDs before allocating new IDs
+    reserved_device_ids = used_ids | existing_dirs
     still_unmatched = []
     for guid, entity in unmatched_devices:
       code = entity.get("code")
       if (
           isinstance(code, str)
           and BDNS_DEVICE_ID_RE.fullmatch(code)
-          and code not in used_ids
-          and code not in unreadable_dirs
-          and existing_id_to_guid.get(code) in (None, guid)
+          and code not in reserved_device_ids
       ):
         guid_to_id[guid] = code
         used_ids.add(code)
+        reserved_device_ids.add(code)
       else:
         still_unmatched.append((guid, entity))
 
-    reserved_device_ids = used_ids | existing_dirs
     for guid, entity in still_unmatched:
       prefix = _extract_bdns_prefix(entity)
       dev_id = _allocate_bdns_id(prefix, reserved_device_ids)

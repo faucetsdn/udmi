@@ -138,18 +138,33 @@ class DboMergeBdnsDeviceIdTest(unittest.TestCase):
       )
       self.assertNotIn("system", vav1)
 
-  def test_idempotent_remerge_preserves_guid_assigned_ids(self):
+  def test_idempotent_remerge_preserves_guid_and_legacy_ext_id(self):
     with tempfile.TemporaryDirectory() as tmp:
       tmp_path = Path(tmp)
       site_dir = tmp_path / "site_model"
+      self._write_device(
+          site_dir,
+          "PMP-9",
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.3",
+              "externals": {"dbo": {"ext_id": "guid-legacy"}},
+          },
+      )
       first_config = {
           "guid-b": {
               "code": "ZZ-TRI-FECTA:ASHP:HP 2-1B",
               "type": "HVAC/ASHP_SS",
           },
+          "guid-legacy": {
+              "code": "ZZ-TRI-FECTA:PMP:PCHWP_1",
+              "type": "HVAC/PMP_SS",
+          },
       }
       self._merge(tmp_path, site_dir, first_config)
       self.assertTrue((site_dir / "devices" / "ASHP-1").is_dir())
+      self.assertTrue((site_dir / "devices" / "PMP-9").is_dir())
+      self.assertFalse((site_dir / "devices" / "PMP-1").exists())
 
       # Adding an entity that sorts earlier must not rename guid-b from ASHP-1
       second_config = {
@@ -176,6 +191,77 @@ class DboMergeBdnsDeviceIdTest(unittest.TestCase):
       )
       self.assertEqual(ashp1["system"]["guid"], "guid-b")
       self.assertEqual(ashp2["system"]["guid"], "guid-a")
+
+  def test_legacy_ext_id_dir_not_clobbered_by_conflicting_bdns_code(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      self._write_device(
+          site_dir,
+          "AC-1",
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.3",
+              "externals": {"dbo": {"ext_id": "guid-old"}},
+          },
+      )
+      dbo_config = {
+          "guid-new": {
+              "code": "AC-1",
+              "type": "HVAC/AC_SS",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      device_dirs = sorted(p.name for p in (site_dir / "devices").iterdir())
+      self.assertEqual(device_dirs, ["AC-1", "AC-2"])
+      ac1 = json.loads(
+          (site_dir / "devices" / "AC-1" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      ac2 = json.loads(
+          (site_dir / "devices" / "AC-2" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      self.assertEqual(ac1["externals"]["dbo"]["ext_id"], "guid-old")
+      self.assertNotIn("system", ac1)
+      self.assertEqual(ac2["system"]["guid"], "guid-new")
+
+  def test_unlinked_physical_dir_not_clobbered_by_matching_bdns_code(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      original_meta = {
+          "timestamp": "2026-01-01T00:00:00Z",
+          "version": "1.5.3",
+      }
+      self._write_device(site_dir, "VAV-1", original_meta)
+      dbo_config = {
+          "guid-virt": {
+              "code": "VAV-1",
+              "type": "HVAC/VAV_SD",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      device_dirs = sorted(p.name for p in (site_dir / "devices").iterdir())
+      self.assertEqual(device_dirs, ["VAV-1", "VAV-2"])
+      vav1 = json.loads(
+          (site_dir / "devices" / "VAV-1" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      vav2 = json.loads(
+          (site_dir / "devices" / "VAV-2" / "metadata.json").read_text(
+              encoding="utf-8"
+          )
+      )
+      self.assertEqual(vav1, original_meta)
+      self.assertEqual(vav2["system"]["guid"], "guid-virt")
 
   def test_edge_cases_null_system_corrupt_json_and_newline_code(self):
     with tempfile.TemporaryDirectory() as tmp:
