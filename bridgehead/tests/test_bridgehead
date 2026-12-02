@@ -281,6 +281,25 @@ rm -f "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pkcs8" "$SITE_MODEL_PATH/devic
 [ ! -e "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pkcs8" ] || failed=1
 [ ! -e "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.crt" ] || failed=1
 
+# 9. Verify reflector/ca.crt and rsa_private.crt persist across Mosquitto container restarts
+echo "Step 9: Verifying persistent CA across Mosquitto restart..."
+CA_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')
+SRV_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')
+docker exec mosquitto rm -f /etc/mosquitto/mosquitto.ready || failed=1
+docker restart mosquitto >/dev/null || failed=1
+MOSQ_READY_AFTER=false
+for _ in $(seq 1 30); do
+    if docker exec mosquitto test -f /etc/mosquitto/mosquitto.ready 2>/dev/null; then
+        MOSQ_READY_AFTER=true
+        break
+    fi
+    sleep 1
+done
+[ "$MOSQ_READY_AFTER" = "true" ] || { echo "ERROR: mosquitto did not become ready after restart"; failed=1; }
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] || { echo "ERROR: reflector/ca.crt was regenerated on mosquitto restart"; failed=1; }
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')" = "$SRV_SHA_BEFORE" ] || { echo "ERROR: reflector/rsa_private.crt was regenerated on mosquitto restart"; failed=1; }
+[ "$(docker exec mosquitto grep -o 'DNS:proxy' /root/udmi/bin/keygen | wc -l)" -le 2 ] || { echo "ERROR: bin/keygen accumulated duplicate DNS:proxy entries on restart"; failed=1; }
+
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"
 else

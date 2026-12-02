@@ -46,7 +46,7 @@ The repository provides the `bin/start_bridgehead` helper script to automate pre
 
 #### What `bin/start_bridgehead` Automates:
 - Creates required host data directories under `bridgehead/var/`.
-- Verifies site model availability and auto-generates missing X.509 reflector certificates (`rsa_private.crt`, `ca.crt`).
+- Verifies site model availability and initializes missing X.509 reflector certificates (`ca.crt`, `rsa_private.crt`). Once initialized, `reflector/ca.crt` is preserved across Mosquitto container restarts, warm/cold resets, and `HOST_IP` changes (only re-signing `rsa_private.crt` under the existing CA when SANs change) so hardware DUTs only need to import `ca.crt` once.
 - Generates a default `.env` configuration file with host IP detection and random tokens if `.env` does not already exist.
 - Pulls missing base images (or validates/pulls the pinned `--version <tag>` images from `ghcr.io/faucetsdn/udmi/`), builds container images (including packaging `bridgeheadManager.war` inside the `udmis` image), launches all services via `docker compose`, and waits until the `udmis` service is initialized and ready.
 
