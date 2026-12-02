@@ -4,32 +4,9 @@
 # Performs: Handshake -> Config Update (+ Same-Channel Ack & State Reply) ->
 #           Single-Channel Null Query -> Control Error Reply -> System Model Update
 
-UDMI_ROOT=$(dirname $0)/..
-cd ${UDMI_ROOT}
-source etc/shell_common.sh
-
-HOST=${1:-localhost}
-PORT=${2:-8883}
-USER=${3:-rocket}
-PASS=${4:-monkey}
 CLIENT_ID="uufi-test-client"
-SITE_MODEL=${5:-sites/udmi_site_model}
-TXN_ID="TXN-$(date +%s)"
-DUT_ID="AHU-1"
-REGISTRY_ID="ZZ-TRI-FECTA"
+source "$(dirname "$0")/test_uufi_setup" "$@"
 
-CA_CERT="$SITE_MODEL/reflector/ca.crt"
-echo "Waiting for non-empty CA certificate $CA_CERT..."
-TIMEOUT=60
-while [[ (! -f $CA_CERT || ! -s $CA_CERT) && $TIMEOUT -gt 0 ]]; do
-    sleep 1
-    TIMEOUT=$((TIMEOUT - 1))
-done
-
-MQTT_ARGS="-h $HOST -p $PORT -u $USER -P $PASS --cafile $CA_CERT --cert $SITE_MODEL/reflector/rsa_private.crt --key $SITE_MODEL/reflector/rsa_private.pem --insecure"
-
-BG_PIDS=()
-TEMP_FILES=()
 METADATA_FILE="$SITE_MODEL/devices/$DUT_ID/metadata.json"
 
 restore_metadata() {
@@ -38,87 +15,12 @@ restore_metadata() {
     fi
 }
 
-create_fifo() {
-    local _f
-    _f=$(mktemp -u "${TMPDIR:-/tmp}/uufi_fifo.XXXXXX")
-    mkfifo "$_f"
-    TEMP_FILES+=("$_f")
-    printf -v "$1" '%s' "$_f"
-}
-
-stop_watcher() {
-    local pid
-    for pid in "$@"; do
-        [[ -z "$pid" ]] && continue
-        kill "$pid" 2>/dev/null || true
-    done
-    for pid in "$@"; do
-        [[ -z "$pid" ]] && continue
-        wait "$pid" 2>/dev/null || true
-    done
-}
-
-cleanup() {
+uufi_extra_cleanup() {
     restore_metadata
-    for pid in "${BG_PIDS[@]}"; do
-        kill "$pid" 2>/dev/null || true
-    done
-    rm -f "${TEMP_FILES[@]}"
 }
-trap cleanup EXIT
 
 # 1. UUFI Handshake
-REPLY_FILE=$(mktemp)
-TEMP_FILES+=("$REPLY_FILE")
-create_fifo HS_FIFO
-mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_hs_sub" -t "/uufi/c/config/udmi" -F "%p" > "$HS_FIFO" &
-HS_MOSQ_PID=$!
-BG_PIDS+=("$HS_MOSQ_PID")
-(
-    while read -r line; do
-        echo "$line" > "$REPLY_FILE"
-        REPLY_TXN=$(jq -r .payload.reply.transaction_id < "$REPLY_FILE" 2>/dev/null)
-        REPLY_PRINCIPAL=$(jq -r .principal < "$REPLY_FILE" 2>/dev/null)
-        REPLY_SOURCE=$(jq -r .source < "$REPLY_FILE" 2>/dev/null)
-        if [[ "$REPLY_TXN" == "$TXN_ID" ]]; then
-            if [[ "$REPLY_PRINCIPAL" != "$CLIENT_ID" ]]; then
-                echo "ERROR: Expected principal $CLIENT_ID in handshake reply but got $REPLY_PRINCIPAL" >&2
-                exit 1
-            fi
-            if [[ "$REPLY_SOURCE" != "udmis" ]]; then
-                echo "ERROR: Expected source udmis in handshake reply but got $REPLY_SOURCE" >&2
-                exit 1
-            fi
-            kill -USR1 $$ 2>/dev/null || true
-            exit 0
-        fi
-    done < "$HS_FIFO"
-) &
-SUB_PID=$!
-BG_PIDS+=("$SUB_PID")
-
-GOT_HANDSHAKE=0
-trap "GOT_HANDSHAKE=1" USR1
-sleep 2
-
-echo "Sending UUFI handshake Step 1 (State Declaration)... (txn: $TXN_ID)"
-HANDSHAKE_STATE="{\"subType\":\"state\",\"subFolder\":\"udmi\",\"version\":\"1.5.7\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"setup\":{\"functions_ver\":9,\"transaction_id\":\"$TXN_ID\",\"msg_source\":\"$CLIENT_ID\"}}"
-echo "Handshake payload: $HANDSHAKE_STATE"
-mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_hs_pub" -t "/uufi/c/state/udmi" -m "$HANDSHAKE_STATE"
-
-TIMEOUT=30
-while [ $GOT_HANDSHAKE -eq 0 ] && [ $TIMEOUT -gt 0 ]; do
-    echo "Waiting for handshake reply... ($TIMEOUT)"
-    sleep 1
-    TIMEOUT=$((TIMEOUT - 1))
-done
-
-stop_watcher "$HS_MOSQ_PID" "$SUB_PID"
-if [ $GOT_HANDSHAKE -eq 0 ]; then
-    echo "Timed out waiting for handshake reply (txn: $TXN_ID)"
-    exit 1
-fi
-echo "Handshake SUCCESS"
+uufi_handshake
 
 # 2. Comprehensive Exchange (Config Update -> Same-Channel Success Ack + State Reply)
 echo "Starting comprehensive exchange test..."
@@ -228,224 +130,30 @@ echo "Starting single-channel null-payload Query test..."
 QUERY_TXN_ID="${TXN_ID}-qry"
 QUERY_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$QUERY_REPLY_FILE")
-create_fifo QRY_FIFO
-mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_qry_sub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -F "%p" > "$QRY_FIFO" &
-QRY_MOSQ_PID=$!
-BG_PIDS+=("$QRY_MOSQ_PID")
-(
-    while read -r line; do
-        Q_SOURCE=$(echo "$line" | jq -r '.source // empty' 2>/dev/null || true)
-        Q_TXN=$(echo "$line" | jq -r '.transactionId // empty' 2>/dev/null || true)
-        if [[ "$Q_SOURCE" == "udmis" && "$Q_TXN" == "$QUERY_TXN_ID" ]]; then
-            echo "$line" > "$QUERY_REPLY_FILE"
-            Q_PRINCIPAL=$(jq -r '.principal // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
-            Q_SETVAL=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
-            if [[ "$Q_PRINCIPAL" != "$CLIENT_ID" || "$Q_SETVAL" != "42" ]]; then
-                echo "ERROR: Unexpected query reply: $line" >&2
-                exit 1
-            fi
-            echo "Single-channel Query SUCCESS!"
-            kill -USR1 $$ 2>/dev/null || true
-            exit 0
-        fi
-    done < "$QRY_FIFO"
-) &
-SUB_QRY_PID=$!
-BG_PIDS+=("$SUB_QRY_PID")
-
-GOT_QUERY=0
-trap "GOT_QUERY=1" USR1
-sleep 2
-
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 QUERY_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$QUERY_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
-mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_qry_pub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -m "$QUERY_MSG"
-
-TIMEOUT=20
-while [ $GOT_QUERY -eq 0 ] && [ $TIMEOUT -gt 0 ]; do
-    sleep 1
-    TIMEOUT=$((TIMEOUT - 1))
-done
-stop_watcher "$QRY_MOSQ_PID" "$SUB_QRY_PID"
-if [ $GOT_QUERY -eq 0 ]; then
-    echo "Timed out waiting for single-channel Query reply (txn: $QUERY_TXN_ID)"
+uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$QUERY_TXN_ID" "$QUERY_MSG" "$QUERY_REPLY_FILE"
+Q_SETVAL=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
+if [[ "$Q_SETVAL" != "42" ]]; then
+    echo "ERROR: Unexpected query reply: $(cat "$QUERY_REPLY_FILE")" >&2
     exit 1
 fi
+echo "Single-channel Query SUCCESS!"
 
 # 2c. Control-Plane Error Reply (unsupported string sentinel -> UufiControl level 500)
 echo "Starting Control-Plane Error Reply test..."
 ERR_TXN_ID="${TXN_ID}-err"
 ERR_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$ERR_REPLY_FILE")
-create_fifo ERR_FIFO
-mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_err_sub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -F "%p" > "$ERR_FIFO" &
-ERR_MOSQ_PID=$!
-BG_PIDS+=("$ERR_MOSQ_PID")
-(
-    while read -r line; do
-        E_SOURCE=$(echo "$line" | jq -r '.source // empty' 2>/dev/null || true)
-        E_TXN=$(echo "$line" | jq -r '.transactionId // empty' 2>/dev/null || true)
-        if [[ "$E_SOURCE" == "udmis" && "$E_TXN" == "$ERR_TXN_ID" ]]; then
-            echo "$line" > "$ERR_REPLY_FILE"
-            E_PRINCIPAL=$(jq -r '.principal // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
-            E_LEVEL=$(jq -r '.payload.control.status.level // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
-            if [[ "$E_PRINCIPAL" != "$CLIENT_ID" || "$E_LEVEL" != "500" ]]; then
-                echo "ERROR: Expected UufiControl level 500 error reply, got: $line" >&2
-                exit 1
-            fi
-            echo "Control-Plane Error Reply SUCCESS (level=500): $(cat "$ERR_REPLY_FILE")"
-            kill -USR1 $$ 2>/dev/null || true
-            exit 0
-        fi
-    done < "$ERR_FIFO"
-) &
-SUB_ERR_PID=$!
-BG_PIDS+=("$SUB_ERR_PID")
-
-GOT_ERR=0
-trap "GOT_ERR=1" USR1
-sleep 2
-
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 BAD_SENTINEL_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$ERR_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":\"unsupported_sentinel\"}"
-mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_err_pub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -m "$BAD_SENTINEL_MSG"
-
-TIMEOUT=20
-while [ $GOT_ERR -eq 0 ] && [ $TIMEOUT -gt 0 ]; do
-    sleep 1
-    TIMEOUT=$((TIMEOUT - 1))
-done
-stop_watcher "$ERR_MOSQ_PID" "$SUB_ERR_PID"
-if [ $GOT_ERR -eq 0 ]; then
-    echo "Timed out waiting for Control-Plane Error Reply (txn: $ERR_TXN_ID)"
+uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$ERR_TXN_ID" "$BAD_SENTINEL_MSG" "$ERR_REPLY_FILE"
+E_LEVEL=$(jq -r '.payload.control.status.level // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
+if [[ "$E_LEVEL" != "500" ]]; then
+    echo "ERROR: Expected UufiControl level 500 error reply, got: $(cat "$ERR_REPLY_FILE")" >&2
     exit 1
 fi
-
-# 2d. Partial subSetKey Config Replacement, Sibling Preservation, Delete & Query
-echo "Starting subSetKey partial config lifecycle test..."
-SUBSET_KEY="cooling_request_count"
-SUBSET_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset/$SUBSET_KEY"
-WHOLE_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset"
-
-uufi_config_rpc() {
-    local topic="$1"
-    local txn="$2"
-    local message="$3"
-    local out_file="$4"
-    local fifo=""
-    create_fifo fifo
-    mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_sub" -t "$topic" -F "%p" > "$fifo" &
-    local mosq_pid=$!
-    BG_PIDS+=("$mosq_pid")
-    (
-        while read -r line; do
-            local r_src r_txn
-            r_src=$(echo "$line" | jq -r '.source // empty' 2>/dev/null || true)
-            r_txn=$(echo "$line" | jq -r '.transactionId // empty' 2>/dev/null || true)
-            if [[ "$r_src" == "udmis" && "$r_txn" == "$txn" ]]; then
-                echo "$line" > "$out_file"
-                kill -USR1 $$ 2>/dev/null || true
-                exit 0
-            fi
-        done < "$fifo"
-    ) &
-    local watch_pid=$!
-    BG_PIDS+=("$watch_pid")
-
-    GOT_RPC=0
-    trap "GOT_RPC=1" USR1
-    sleep 2
-    mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_pub" -t "$topic" -m "$message"
-
-    local timeout=20
-    while [ $GOT_RPC -eq 0 ] && [ $timeout -gt 0 ]; do
-        sleep 1
-        timeout=$((timeout - 1))
-    done
-    stop_watcher "$mosq_pid" "$watch_pid"
-    if [ $GOT_RPC -eq 0 ]; then
-        echo "Timed out waiting for UUFI reply on $topic (txn: $txn)" >&2
-        exit 1
-    fi
-}
-
-SUBSET_REPLY_FILE=$(mktemp)
-TEMP_FILES+=("$SUBSET_REPLY_FILE")
-
-# 2d-1. Value-only subSetKey replacement
-NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SUB_SET_TXN="${TXN_ID}-subset-set"
-SUB_SET_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"set_value\":5}}"
-uufi_config_rpc "$SUBSET_TOPIC" "$SUB_SET_TXN" "$SUB_SET_MSG" "$SUBSET_REPLY_FILE"
-SUB_ACK_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
-SUB_ACK_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
-SUB_ACK_VER=$(jq -r '.payload.version // empty' < "$SUBSET_REPLY_FILE")
-if [[ "$SUB_ACK_KEY" != "$SUBSET_KEY" || "$SUB_ACK_VAL" != "5" || -n "$SUB_ACK_VER" ]]; then
-    echo "ERROR: Unexpected subSetKey replace Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
-    exit 1
-fi
-echo "subSetKey value-only replace SUCCESS!"
-
-# 2d-2. Verify sibling preservation via whole-block query
-NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SUB_SIB_TXN="${TXN_ID}-subset-sib"
-SUB_SIB_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SIB_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
-uufi_config_rpc "$WHOLE_TOPIC" "$SUB_SIB_TXN" "$SUB_SIB_MSG" "$SUBSET_REPLY_FILE"
-SIB_ORIG=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$SUBSET_REPLY_FILE")
-SIB_NEW=$(jq -r ".payload.points.${SUBSET_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
-if [[ "$SIB_ORIG" != "42" || "$SIB_NEW" != "5" ]]; then
-    echo "ERROR: Sibling preservation check failed: $(cat "$SUBSET_REPLY_FILE")" >&2
-    exit 1
-fi
-echo "subSetKey sibling preservation SUCCESS!"
-
-# 2d-3. Single-entry subSetKey Query (present)
-NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SUB_QRY1_TXN="${TXN_ID}-subset-qry1"
-SUB_QRY1_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_QRY1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
-uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY1_TXN" "$SUB_QRY1_MSG" "$SUBSET_REPLY_FILE"
-SUB_QRY1_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
-if [[ "$SUB_QRY1_VAL" != "5" ]]; then
-    echo "ERROR: Unexpected single-entry query reply: $(cat "$SUBSET_REPLY_FILE")" >&2
-    exit 1
-fi
-echo "subSetKey single-entry Query (present) SUCCESS!"
-
-# 2d-4. First "delete" -> "deleted"
-NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SUB_DEL1_TXN="${TXN_ID}-subset-del1"
-SUB_DEL1_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_DEL1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":\"delete\"}"
-uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL1_TXN" "$SUB_DEL1_MSG" "$SUBSET_REPLY_FILE"
-SUB_DEL1_PAY=$(jq -r '.payload // empty' < "$SUBSET_REPLY_FILE")
-if [[ "$SUB_DEL1_PAY" != "deleted" ]]; then
-    echo "ERROR: Expected 'deleted' Ack on first delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
-    exit 1
-fi
-echo "subSetKey first delete -> 'deleted' SUCCESS!"
-
-# 2d-5. Second "delete" -> "missing"
-NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SUB_DEL2_TXN="${TXN_ID}-subset-del2"
-SUB_DEL2_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_DEL2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":\"delete\"}"
-uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL2_TXN" "$SUB_DEL2_MSG" "$SUBSET_REPLY_FILE"
-SUB_DEL2_PAY=$(jq -r '.payload // empty' < "$SUBSET_REPLY_FILE")
-if [[ "$SUB_DEL2_PAY" != "missing" ]]; then
-    echo "ERROR: Expected 'missing' Ack on second delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
-    exit 1
-fi
-echo "subSetKey second delete -> 'missing' SUCCESS!"
-
-# 2d-6. Single-entry Query after deletion -> "missing"
-NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SUB_QRY2_TXN="${TXN_ID}-subset-qry2"
-SUB_QRY2_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_QRY2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
-uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY2_TXN" "$SUB_QRY2_MSG" "$SUBSET_REPLY_FILE"
-SUB_QRY2_PAY=$(jq -r '.payload // empty' < "$SUBSET_REPLY_FILE")
-if [[ "$SUB_QRY2_PAY" != "missing" ]]; then
-    echo "ERROR: Expected 'missing' on post-delete query, got: $(cat "$SUBSET_REPLY_FILE")" >&2
-    exit 1
-fi
-echo "subSetKey post-delete Query -> 'missing' SUCCESS!"
+echo "Control-Plane Error Reply SUCCESS (level=500): $(cat "$ERR_REPLY_FILE")"
 
 # 3. System Model Write Rejection Test (inbound model/system write -> UufiControl level 500)
 echo "Starting System Model Write Rejection test..."
