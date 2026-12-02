@@ -96,7 +96,7 @@ class JwtAuthenticatorTest {
         FIXED_NOW, FIXED_NOW.plusSeconds(1800));
     authenticator.authenticate(jwt, PROJECT, REGISTRY, "DDC-CERT");
 
-    // Matches lab models (e.g. DISTECH-APEX) declaring RS256_X509 with rsa_public.pem on disk.
+    // Also support RS256_X509 models storing a plain rsa_public.pem on disk.
     KeyPair pubKp = generateRsaKeyPair();
     writeDevice(siteDir, "DDC-PUB-FALLBACK", "RS256_X509", "rsa_public.pem",
         toPem(pubKp.getPublic()));

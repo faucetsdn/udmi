@@ -31,23 +31,23 @@ class TopicRewriterTest {
 
   @Test
   void parseClientIdStandard() {
-    String raw = "projects/bos-platform-dev/locations/us-central1"
-        + "/registries/ZZ-TRI-FECTA/devices/DDC-10";
+    String raw = "projects/example-project/locations/us-central1"
+        + "/registries/ZZ-TRI-FECTA/devices/AHU-1";
     ClientIdentity id = TopicRewriter.parseClientId(raw);
     assertEquals(raw, id.rawClientId());
-    assertEquals("bos-platform-dev", id.projectId());
+    assertEquals("example-project", id.projectId());
     assertEquals("us-central1", id.location());
     assertEquals("ZZ-TRI-FECTA", id.registryId());
-    assertEquals("DDC-10", id.deviceId());
+    assertEquals("AHU-1", id.deviceId());
   }
 
   @Test
   void parseClientIdDomainScopedProject() {
-    String raw = "projects/google.com:phred-autopush/locations/us-central1"
-        + "/registries/UK-LON-GLAB/devices/AHU_1";
+    String raw = "projects/example.com:my-project/locations/us-central1"
+        + "/registries/XX-TEST-SITE/devices/AHU_1";
     ClientIdentity id = TopicRewriter.parseClientId(raw);
-    assertEquals("google.com:phred-autopush", id.projectId());
-    assertEquals("UK-LON-GLAB", id.registryId());
+    assertEquals("example.com:my-project", id.projectId());
+    assertEquals("XX-TEST-SITE", id.registryId());
     assertEquals("AHU_1", id.deviceId());
   }
 
@@ -68,30 +68,30 @@ class TopicRewriterTest {
   @Test
   void rewriteClientToBrokerAndBack() {
     assertEquals(
-        "/r/ZZ-TRI-FECTA/d/DDC-10/events/pointset",
-        TopicRewriter.rewriteClientToBroker("/devices/DDC-10/events/pointset", "ZZ-TRI-FECTA"));
+        "/r/ZZ-TRI-FECTA/d/AHU-1/events/pointset",
+        TopicRewriter.rewriteClientToBroker("/devices/AHU-1/events/pointset", "ZZ-TRI-FECTA"));
     assertEquals(
-        "/r/ZZ-TRI-FECTA/d/DDC-10/state",
-        TopicRewriter.rewriteClientToBroker("/devices/DDC-10/state", "ZZ-TRI-FECTA"));
+        "/r/ZZ-TRI-FECTA/d/AHU-1/state",
+        TopicRewriter.rewriteClientToBroker("/devices/AHU-1/state", "ZZ-TRI-FECTA"));
     assertEquals(
-        "/r/ZZ-TRI-FECTA/d/DDC-10/config",
-        TopicRewriter.rewriteClientToBroker("/devices/DDC-10/config", "ZZ-TRI-FECTA"));
+        "/r/ZZ-TRI-FECTA/d/AHU-1/config",
+        TopicRewriter.rewriteClientToBroker("/devices/AHU-1/config", "ZZ-TRI-FECTA"));
     assertEquals(
-        "/r/ZZ-TRI-FECTA/d/DDC-10/commands/#",
-        TopicRewriter.rewriteClientToBroker("/devices/DDC-10/commands/#", "ZZ-TRI-FECTA"));
+        "/r/ZZ-TRI-FECTA/d/AHU-1/commands/#",
+        TopicRewriter.rewriteClientToBroker("/devices/AHU-1/commands/#", "ZZ-TRI-FECTA"));
     assertEquals(
-        "/r/ZZ-TRI-FECTA/d/DDC-10",
-        TopicRewriter.rewriteClientToBroker("/devices/DDC-10", "ZZ-TRI-FECTA"));
+        "/r/ZZ-TRI-FECTA/d/AHU-1",
+        TopicRewriter.rewriteClientToBroker("/devices/AHU-1", "ZZ-TRI-FECTA"));
 
     assertEquals(
-        "/devices/DDC-10/config",
-        TopicRewriter.rewriteBrokerToClient("/r/ZZ-TRI-FECTA/d/DDC-10/config"));
+        "/devices/AHU-1/config",
+        TopicRewriter.rewriteBrokerToClient("/r/ZZ-TRI-FECTA/d/AHU-1/config"));
     assertEquals(
-        "/devices/DDC-10/commands/foo",
-        TopicRewriter.rewriteBrokerToClient("/r/ANY-REG/d/DDC-10/commands/foo"));
+        "/devices/AHU-1/commands/foo",
+        TopicRewriter.rewriteBrokerToClient("/r/ANY-REG/d/AHU-1/commands/foo"));
     assertEquals(
-        "/devices/DDC-10",
-        TopicRewriter.rewriteBrokerToClient("/r/ZZ-TRI-FECTA/d/DDC-10"));
+        "/devices/AHU-1",
+        TopicRewriter.rewriteBrokerToClient("/r/ZZ-TRI-FECTA/d/AHU-1"));
     assertEquals(
         "unrecognized/topic",
         TopicRewriter.rewriteBrokerToClient("unrecognized/topic"));

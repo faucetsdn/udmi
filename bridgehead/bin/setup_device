@@ -28,8 +28,8 @@ usage_msg() {
     echo "  SITE_MODEL_PATH         Override host site model path (default: active validator container mount)."
     echo ""
     echo "Examples:"
-    echo "  bridgehead/bin/$(basename "$0") DDC-10"
-    echo "  bridgehead/bin/$(basename "$0") --auth jwt AHU-1"
+    echo "  bridgehead/bin/$(basename "$0") AHU-1"
+    echo "  bridgehead/bin/$(basename "$0") --auth jwt GAT-123"
     echo "  bridgehead/bin/$(basename "$0") --auth basic GAT-123"
 }
 

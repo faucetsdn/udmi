@@ -89,7 +89,7 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class MqttJwtProxyIntegrationTest {
 
-  private static final String PROJECT = "bos-test-proj";
+  private static final String PROJECT = "test-project";
   private static final String REGISTRY = "ZZ-TRI-FECTA";
 
   @TempDir
@@ -126,7 +126,7 @@ class MqttJwtProxyIntegrationTest {
     Files.writeString(keyPath, toPem(brokerKp.getPrivate()));
 
     rsaDeviceKp = generateRsaKeyPair();
-    writeDevice(siteDir, "DDC-10", "RS256", "rsa_public.pem", toPem(rsaDeviceKp.getPublic()));
+    writeDevice(siteDir, "AHU-1", "RS256", "rsa_public.pem", toPem(rsaDeviceKp.getPublic()));
 
     ecDeviceKp = generateEcKeyPair();
     writeDevice(siteDir, "GAT-123", "ES256", "ec_public.pem", toPem(ecDeviceKp.getPublic()));
@@ -228,7 +228,7 @@ class MqttJwtProxyIntegrationTest {
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
           "projects/" + PROJECT + "/locations/us-central1/registries/"
-              + REGISTRY + "/devices/DDC-10",
+              + REGISTRY + "/devices/AHU-1",
           jwt));
 
       MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
@@ -236,8 +236,8 @@ class MqttJwtProxyIntegrationTest {
           connAck.variableHeader().connectReturnCode());
 
       MqttConnectMessage upstreamConnect = (MqttConnectMessage) poll(brokerReceived);
-      assertEquals("/r/" + REGISTRY + "/d/DDC-10", upstreamConnect.payload().clientIdentifier());
-      assertEquals("/r/" + REGISTRY + "/d/DDC-10", upstreamConnect.payload().userName());
+      assertEquals("/r/" + REGISTRY + "/d/AHU-1", upstreamConnect.payload().clientIdentifier());
+      assertEquals("/r/" + REGISTRY + "/d/AHU-1", upstreamConnect.payload().userName());
       assertEquals("unused",
           new String(upstreamConnect.payload().passwordInBytes(), StandardCharsets.UTF_8));
       assertTrue(upstreamConnect.variableHeader().isCleanSession());
@@ -262,7 +262,7 @@ class MqttJwtProxyIntegrationTest {
           Instant.now(), Instant.now().plusSeconds(3600));
       String clientId = "projects/" + PROJECT + "/locations/us-central1/registries/"
           + REGISTRY + "/devices/GAT-123";
-      // Send raw MQTT 3.1 (MQIsdp, level 3) CONNECT with >23-char Cloud IoT Core clientId.
+      // Send raw MQTT 3.1 (MQIsdp, level 3) CONNECT with >23-char legacy UDMI clientId.
       client.writeAndFlush(buildRawMqtt31Connect(clientId, "unused", jwt)).sync();
 
       MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
@@ -328,7 +328,7 @@ class MqttJwtProxyIntegrationTest {
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
           "projects/" + PROJECT + "/locations/us-central1/registries/"
-              + REGISTRY + "/devices/DDC-10",
+              + REGISTRY + "/devices/AHU-1",
           badJwt));
 
       MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
@@ -351,7 +351,7 @@ class MqttJwtProxyIntegrationTest {
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
           "projects/" + PROJECT + "/locations/us-central1/registries/"
-              + REGISTRY + "/devices/DDC-10",
+              + REGISTRY + "/devices/AHU-1",
           shortLivedJwt)).sync();
 
       MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);

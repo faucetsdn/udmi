@@ -20,7 +20,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Stateless parser and bidirectional topic translator between Cloud IoT Core legacy MQTT layouts
+ * Stateless parser and bidirectional topic translator between legacy UDMI MQTT layouts
  * ({@code /devices/<D>/...}) and Bridgehead's modern Mosquitto layout ({@code /r/<R>/d/<D>/...}).
  */
 public final class TopicRewriter {
@@ -46,7 +46,7 @@ public final class TopicRewriter {
   private TopicRewriter() {}
 
   /**
-   * Parsed components of a Cloud IoT Core MQTT client identifier.
+   * Parsed components of a legacy UDMI MQTT client identifier.
    */
   public record ClientIdentity(
       String rawClientId,

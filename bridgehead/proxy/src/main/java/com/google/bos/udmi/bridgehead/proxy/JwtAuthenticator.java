@@ -33,8 +33,8 @@ import java.util.Base64;
 import java.util.List;
 
 /**
- * Verifies Cloud IoT Core / UDMI device JWTs (RS256 and ES256) against device public keys loaded
- * from a UDMI site model.
+ * Verifies UDMI device JWTs (RS256 and ES256) against device public keys loaded from a UDMI site
+ * model.
  */
 public final class JwtAuthenticator {
 
