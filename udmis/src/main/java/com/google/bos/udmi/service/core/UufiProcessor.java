@@ -509,8 +509,9 @@ public class UufiProcessor extends ProcessorBase {
 
   private void handleStringSentinelWrite(Envelope innerEnvelope, SentinelPayload sentinel,
       String reqPrincipal, String reqTxnId) {
-    if (innerEnvelope.subType == SubType.CONFIG && isDeviceScopedSubSet(innerEnvelope)) {
-      if (Strings.isNullOrEmpty(innerEnvelope.deviceRegistryId)) {
+    if (innerEnvelope.subType == SubType.CONFIG && innerEnvelope.subSetKey != null) {
+      if (Strings.isNullOrEmpty(innerEnvelope.deviceRegistryId)
+          || Strings.isNullOrEmpty(innerEnvelope.deviceId)) {
         throw new IllegalArgumentException(
             "Missing required deviceRegistryId/deviceId for UUFI config write");
       }

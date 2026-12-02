@@ -1189,6 +1189,16 @@ public class UufiProcessorTest extends ProcessorTestBase {
     cfgEnv.transactionId = "UUFI:ps-missing-dev";
     inPeer.publish(new Bundle(cfgEnv, Map.of("points", Map.of())));
 
+    Envelope delMissingDev = new Envelope();
+    delMissingDev.subType = SubType.CONFIG;
+    delMissingDev.subFolder = SubFolder.POINTSET;
+    delMissingDev.deviceRegistryId = "reg-1";
+    delMissingDev.subSetKey = "zone_temp";
+    delMissingDev.source = "pubsub+app";
+    delMissingDev.principal = "app@";
+    delMissingDev.transactionId = "UUFI:ps-del-missing-dev";
+    inPeer.publish(new Bundle(delMissingDev, MessageDispatcher.sentinelPayload("delete")));
+
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).awaitShutdown();
     sidePeer.terminate();
@@ -1196,10 +1206,14 @@ public class UufiProcessorTest extends ProcessorTestBase {
     psProcessor.shutdown();
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
-    assertEquals(1, sideMessages.size(), "expected level 500 Control Ack on sidecar");
-    UufiControl ctrl = convertTo(UufiControl.class, sideMessages.get(0));
-    assertNotNull(ctrl.control);
-    assertEquals(Level.ERROR.value(), ctrl.control.status.level);
+    assertEquals(2, sideMessages.size(), "expected two level 500 Control Acks on sidecar");
+    for (Object sideMsg : sideMessages) {
+      UufiControl ctrl = convertTo(UufiControl.class, sideMsg);
+      assertNotNull(ctrl.control);
+      assertEquals(Level.ERROR.value(), ctrl.control.status.level);
+      assertTrue(ctrl.control.status.message.contains("Missing required deviceRegistryId/deviceId"),
+          "Expected consistent missing-coords error, got: " + ctrl.control.status.message);
+    }
   }
 
   /**

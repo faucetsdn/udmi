@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.notNull;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -279,5 +280,34 @@ public class ReflectProcessorTest extends ProcessorTestBase {
         .orElseThrow();
     assertNull(reflectedUpdate.get("subSetKey"),
         "UDMI-REFLECT config/update must clear subSetKey");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void reflectedConfigWithoutDeviceIdFailsFastTest() {
+    Envelope reflect = makeTestEnvelope(false);
+    reflect.deviceId = null;
+    reflect.transactionId = transactionId;
+    reflect.subType = SubType.CONFIG;
+    reflect.subFolder = SubFolder.POINTSET;
+    reflect.subSetKey = "zone_temp";
+    reflect.payload = encodeBase64(stringify(Map.of("set_value", 25)));
+    Bundle bundle = new Bundle(makeEnvelope(SubType.CONFIG, SubFolder.UDMI), reflect);
+
+    activeTestInstance(() -> getReverseDispatcher().publish(bundle));
+
+    verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
+    assertEquals(0, captured.size(),
+        "Config without deviceId must not propagate to internal bus");
+    ArgumentCaptor<String> cmdCaptor = ArgumentCaptor.forClass(String.class);
+    verify(provider, times(1)).sendCommand(any(Envelope.class), eq(SubFolder.UDMI),
+        cmdCaptor.capture());
+    Envelope errEnv = JsonUtil.fromStringStrict(Envelope.class, cmdCaptor.getValue());
+    assertEquals(SubFolder.ERROR, errEnv.subFolder,
+        "Expected error response when reflected config omits deviceId");
+    assertTrue(cmdCaptor.getValue().contains("Config change requires deviceId")
+            || new String(java.util.Base64.getDecoder().decode(errEnv.payload))
+                .contains("Config change requires deviceId"),
+        "Expected deviceId precondition message in error response");
   }
 }

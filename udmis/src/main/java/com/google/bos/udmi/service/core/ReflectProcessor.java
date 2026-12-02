@@ -368,7 +368,7 @@ public class ReflectProcessor extends ProcessorBase {
       // If there was actually a config change, then the transaction will be acknowledged that way.
       ifNotNullThen(processConfigChange(attributes, payload, null), updated ->
           attributes.transactionId = makeConfigUpdateTransaction(attributes.transactionId));
-      if (isDeviceScopedSubSet(attributes)) {
+      if (attributes.subSetKey != null) {
         return reply;
       }
     }

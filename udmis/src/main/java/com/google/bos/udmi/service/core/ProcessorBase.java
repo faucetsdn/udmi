@@ -164,10 +164,6 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return null;
   }
 
-  static boolean isDeviceScopedSubSet(Envelope envelope) {
-    return envelope != null && isNotEmpty(envelope.deviceId) && envelope.subSetKey != null;
-  }
-
   static SubSetConfigSpec validateSubSetConfigRequest(SubFolder subFolder, String subSetKey) {
     SubSetConfigSpec spec = subFolder == null ? null : SUBSET_CONFIG_SPECS.get(subFolder);
     if (spec == null) {
@@ -217,8 +213,12 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
 
   protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
     // TODO: This should really be pushed down to ReflectProcessor, not sure why it's here.
+    checkState(envelope != null && isNotEmpty(envelope.deviceId),
+        "Config change requires deviceId (subFolder=%s, subSetKey=%s)",
+        envelope != null ? envelope.subFolder : null,
+        envelope != null ? envelope.subSetKey : null);
     SubFolder subFolder = envelope.subFolder;
-    boolean partialSubSet = newLastStart == null && isDeviceScopedSubSet(envelope);
+    boolean partialSubSet = newLastStart == null && envelope.subSetKey != null;
     SubSetConfigSpec subSetSpec = null;
     if (partialSubSet) {
       subSetSpec = validateSubSetConfigRequest(subFolder, envelope.subSetKey);
