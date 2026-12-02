@@ -446,6 +446,184 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertEqual(f_state.status.category, "discovery.scan")
     self.assertEqual(f_state.status.level, 200)
 
+  def test_overlapping_bacnet_trigger_never_marks_active_or_stops_active(self):
+    """Overlapping bacnet trigger never flips active=True or stops scan_a."""
+    started_a = threading.Event()
+    release_a = threading.Event()
+    bacnet_prov = _BlockingProvider("bacnet", started_a, release_a)
+
+    mgr = self._make_manager(provider_factories={"bacnet": lambda: bacnet_prov})
+    now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cfg_a = FamilyDiscoveryConfig(
+        family="bacnet", generation=now_gen, depth=Depth.entries
+    )
+    cfg_b = FamilyDiscoveryConfig(
+        family="bacnet", generation=now_gen, depth=Depth.system
+    )
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(scans={"scan_a": cfg_a, "scan_b": cfg_b})
+        )
+    )
+
+    # Track every state snapshot triggered for scan_b
+    scan_b_active_seen = []
+
+    def _record_state(immediate=False):
+      del immediate
+      st = mgr._discovery_state.scans.get("scan_b")
+      if st is not None:
+        scan_b_active_seen.append(
+            getattr(st, "active", False) or st.phase == DiscoveryPhase.active
+        )
+
+    self.mock_device.trigger_state_update.side_effect = _record_state
+
+    mgr._trigger_scan_key(("scans", "scan_a"), "bacnet", cfg_a)
+    self.assertTrue(started_a.wait(timeout=2.0))
+
+    # Trigger overlapping scan_b -> rejected synchronously before active=True
+    mgr._trigger_scan_key(("scans", "scan_b"), "bacnet", cfg_b)
+    self.assertNotIn(True, scan_b_active_seen)
+    self.assertEqual(
+        mgr._discovery_state.scans["scan_b"].phase, DiscoveryPhase.stopped
+    )
+    self.assertEqual(mgr._discovery_state.scans["scan_b"].status.level, 500)
+
+    # Removing rejected scan_b must NOT stop scan_a's shared bacnet singleton
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"scan_a": cfg_a}))
+    )
+    self.assertFalse(bacnet_prov.stopped)
+
+    release_a.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+      if mgr._discovery_state.scans["scan_a"].phase == DiscoveryPhase.stopped:
+        break
+      time.sleep(0.05)
+    self.assertEqual(
+        mgr._discovery_state.scans["scan_a"].phase, DiscoveryPhase.stopped
+    )
+
+  def test_stale_worker_exit_does_not_clobber_readded_named_scan(self):
+    """Unwinding worker from removed scan cannot clobber re-added scan."""
+    started_1 = threading.Event()
+    release_1 = threading.Event()
+    started_2 = threading.Event()
+    release_2 = threading.Event()
+    prov_1 = _BlockingProvider("ether", started_1, release_1, device_count=1)
+    prov_2 = _BlockingProvider("ether", started_2, release_2, device_count=2)
+    # Prevent stop_scan() on prov_1 from releasing immediately (simulates lag)
+    prov_1.stop_scan = MagicMock()
+    providers = [prov_1, prov_2]
+
+    mgr = self._make_manager(
+        provider_factories={"ether": lambda: providers.pop(0)}
+    )
+    gen1 = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    cfg1 = FamilyDiscoveryConfig(
+        family="ether", generation=gen1, depth=Depth.entries
+    )
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={"foo": cfg1})))
+    mgr._check_scheduled_scans()
+    self.assertTrue(started_1.wait(timeout=2.0))
+
+    # Remove 'foo' (prov_1 still unwinding), then re-add 'foo' with prov_2
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={})))
+    prov_1.stop_scan.assert_called_once()
+
+    gen2 = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cfg2 = FamilyDiscoveryConfig(
+        family="ether", generation=gen2, depth=Depth.system
+    )
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={"foo": cfg2})))
+    mgr._check_scheduled_scans()
+    self.assertTrue(started_2.wait(timeout=2.0))
+
+    # Release stale prov_1; it must NOT mark the new 'foo' scan as stopped
+    release_1.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and prov_1 in mgr._active_providers:
+      time.sleep(0.05)
+    self.assertNotIn(prov_1, mgr._active_providers)
+    self.assertTrue(mgr._discovery_state.scans["foo"].active)
+    self.assertEqual(
+        mgr._discovery_state.scans["foo"].phase, DiscoveryPhase.active
+    )
+
+    # Now finish prov_2 cleanly
+    release_2.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+      if mgr._discovery_state.scans["foo"].phase == DiscoveryPhase.stopped:
+        break
+      time.sleep(0.05)
+    self.assertEqual(mgr._discovery_state.scans["foo"].active_count, 2)
+
+  def test_handle_config_reconciles_state_before_waking_scheduler(self):
+    """Scheduler wake event fires only after _discovery_state is reconciled."""
+    mgr = self._make_manager()
+    observed_phase = []
+
+    class _CheckingEvent:
+
+      def set(self):
+        scans = mgr._discovery_state.scans or {}
+        st = scans.get("wake_test")
+        observed_phase.append(st.phase if st else None)
+
+    mgr._scan_wake_event = _CheckingEvent()
+    future_gen = (
+        datetime.now(timezone.utc) + timedelta(minutes=5)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(
+                scans={
+                    "wake_test": FamilyDiscoveryConfig(
+                        family="ether",
+                        generation=future_gen,
+                        depth=Depth.entries,
+                    )
+                }
+            )
+        )
+    )
+    self.assertEqual(observed_phase, [DiscoveryPhase.pending])
+
+  def test_invalid_only_scans_keeps_none_and_stop_closes_exclusive(self):
+    """Invalid-only scans keeps state.scans=None; stop() closes exclusive."""
+    close_mock = MagicMock()
+    prov = MagicMock()
+    prov.close = close_mock
+
+    mgr = self._make_manager(provider_factories={"bacnet": lambda: prov})
+    future_gen = (
+        datetime.now(timezone.utc) + timedelta(minutes=5)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(
+                scans={
+                    "Bad-Name": FamilyDiscoveryConfig(
+                        family="ether",
+                        generation=future_gen,
+                        depth=Depth.entries,
+                    )
+                }
+            )
+        )
+    )
+    self.assertIsNone(mgr._discovery_state.scans)
+
+    # Create cached exclusive provider and verify stop() closes it
+    self.assertIs(mgr._create_provider("bacnet"), prov)
+    mgr.stop()
+    close_mock.assert_called_once()
+
 
 if __name__ == "__main__":
   unittest.main()

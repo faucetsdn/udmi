@@ -112,6 +112,31 @@ class SpotterDiscoveryManager(DiscoveryManager):
           scans=scans_copy,
       )
 
+  def stop(self) -> None:
+    """Stops all active scans and closes cached exclusive providers."""
+    with self._state_lock:
+      providers_to_stop = list(self._active_providers)
+      self._active_providers.clear()
+      self._active_providers_by_key.clear()
+      exclusive_to_close = list(self._exclusive_providers.values())
+      self._exclusive_providers.clear()
+
+    super().stop()
+
+    for provider in providers_to_stop:
+      try:
+        provider.stop_scan()
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        LOGGER.error("Error stopping scan provider: %s", err)
+
+    for provider in exclusive_to_close:
+      close_fn = getattr(provider, "close", None)
+      if callable(close_fn):
+        try:
+          close_fn()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+          LOGGER.warning("Error closing exclusive provider: %s", err)
+
   @staticmethod
   def _scan_label(scan_key: ScanKey) -> str:
     return f"[{scan_key[0]}/{scan_key[1]}]"
@@ -123,6 +148,16 @@ class SpotterDiscoveryManager(DiscoveryManager):
     return bool(
         self._config and self._config.scans and name in self._config.scans
     )
+
+  def _is_active_owner(
+      self, scan_key: ScanKey, provider: Optional[Any]
+  ) -> bool:
+    """Checks under _state_lock that scan_key is configured and owned."""
+    if not self._is_scan_configured(scan_key):
+      return False
+    if provider is not None:
+      return self._active_providers_by_key.get(scan_key) is provider
+    return True
 
   def _get_state_map(self, section: str) -> Dict[str, FamilyDiscoveryState]:
     if section == "scans":
@@ -277,14 +312,17 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
   def handle_config(self, config: Config) -> None:
     """Handles discovery config for families and named scans."""
-    super().handle_config(config)
+    if not config.discovery:
+      return
+
     now_dt = datetime.now(timezone.utc)
     state_updated = False
     providers_to_stop: List[Any] = []
 
     with self._state_lock:
-      if not self._config:
-        return
+      self._config = config.discovery
+      should_enumerate = bool(self._config.enumerations)
+      wake_event = self._scan_wake_event
 
       if self._config.families:
         for family, fam_config in self._config.families.items():
@@ -332,6 +370,12 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
           if self._reconcile_scan_entry(("scans", scan_name), scan_cfg, now_dt):
             state_updated = True
+
+        if (
+            self._discovery_state.scans is not None
+            and not self._discovery_state.scans
+        ):
+          self._discovery_state.scans = None
       elif self._discovery_state.scans:
         for stale in list(self._discovery_state.scans.keys()):
           stale_key = ("scans", stale)
@@ -349,8 +393,14 @@ class SpotterDiscoveryManager(DiscoveryManager):
       except Exception as err:  # pylint: disable=broad-exception-caught
         LOGGER.warning("Error stopping removed scan provider: %s", err)
 
+    if should_enumerate:
+      self._enumerate_capabilities()
+
     if state_updated:
       self.trigger_state_update()
+
+    if wake_event:
+      wake_event.set()
 
   def _get_check_interval(self) -> float:
     """Calculates check interval from pending generations and intervals."""
@@ -438,6 +488,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
       scan_key: Optional[ScanKey],
       device_id: str,
       event: DiscoveryEvents,
+      provider: Optional[Any] = None,
   ) -> None:
     """Handles discovered device event, tags named scan, tracks active count."""
     del device_id  # Unused; events are published to the local gateway topic.
@@ -461,7 +512,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
     should_trigger_state = False
     if count_key:
       with self._state_lock:
-        if self._is_scan_configured(count_key):
+        if self._is_active_owner(count_key, provider):
           section, name = count_key
           state_map = (
               self._discovery_state.scans
@@ -549,14 +600,21 @@ class SpotterDiscoveryManager(DiscoveryManager):
     """Determines whether a discovery scan is due for the given family."""
     return self._should_scan_key(("families", family), config)
 
+  def _trigger_scan(self, family: str) -> None:
+    """Initiates a command-triggered family scan via the unified scan path."""
+    with self._state_lock:
+      fam_cfg = self._get_scan_config(("families", family))
+    self._trigger_scan_key(("families", family), family, fam_cfg)
+
   def _trigger_scan_key(
       self,
       scan_key: ScanKey,
       family: str,
-      scan_cfg: FamilyDiscoveryConfig,
+      scan_cfg: Optional[FamilyDiscoveryConfig],
   ) -> None:
     """Spawns a worker thread for the specified scan key."""
     section, _ = scan_key
+    label = self._scan_label(scan_key)
     status_category = (
         "discovery.scan" if section == "scans" else "discovery.family"
     )
@@ -564,7 +622,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
     if not provider:
       LOGGER.warning(
           "%s No provider registered for family '%s'.",
-          self._scan_label(scan_key),
+          label,
           family,
       )
       with self._state_lock:
@@ -581,77 +639,6 @@ class SpotterDiscoveryManager(DiscoveryManager):
           )
       self.trigger_state_update()
       return
-
-    with self._state_lock:
-      if not self._is_scan_configured(scan_key):
-        return
-      self._active_providers.append(provider)
-      self._active_providers_by_key[scan_key] = provider
-      self._update_scan_state(scan_key, True)
-      self._set_last_scan_time(scan_key, time.time())
-    self.trigger_state_update()
-
-    thread = threading.Thread(
-        target=self._run_scan_key,
-        args=(scan_key, family, provider, scan_cfg),
-        name=f"Discovery-{scan_key[0]}-{scan_key[1]}",
-        daemon=True,
-    )
-    thread.start()
-
-  def _cleanup_active_provider(self, scan_key: ScanKey, provider: Any) -> None:
-    with self._state_lock:
-      if provider in self._active_providers:
-        self._active_providers.remove(provider)
-      if self._active_providers_by_key.get(scan_key) is provider:
-        del self._active_providers_by_key[scan_key]
-
-  def _run_scan_key(
-      self,
-      scan_key: ScanKey,
-      family: str,
-      provider: Any,
-      scan_cfg: Optional[FamilyDiscoveryConfig] = None,
-  ) -> None:
-    """Executes a family or named scan with circuit breaker and exclusivity."""
-    section, _ = scan_key
-    label = self._scan_label(scan_key)
-    status_category = (
-        "discovery.scan" if section == "scans" else "discovery.family"
-    )
-
-    if check_safety_circuit_breaker(self.max_mem_pct):
-      LOGGER.warning(
-          "%s Safety circuit breaker active: Host memory exceeds %.1f%%"
-          " threshold. Throttling scan for family '%s'.",
-          label,
-          self.max_mem_pct,
-          family,
-      )
-      with self._state_lock:
-        if self._is_scan_configured(scan_key):
-          f_state = self._get_or_create_state(scan_key)
-          f_state.active = False
-          f_state.phase = DiscoveryPhase.stopped
-          f_state.status = Entry(
-              category=status_category,
-              level=400,
-              message=(
-                  "Scan throttled by safety circuit breaker (memory usage"
-                  f" exceeds {self.max_mem_pct}%)"
-              ),
-          )
-        self._cleanup_active_provider(scan_key, provider)
-        self._update_scan_state(scan_key, False)
-      self.trigger_state_update()
-      return
-
-    with self._state_lock:
-      if not self._is_scan_configured(scan_key):
-        self._cleanup_active_provider(scan_key, provider)
-        return
-      if scan_cfg is None:
-        scan_cfg = self._get_scan_config(scan_key)
 
     fam_lock: Optional[threading.Lock] = None
     if family in _EXCLUSIVE_FAMILIES:
@@ -677,19 +664,136 @@ class SpotterDiscoveryManager(DiscoveryManager):
                     f" skipping {label}"
                 ),
             )
-          self._cleanup_active_provider(scan_key, provider)
         self.trigger_state_update()
         return
       fam_lock = candidate_lock
 
+    with self._state_lock:
+      if not self._is_scan_configured(scan_key):
+        if fam_lock is not None:
+          fam_lock.release()
+        return
+      self._active_providers.append(provider)
+      self._active_providers_by_key[scan_key] = provider
+      self._update_scan_state(scan_key, True)
+      self._set_last_scan_time(scan_key, time.time())
+    self.trigger_state_update()
+
+    thread = threading.Thread(
+        target=self._run_scan_key,
+        args=(scan_key, family, provider, scan_cfg, fam_lock is not None),
+        name=f"Discovery-{scan_key[0]}-{scan_key[1]}",
+        daemon=True,
+    )
     try:
+      thread.start()
+    except Exception:
+      if fam_lock is not None:
+        fam_lock.release()
+      with self._state_lock:
+        is_owner = self._is_active_owner(scan_key, provider)
+        self._cleanup_active_provider(scan_key, provider)
+        if is_owner:
+          self._update_scan_state(scan_key, False)
+      self.trigger_state_update()
+      raise
+
+  def _cleanup_active_provider(self, scan_key: ScanKey, provider: Any) -> None:
+    with self._state_lock:
+      if provider in self._active_providers:
+        self._active_providers.remove(provider)
+      if self._active_providers_by_key.get(scan_key) is provider:
+        del self._active_providers_by_key[scan_key]
+
+  def _run_scan_key(
+      self,
+      scan_key: ScanKey,
+      family: str,
+      provider: Any,
+      scan_cfg: Optional[FamilyDiscoveryConfig] = None,
+      lock_held: bool = False,
+  ) -> None:
+    """Executes a family or named scan with circuit breaker and exclusivity."""
+    section, _ = scan_key
+    label = self._scan_label(scan_key)
+    status_category = (
+        "discovery.scan" if section == "scans" else "discovery.family"
+    )
+    fam_lock: Optional[threading.Lock] = (
+        self._get_family_lock(family)
+        if lock_held and family in _EXCLUSIVE_FAMILIES
+        else None
+    )
+
+    try:
+      if check_safety_circuit_breaker(self.max_mem_pct):
+        LOGGER.warning(
+            "%s Safety circuit breaker active: Host memory exceeds %.1f%%"
+            " threshold. Throttling scan for family '%s'.",
+            label,
+            self.max_mem_pct,
+            family,
+        )
+        with self._state_lock:
+          if provider is not None and self._is_scan_configured(scan_key):
+            self._active_providers_by_key.setdefault(scan_key, provider)
+          if self._is_active_owner(scan_key, provider):
+            f_state = self._get_or_create_state(scan_key)
+            f_state.active = False
+            f_state.phase = DiscoveryPhase.stopped
+            f_state.status = Entry(
+                category=status_category,
+                level=400,
+                message=(
+                    "Scan throttled by safety circuit breaker (memory usage"
+                    f" exceeds {self.max_mem_pct}%)"
+                ),
+            )
+        return
+
+      with self._state_lock:
+        if not self._is_scan_configured(scan_key):
+          return
+        if provider is not None:
+          self._active_providers_by_key.setdefault(scan_key, provider)
+        if not self._is_active_owner(scan_key, provider):
+          return
+        if scan_cfg is None:
+          scan_cfg = self._get_scan_config(scan_key)
+
+      if family in _EXCLUSIVE_FAMILIES and fam_lock is None:
+        candidate_lock = self._get_family_lock(family)
+        if not candidate_lock.acquire(blocking=False):
+          LOGGER.warning(
+              "%s Family '%s' is busy with another active scan; skipping.",
+              label,
+              family,
+          )
+          with self._state_lock:
+            if self._is_active_owner(scan_key, provider):
+              f_state = self._get_or_create_state(scan_key)
+              f_state.active = False
+              f_state.phase = DiscoveryPhase.stopped
+              if scan_cfg and scan_cfg.generation and not f_state.generation:
+                f_state.generation = scan_cfg.generation
+              f_state.status = Entry(
+                  category=status_category,
+                  level=500,
+                  message=(
+                      f"Family '{family}' is busy with another active scan;"
+                      f" skipping {label}"
+                  ),
+              )
+          return
+        fam_lock = candidate_lock
+
       depth_val = getattr(scan_cfg, "depth", None) if scan_cfg else None
       if depth_val in (Depth.trace, Depth.trace.value):
         self._run_trace_capture_key(scan_key, family, scan_cfg)
         return
 
       with self._state_lock:
-        if not self._is_scan_configured(scan_key):
+        if not self._is_active_owner(scan_key, provider):
           return
         f_state = self._get_or_create_state(scan_key)
         f_state.active = True
@@ -703,12 +807,12 @@ class SpotterDiscoveryManager(DiscoveryManager):
         provider.start_scan(
             scan_cfg,
             lambda dev_id, ev: self._handle_scan_result_for_key(
-                scan_key, dev_id, ev
+                scan_key, dev_id, ev, provider=provider
             ),
         )
         LOGGER.info("%s Scan finished for '%s'.", label, family)
         with self._state_lock:
-          if self._is_scan_configured(scan_key):
+          if self._is_active_owner(scan_key, provider):
             self._get_or_create_state(scan_key).status = None
       except Exception as e:  # pylint: disable=broad-exception-caught
         LOGGER.error(
@@ -716,7 +820,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
         )
         err_msg = str(e).strip() or type(e).__name__
         with self._state_lock:
-          if self._is_scan_configured(scan_key):
+          if self._is_active_owner(scan_key, provider):
             self._get_or_create_state(scan_key).status = Entry(
                 category="discovery.error",
                 level=500,
@@ -725,9 +829,13 @@ class SpotterDiscoveryManager(DiscoveryManager):
     finally:
       if fam_lock is not None:
         fam_lock.release()
-      self._cleanup_active_provider(scan_key, provider)
-      self._update_scan_state(scan_key, False)
-      self.trigger_state_update()
+      with self._state_lock:
+        is_owner = self._is_active_owner(scan_key, provider)
+        self._cleanup_active_provider(scan_key, provider)
+        if is_owner:
+          self._update_scan_state(scan_key, False)
+      if is_owner:
+        self.trigger_state_update()
 
   def _run_scan(self, family: str, provider: Any) -> None:
     """Executes a family scan with safety circuit breaker protection."""
