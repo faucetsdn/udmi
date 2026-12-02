@@ -463,13 +463,13 @@ def main():
 
   if bacnet_enabled:
     bacnet_cfg = config.get("bacnet", {})
-    bacnet_factory = functools.partial(
-        BacnetFamilyProvider,
-        bacnet_ip=bacnet_cfg.get("ip"),
-        bacnet_port=bacnet_cfg.get("port"),
+    localnet_manager.register_provider(
+        "bacnet",
+        BacnetFamilyProvider(
+            bacnet_ip=bacnet_cfg.get("ip"),
+            bacnet_port=bacnet_cfg.get("port"),
+        ),
     )
-    provider_factories["bacnet"] = bacnet_factory
-    localnet_manager.register_provider("bacnet", bacnet_factory())
 
   if ether_enabled:
     ether_cfg = config.get("ether", {})

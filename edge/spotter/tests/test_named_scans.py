@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from edge.spotter.src.agent import normalize_discovery_config
 from edge.spotter.src.manager.discovery import SpotterDiscoveryManager
@@ -15,6 +15,7 @@ from udmi.schema import (
     DiscoveryEvents,
     FamilyDiscoveryConfig,
     State,
+    TraceDiscoveryConfig,
 )
 from udmi.schema.common import Depth
 from udmi.schema.state_discovery_family import Phase as DiscoveryPhase
@@ -133,11 +134,13 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertEqual(
         state.discovery.scans["ether_ping"].phase, DiscoveryPhase.pending
     )
-    for invalid_name in ("missing_fam", "Bad-Name", "double__under"):
-      self.assertEqual(
-          state.discovery.scans[invalid_name].phase, DiscoveryPhase.stopped
-      )
-      self.assertEqual(state.discovery.scans[invalid_name].status.level, 500)
+    self.assertEqual(
+        state.discovery.scans["missing_fam"].phase, DiscoveryPhase.stopped
+    )
+    self.assertEqual(state.discovery.scans["missing_fam"].status.level, 500)
+    # Invalid scan names must never be inserted into state.discovery.scans
+    for invalid_name in ("Bad-Name", "double__under"):
+      self.assertNotIn(invalid_name, state.discovery.scans)
 
     # Removing scans from config prunes them from state.discovery.scans
     mgr.handle_config(
@@ -315,6 +318,133 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertEqual(f_state.phase, DiscoveryPhase.pending)
     self.assertEqual(f_state.generation, "2026-12-02T10:05:00Z")
     self.assertEqual(f_state.active_count, 0)
+
+  def test_sequential_bacnet_scans_reuse_singleton_provider(self):
+    """Sequential bacnet scans reuse one provider instance (no UDP leak)."""
+    created = []
+
+    def _bacnet_factory():
+      ev = threading.Event()
+      ev.set()
+      prov = _BlockingProvider("bacnet", threading.Event(), ev)
+      created.append(prov)
+      return prov
+
+    mgr = self._make_manager(provider_factories={"bacnet": _bacnet_factory})
+    gen1 = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    cfg1 = FamilyDiscoveryConfig(
+        family="bacnet", generation=gen1, depth=Depth.entries
+    )
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={"b1": cfg1})))
+    mgr._check_scheduled_scans()
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+      if mgr._discovery_state.scans["b1"].phase == DiscoveryPhase.stopped:
+        break
+      time.sleep(0.05)
+
+    gen2 = (datetime.now(timezone.utc) - timedelta(seconds=1)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    cfg2 = FamilyDiscoveryConfig(
+        family="bacnet", generation=gen2, depth=Depth.entries
+    )
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={"b1": cfg2})))
+    mgr._check_scheduled_scans()
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+      if (
+          mgr._discovery_state.scans["b1"].phase == DiscoveryPhase.stopped
+          and created[0].run_count == 2
+      ):
+        break
+      time.sleep(0.05)
+
+    self.assertEqual(len(created), 1)
+    self.assertEqual(created[0].run_count, 2)
+
+  def test_unregistered_family_transitions_to_stopped_without_busy_loop(self):
+    """Unregistered family stops with 500 instead of spinning every 1s."""
+    mgr = self._make_manager(provider_factories={})
+    past_gen = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    scan_cfg = FamilyDiscoveryConfig(
+        family="modbus", generation=past_gen, depth=Depth.entries
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"modbus_scan": scan_cfg}))
+    )
+    mgr._check_scheduled_scans()
+
+    f_state = mgr._discovery_state.scans["modbus_scan"]
+    self.assertFalse(f_state.active)
+    self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+    self.assertEqual(f_state.status.level, 500)
+    self.assertIn("modbus", f_state.status.message)
+    self.assertEqual(mgr._get_check_interval(), 60.0)
+
+  def test_removing_inflight_named_scan_stops_provider_no_resurrection(self):
+    """Removing an active named scan stops its provider and keeps it pruned."""
+    started = threading.Event()
+    release = threading.Event()
+    prov = _BlockingProvider("ether", started, release)
+
+    mgr = self._make_manager(provider_factories={"ether": lambda: prov})
+    now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    scan_cfg = FamilyDiscoveryConfig(
+        family="ether", generation=now_gen, depth=Depth.entries
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"ephemeral": scan_cfg}))
+    )
+    mgr._check_scheduled_scans()
+    self.assertTrue(started.wait(timeout=2.0))
+
+    # Remove the scan while it is actively running
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={})))
+    self.assertTrue(prov.stopped)
+    self.assertIsNone(mgr._discovery_state.scans)
+
+    # Wait briefly for worker thread to exit and confirm no resurrection
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and prov in mgr._active_providers:
+      time.sleep(0.05)
+    self.assertNotIn(prov, mgr._active_providers)
+    self.assertIsNone(mgr._discovery_state.scans)
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_named_trace_capture_uses_scan_category_and_unique_session(
+      self, mock_capture
+  ):
+    """Named trace capture uses discovery.scan category and scan session_id."""
+    mock_capture.return_value = [b"PCAP_DATA"]
+    mgr = self._make_manager()
+    now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    trace_cfg = FamilyDiscoveryConfig(
+        family="ether",
+        generation=now_gen,
+        depth=Depth.trace,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", filter=""),
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"pcap_a": trace_cfg}))
+    )
+    mgr._run_trace_capture_key(("scans", "pcap_a"), "ether", trace_cfg)
+
+    stream_events = [
+        msg for ch, msg in self.published_events if ch == "events/streams"
+    ]
+    self.assertEqual(len(stream_events), 1)
+    self.assertIn("trace-ether-pcap_a-", stream_events[0].session_id)
+    f_state = mgr._discovery_state.scans["pcap_a"]
+    self.assertEqual(f_state.status.category, "discovery.scan")
+    self.assertEqual(f_state.status.level, 200)
 
 
 if __name__ == "__main__":
