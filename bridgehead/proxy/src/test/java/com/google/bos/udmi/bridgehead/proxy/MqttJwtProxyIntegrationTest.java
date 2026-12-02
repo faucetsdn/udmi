@@ -74,6 +74,7 @@ import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -345,9 +346,9 @@ class MqttJwtProxyIntegrationTest {
     BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
     Channel client = connectOneWayTlsClient(clientInbox);
     try {
-      Instant now = Instant.now();
+      Instant nowSec = Instant.now().truncatedTo(ChronoUnit.SECONDS);
       String shortLivedJwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
-          now.minusSeconds(1), now.plusSeconds(1));
+          nowSec.minusSeconds(1), nowSec.plusSeconds(3));
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
           "projects/" + PROJECT + "/locations/us-central1/registries/"
@@ -358,7 +359,7 @@ class MqttJwtProxyIntegrationTest {
       assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
           connAck.variableHeader().connectReturnCode());
 
-      assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+      assertTrue(client.closeFuture().await(6, TimeUnit.SECONDS),
           "Expected proxy to disconnect client when JWT expires");
     } finally {
       if (client.isActive()) {

@@ -83,6 +83,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
   private final Clock clock;
 
   private ClientIdentity identity;
+  private AuthResult sessionAuthResult;
   private Channel backendChannel;
   private ScheduledFuture<?> expiryFuture;
   private boolean authenticated;
@@ -193,6 +194,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
     }
 
     this.identity = parsedId;
+    this.sessionAuthResult = authResult;
     this.authenticated = true;
     LOG.info("{}: JWT authentication succeeded (expiresAt={})",
         identity.rawClientId(), authResult.expiresAt());
@@ -205,20 +207,18 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
       ctx.pipeline().addFirst("clientIdle", new IdleStateHandler(idleSeconds, 0, 0));
     }
 
-    scheduleTokenExpiry(ctx, authResult);
-
     // Pause client reads until backend completes CONNACK so pipelined packets stay ordered.
     ctx.channel().config().setAutoRead(false);
     MqttConnectMessage upstreamConnect = buildUpstreamConnect(parsedId, keepAlive);
     dialBackend(ctx, upstreamConnect);
   }
 
-  private void scheduleTokenExpiry(ChannelHandlerContext ctx, AuthResult authResult) {
+  private void scheduleTokenExpiry(Channel clientChannel, AuthResult authResult) {
     long delayMillis = Math.max(0L, Duration.between(clock.instant(), authResult.expiresAt())
         .toMillis());
-    expiryFuture = ctx.executor().schedule(() -> {
+    expiryFuture = clientChannel.eventLoop().schedule(() -> {
       LOG.info("{}: JWT expired; closing session", identity.rawClientId());
-      closeBoth(ctx.channel());
+      closeBoth(clientChannel);
     }, delayMillis, TimeUnit.MILLISECONDS);
   }
 
@@ -422,6 +422,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
         if (returnCode == MqttConnectReturnCode.CONNECTION_ACCEPTED) {
           clientChannel.writeAndFlush(connAck);
           clientChannel.config().setAutoRead(true);
+          scheduleTokenExpiry(clientChannel, sessionAuthResult);
         } else {
           LOG.warn("{}: upstream broker rejected CONNECT with {}",
               identity.rawClientId(), returnCode);
