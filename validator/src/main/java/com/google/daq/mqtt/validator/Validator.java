@@ -73,8 +73,8 @@ import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MessageUpgrader;
 import com.google.udmi.util.MessageValidator;
 import com.google.udmi.util.SiteModel;
-import com.networknt.schema.JsonSchema;
-import com.networknt.schema.ValidationMessage;
+import com.networknt.schema.Error;
+import com.networknt.schema.Schema;
 import java.io.File;
 import java.io.FilenameFilter;
 import java.io.IOException;
@@ -192,7 +192,7 @@ public class Validator {
   private String schemaSpec;
   private ExecutionConfiguration config;
   private MessagePublisher client;
-  private Map<String, JsonSchema> schemaMap;
+  private Map<String, Schema> schemaMap;
   private File traceDir;
   private boolean simulatedMessages;
   private Instant mockNow = null;
@@ -506,10 +506,10 @@ public class Validator {
     schemaMap = getSchemaMap();
   }
 
-  private Map<String, JsonSchema> getSchemaMap() {
-    Map<String, JsonSchema> schemaMap = new TreeMap<>();
+  private Map<String, Schema> getSchemaMap() {
+    Map<String, Schema> schemaMap = new TreeMap<>();
     for (File schemaFile : makeFileList(null, schemaRoot)) {
-      JsonSchema schema = getSchema(schemaFile);
+      Schema schema = getSchema(schemaFile);
       String fullName = schemaFile.getName();
       String schemaName =
           schemaFile.getName().substring(0, fullName.length() - JSON_SUFFIX.length());
@@ -679,8 +679,8 @@ public class Validator {
     }
   }
 
-  private void validateMessage(JsonSchema schema, Object message) throws Exception {
-    Set<ValidationMessage> report = schema.validate(OBJECT_MAPPER.valueToTree(message));
+  private void validateMessage(Schema schema, Object message) throws Exception {
+    List<Error> report = schema.validate(OBJECT_MAPPER.valueToTree(message));
     ifTrueThen(!report.isEmpty(),
         () -> ifNotNullThrow(MessageValidator.fromProcessingReport(report)));
   }
@@ -1210,7 +1210,7 @@ public class Validator {
         new ErrorMap(format(SCHEMA_VALIDATION_FORMAT, schemaFiles.size()));
     for (File schemaFile : schemaFiles) {
       try {
-        JsonSchema schema = getSchema(schemaFile);
+        Schema schema = getSchema(schemaFile);
         String fileName = schemaFile.getName();
         ErrorMap validateExceptions =
             new ErrorMap(format(TARGET_VALIDATION_FORMAT, targetFiles.size(), fileName));
@@ -1249,7 +1249,7 @@ public class Validator {
     }
   }
 
-  private JsonSchema getSchema(File schemaFile) {
+  private Schema getSchema(File schemaFile) {
     return MessageValidator.getSchema(schemaFile);
   }
 
@@ -1278,7 +1278,7 @@ public class Validator {
   }
 
   private void validateFile(
-      String prefix, String targetFile, String schemaName, JsonSchema schema) {
+      String prefix, String targetFile, String schemaName, Schema schema) {
     final File targetOut = getOutputPath(prefix, targetFile.replace(".json", ".out"));
     File outputFile = getOutputPath(prefix, targetFile);
     File inputFile = new File(targetFile);
