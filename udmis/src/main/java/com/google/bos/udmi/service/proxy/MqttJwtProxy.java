@@ -1,22 +1,6 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+package com.google.bos.udmi.service.proxy;
 
-package com.google.bos.udmi.bridgehead.proxy;
-
-import com.google.bos.udmi.bridgehead.proxy.SiteModelKeyLoader.KeyLoadException;
+import com.google.bos.udmi.service.proxy.PemKeyParser.PemParseException;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
@@ -41,65 +25,97 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Lightweight Netty MQTT 1-way TLS + RS256/ES256 JWT ingress proxy for UDMI Bridgehead.
+ * Lightweight Netty MQTT 1-way TLS + RS256/ES256 JWT ingress proxy co-located in UDMIS.
  *
- * <p>Authenticates device JWTs directly against public keys/certificates in the mounted UDMI site
- * model and proxies rewritten MQTT traffic over mTLS to Bridgehead's internal Mosquitto listener.
+ * <p>Authenticates device JWTs against {@code etcd} ({@code ZanzaraIotAccessProvider} schema) on
+ * a bounded executor off Netty's I/O event loop and proxies fail-closed rewritten MQTT traffic
+ * upstream to Mosquitto's {@code dynsec}-enforced listener.
  */
 public final class MqttJwtProxy implements AutoCloseable {
 
   private static final int PRE_AUTH_CONNECT_TIMEOUT_SECONDS = 10;
+  private static final int AUTH_QUEUE_CAPACITY = 256;
   private static final long POLL_INTERVAL_MS = 500L;
   private static final String[] TLS_PROTOCOLS = {"TLSv1.2", "TLSv1.3"};
   private static final Logger LOG = LoggerFactory.getLogger(MqttJwtProxy.class);
 
   private final ProxyConfig config;
-  private final JwtAuthenticator authenticator;
   private final Clock clock;
+  private final JwtAuthenticator injectedAuthenticator;
 
+  private DeviceAuthProvider managedAuthProvider;
+  private JwtAuthenticator authenticator;
+  private ExecutorService authExecutor;
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Channel serverChannel;
 
   /**
-   * Creates a proxy instance using the system UTC clock and site model key loader.
+   * Creates a proxy instance backed by {@code etcd} and the system UTC clock.
    */
   public MqttJwtProxy(ProxyConfig config) {
-    this(config, new JwtAuthenticator(new SiteModelKeyLoader(config.siteModelPath())),
-        Clock.systemUTC());
+    this(config, null, Clock.systemUTC());
   }
 
   /**
-   * Creates a proxy instance with injectable authenticator and clock (for testing).
+   * Creates a proxy instance with an injectable authenticator and clock (for testing).
    */
   public MqttJwtProxy(ProxyConfig config, JwtAuthenticator authenticator, Clock clock) {
     this.config = config;
-    this.authenticator = authenticator;
+    this.injectedAuthenticator = authenticator;
     this.clock = clock;
   }
 
   /**
-   * Waits for required Mosquitto readiness/certificate files, initializes TLS contexts, and binds
-   * the proxy listener.
+   * Waits for required readiness/certificate files and {@code etcd} connectivity, initializes TLS
+   * contexts, and binds the proxy listener.
    *
    * @return the bound socket address
    */
-  public InetSocketAddress start() throws InterruptedException, KeyLoadException, SSLException {
-    waitForPrerequisites();
-
-    SslContext serverSslContext = buildServerSslContext();
-    SslContext backendSslContext = config.brokerTls() ? buildBackendSslContext() : null;
-
-    bossGroup = new NioEventLoopGroup(1);
-    workerGroup = new NioEventLoopGroup();
+  public InetSocketAddress start() throws InterruptedException, PemParseException, SSLException {
+    Instant deadline = Instant.now().plus(Duration.ofSeconds(config.startupWaitSeconds()));
+    waitForPrerequisites(deadline);
 
     try {
+      if (injectedAuthenticator != null) {
+        authenticator = injectedAuthenticator;
+      } else {
+        managedAuthProvider = connectEtcdWithRetry(deadline);
+        authenticator = new JwtAuthenticator(
+            managedAuthProvider, config.projectId(), config.cloudRegion(), clock);
+      }
+
+      final SslContext serverSslContext = buildServerSslContext();
+      final SslContext backendSslContext = config.brokerTls() ? buildBackendSslContext() : null;
+
+      AtomicInteger authThreadCounter = new AtomicInteger(1);
+      authExecutor = new ThreadPoolExecutor(
+          config.authThreads(),
+          config.authThreads(),
+          0L,
+          TimeUnit.MILLISECONDS,
+          new ArrayBlockingQueue<>(AUTH_QUEUE_CAPACITY),
+          runnable -> {
+            Thread thread = new Thread(
+                runnable, "proxy-auth-" + authThreadCounter.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+          },
+          new ThreadPoolExecutor.AbortPolicy());
+
+      bossGroup = new NioEventLoopGroup(1);
+      workerGroup = new NioEventLoopGroup();
+
       ServerBootstrap bootstrap = new ServerBootstrap()
           .group(bossGroup, workerGroup)
           .channel(NioServerSocketChannel.class)
@@ -112,23 +128,25 @@ public final class MqttJwtProxy implements AutoCloseable {
               ch.pipeline().addLast(
                   MqttProxySessionHandler.PRE_AUTH_TIMEOUT_HANDLER,
                   new ReadTimeoutHandler(PRE_AUTH_CONNECT_TIMEOUT_SECONDS));
+              ch.pipeline().addLast("mqtt31Normalizer", new Mqtt31ConnectNormalizer());
               ch.pipeline().addLast(
                   "frontendDecoder",
-                  new MqttDecoder(
-                      MqttProxySessionHandler.MAX_MQTT_PACKET_BYTES,
-                      TopicRewriter.MAX_CLIENT_ID_LENGTH));
+                  new MqttDecoder(MqttProxySessionHandler.MAX_MQTT_PACKET_BYTES));
               ch.pipeline().addLast("frontendEncoder", MqttEncoder.INSTANCE);
               ch.pipeline().addLast(
                   "sessionHandler",
-                  new MqttProxySessionHandler(config, authenticator, backendSslContext, clock));
+                  new MqttProxySessionHandler(
+                      config, authenticator, backendSslContext, authExecutor, clock));
             }
           });
 
       serverChannel = bootstrap.bind(config.listenHost(), config.tlsPort()).sync().channel();
       InetSocketAddress boundAddress = (InetSocketAddress) serverChannel.localAddress();
-      LOG.info("Bridgehead MQTT JWT proxy listening on {}:{} (TLS 1-way) -> {}:{} (mTLS={})",
+      LOG.info("UDMI MQTT JWT proxy listening on {}:{} (TLS 1-way, project={}, region={}) "
+              + "-> {}:{} (mTLS={}, etcd={})",
           boundAddress.getHostString(), boundAddress.getPort(),
-          config.brokerHost(), config.brokerPort(), config.brokerTls());
+          config.projectId(), config.cloudRegion(),
+          config.brokerHost(), config.brokerPort(), config.brokerTls(), config.etcdTarget());
       return boundAddress;
     } catch (Exception e) {
       close();
@@ -159,9 +177,21 @@ public final class MqttJwtProxy implements AutoCloseable {
       workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).syncUninterruptibly();
       workerGroup = null;
     }
+    if (authExecutor != null) {
+      authExecutor.shutdownNow();
+      authExecutor = null;
+    }
+    if (managedAuthProvider != null) {
+      try {
+        managedAuthProvider.close();
+      } catch (Exception e) {
+        LOG.warn("Error closing etcd auth provider: {}", e.getMessage());
+      }
+      managedAuthProvider = null;
+    }
   }
 
-  private void waitForPrerequisites() throws InterruptedException {
+  private void waitForPrerequisites(Instant deadline) throws InterruptedException {
     List<Path> requiredFiles = new ArrayList<>();
     if (config.readyFilePath() != null) {
       requiredFiles.add(config.readyFilePath());
@@ -174,7 +204,6 @@ public final class MqttJwtProxy implements AutoCloseable {
       requiredFiles.add(config.brokerKeyPath());
     }
 
-    Instant deadline = Instant.now().plus(Duration.ofSeconds(config.startupWaitSeconds()));
     while (true) {
       List<Path> missing = requiredFiles.stream()
           .filter(path -> !Files.isRegularFile(path))
@@ -192,19 +221,36 @@ public final class MqttJwtProxy implements AutoCloseable {
     }
   }
 
-  private SslContext buildServerSslContext() throws KeyLoadException, SSLException {
-    X509Certificate serverCert = SiteModelKeyLoader.loadCertificate(config.tlsCertPath());
-    PrivateKey serverKey = SiteModelKeyLoader.loadPrivateKey(config.tlsKeyPath());
+  private EtcdDeviceAuthProvider connectEtcdWithRetry(Instant deadline)
+      throws InterruptedException {
+    while (true) {
+      try {
+        return EtcdDeviceAuthProvider.connect(config.etcdTarget(), config.etcdOptions());
+      } catch (RuntimeException e) {
+        if (!Instant.now().isBefore(deadline)) {
+          throw new IllegalStateException(
+              "Timed out after " + config.startupWaitSeconds()
+                  + "s connecting to etcd at " + config.etcdTarget() + ": " + e.getMessage(), e);
+        }
+        LOG.info("Waiting for etcd at {}: {}", config.etcdTarget(), e.getMessage());
+        Thread.sleep(POLL_INTERVAL_MS);
+      }
+    }
+  }
+
+  private SslContext buildServerSslContext() throws PemParseException, SSLException {
+    X509Certificate serverCert = PemKeyParser.loadCertificate(config.tlsCertPath());
+    PrivateKey serverKey = PemKeyParser.loadPrivateKey(config.tlsKeyPath());
     return SslContextBuilder.forServer(serverKey, serverCert)
         .protocols(TLS_PROTOCOLS)
         .clientAuth(ClientAuth.NONE)
         .build();
   }
 
-  private SslContext buildBackendSslContext() throws KeyLoadException, SSLException {
-    X509Certificate caCert = SiteModelKeyLoader.loadCertificate(config.brokerCaPath());
-    X509Certificate clientCert = SiteModelKeyLoader.loadCertificate(config.brokerCertPath());
-    PrivateKey clientKey = SiteModelKeyLoader.loadPrivateKey(config.brokerKeyPath());
+  private SslContext buildBackendSslContext() throws PemParseException, SSLException {
+    X509Certificate caCert = PemKeyParser.loadCertificate(config.brokerCaPath());
+    X509Certificate clientCert = PemKeyParser.loadCertificate(config.brokerCertPath());
+    PrivateKey clientKey = PemKeyParser.loadPrivateKey(config.brokerKeyPath());
     return SslContextBuilder.forClient()
         .protocols(TLS_PROTOCOLS)
         .trustManager(caCert)
@@ -213,7 +259,7 @@ public final class MqttJwtProxy implements AutoCloseable {
   }
 
   /**
-   * CLI entrypoint for the Bridgehead MQTT JWT proxy container.
+   * CLI entrypoint for the UDMI MQTT JWT ingress proxy.
    */
   public static void main(String[] args) {
     ProxyConfig config;
@@ -227,7 +273,7 @@ public final class MqttJwtProxy implements AutoCloseable {
 
     MqttJwtProxy proxy = new MqttJwtProxy(config);
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-      LOG.info("Shutdown signal received; stopping Bridgehead MQTT JWT proxy");
+      LOG.info("Shutdown signal received; stopping UDMI MQTT JWT proxy");
       proxy.close();
     }, "proxy-shutdown"));
 
@@ -235,7 +281,7 @@ public final class MqttJwtProxy implements AutoCloseable {
       proxy.start();
       proxy.awaitClose();
     } catch (Exception e) {
-      LOG.error("Bridgehead MQTT JWT proxy failed: {}", e.getMessage(), e);
+      LOG.error("UDMI MQTT JWT proxy failed: {}", e.getMessage(), e);
       proxy.close();
       System.exit(1);
     }

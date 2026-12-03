@@ -1,27 +1,10 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+package com.google.bos.udmi.service.proxy;
 
-package com.google.bos.udmi.bridgehead.proxy;
-
-import static com.google.bos.udmi.bridgehead.proxy.JwtAuthenticatorTest.generateEcKeyPair;
-import static com.google.bos.udmi.bridgehead.proxy.JwtAuthenticatorTest.generateRsaKeyPair;
-import static com.google.bos.udmi.bridgehead.proxy.JwtAuthenticatorTest.selfSignCert;
-import static com.google.bos.udmi.bridgehead.proxy.JwtAuthenticatorTest.signJwt;
-import static com.google.bos.udmi.bridgehead.proxy.JwtAuthenticatorTest.toPem;
-import static com.google.bos.udmi.bridgehead.proxy.JwtAuthenticatorTest.writeDevice;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateEcKeyPair;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateRsaKeyPair;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.selfSignCert;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signJwt;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.toPem;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -29,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.bos.udmi.service.proxy.DeviceAuthProvider.AuthLookupException;
+import com.google.bos.udmi.service.proxy.DeviceAuthProvider.DeviceAuthRecord;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -38,6 +23,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
@@ -73,10 +59,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -91,17 +81,21 @@ import org.junit.jupiter.api.io.TempDir;
 class MqttJwtProxyIntegrationTest {
 
   private static final String PROJECT = "test-project";
+  private static final String REGION = "us-central1";
   private static final String REGISTRY = "ZZ-TRI-FECTA";
 
   @TempDir
   Path tempDir;
 
-  private Path siteDir;
   private Path certPath;
   private Path keyPath;
   private X509Certificate serverCert;
   private KeyPair rsaDeviceKp;
   private KeyPair ecDeviceKp;
+
+  private Map<String, DeviceAuthRecord> deviceAuthRecords;
+  private AtomicReference<CountDownLatch> slowAuthGate;
+  private AtomicReference<CountDownLatch> slowAuthStarted;
 
   private EventLoopGroup testGroup;
   private Channel mockBrokerChannel;
@@ -113,12 +107,6 @@ class MqttJwtProxyIntegrationTest {
 
   @BeforeEach
   void setUp() throws Exception {
-    siteDir = tempDir.resolve("site_model");
-    Files.createDirectories(siteDir);
-    Files.writeString(
-        siteDir.resolve("cloud_iot_config.json"),
-        "{\"registry_id\": \"" + REGISTRY + "\", \"cloud_region\": \"us-central1\"}");
-
     KeyPair brokerKp = generateRsaKeyPair();
     serverCert = selfSignCert(brokerKp, "SHA256withRSA", "CN=localhost");
     certPath = tempDir.resolve("server.crt");
@@ -127,10 +115,18 @@ class MqttJwtProxyIntegrationTest {
     Files.writeString(keyPath, toPem(brokerKp.getPrivate()));
 
     rsaDeviceKp = generateRsaKeyPair();
-    writeDevice(siteDir, "AHU-1", "RS256", "rsa_public.pem", toPem(rsaDeviceKp.getPublic()));
-
     ecDeviceKp = generateEcKeyPair();
-    writeDevice(siteDir, "GAT-123", "ES256", "ec_public.pem", toPem(ecDeviceKp.getPublic()));
+
+    deviceAuthRecords = new ConcurrentHashMap<>();
+    deviceAuthRecords.put(REGISTRY + "/AHU-1",
+        new DeviceAuthRecord(List.of(rsaDeviceKp.getPublic()), false, "etcd-pass-ahu1", false));
+    deviceAuthRecords.put(REGISTRY + "/GAT-123",
+        new DeviceAuthRecord(List.of(ecDeviceKp.getPublic()), false, "etcd-pass-gat123", true));
+    deviceAuthRecords.put(REGISTRY + "/BLOCKED-1",
+        new DeviceAuthRecord(List.of(rsaDeviceKp.getPublic()), true, "etcd-pass-blocked", false));
+
+    slowAuthGate = new AtomicReference<>();
+    slowAuthStarted = new AtomicReference<>();
 
     testGroup = new NioEventLoopGroup(2);
     SslContext brokerSsl = SslContextBuilder.forServer(brokerKp.getPrivate(), serverCert)
@@ -179,6 +175,9 @@ class MqttJwtProxyIntegrationTest {
                           MqttMessageType.SUBACK, false, MqttQoS.AT_MOST_ONCE, false, 0),
                       MqttMessageIdVariableHeader.from(sub.variableHeader().messageId()),
                       new MqttSubAckPayload(qos)));
+                } else if (msg.fixedHeader().messageType() == MqttMessageType.PINGREQ) {
+                  ctx.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+                      MqttMessageType.PINGRESP, false, MqttQoS.AT_MOST_ONCE, false, 0)));
                 }
               }
             });
@@ -186,6 +185,24 @@ class MqttJwtProxyIntegrationTest {
         });
     mockBrokerChannel = brokerBootstrap.bind("127.0.0.1", 0).sync().channel();
     int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+
+    DeviceAuthProvider authProvider = (reg, dev) -> {
+      CountDownLatch started = slowAuthStarted.get();
+      CountDownLatch gate = slowAuthGate.get();
+      if ("SLOW-1".equals(dev) && started != null && gate != null) {
+        started.countDown();
+        try {
+          gate.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+      if (record == null) {
+        throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+      }
+      return record;
+    };
 
     ProxyConfig config = new ProxyConfig(
         "127.0.0.1",
@@ -198,11 +215,17 @@ class MqttJwtProxyIntegrationTest {
         certPath,
         certPath,
         keyPath,
-        siteDir,
+        "http://127.0.0.1:2379",
+        null,
+        PROJECT,
+        REGION,
         null,
         5,
-        1800);
-    proxy = new MqttJwtProxy(config);
+        1800,
+        4);
+    JwtAuthenticator authenticator =
+        new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC());
+    proxy = new MqttJwtProxy(config, authenticator, Clock.systemUTC());
     proxyAddr = proxy.start();
   }
 
@@ -220,7 +243,7 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
-  void rs256ConnectRewritesIdentityAndGatewayAttachPubAckedLocally() throws Exception {
+  void rs256ConnectForwardsEtcdPasswordPreservesCleanSessionAndForwardsAttach() throws Exception {
     BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
     Channel client = connectOneWayTlsClient(clientInbox);
     try {
@@ -228,9 +251,10 @@ class MqttJwtProxyIntegrationTest {
           Instant.now(), Instant.now().plusSeconds(3600));
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
-          "projects/" + PROJECT + "/locations/us-central1/registries/"
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
               + REGISTRY + "/devices/AHU-1",
-          jwt));
+          jwt,
+          false));
 
       MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
       assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
@@ -239,18 +263,21 @@ class MqttJwtProxyIntegrationTest {
       MqttConnectMessage upstreamConnect = (MqttConnectMessage) poll(brokerReceived);
       assertEquals("/r/" + REGISTRY + "/d/AHU-1", upstreamConnect.payload().clientIdentifier());
       assertEquals("/r/" + REGISTRY + "/d/AHU-1", upstreamConnect.payload().userName());
-      assertEquals("unused",
+      assertEquals("etcd-pass-ahu1",
           new String(upstreamConnect.payload().passwordInBytes(), StandardCharsets.UTF_8));
-      assertTrue(upstreamConnect.variableHeader().isCleanSession());
+      assertFalse(upstreamConnect.variableHeader().isCleanSession());
       assertFalse(upstreamConnect.variableHeader().isWillFlag());
 
-      // Gateway /attach QoS 1 must be PUBACKed locally without forwarding to Mosquitto.
-      client.writeAndFlush(buildPublish("/devices/SNS-4/attach", MqttQoS.AT_LEAST_ONCE, 7, "{}"));
-      MqttPubAckMessage attachAck = (MqttPubAckMessage) poll(clientInbox);
-      assertEquals(7, attachAck.variableHeader().messageId());
+      // Non-gateway device publishing to another device's topic must fail closed.
+      client.writeAndFlush(buildPublish(
+          "/devices/GAT-123/events/pointset", MqttQoS.AT_LEAST_ONCE, 7, "{\"spoof\":true}"));
+      assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to disconnect non-gateway device attempting cross-device publish");
       assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
     } finally {
-      client.close().sync();
+      if (client.isActive()) {
+        client.close().sync();
+      }
     }
   }
 
@@ -261,7 +288,7 @@ class MqttJwtProxyIntegrationTest {
     try {
       String jwt = signJwt("ES256", ecDeviceKp.getPrivate(), PROJECT,
           Instant.now(), Instant.now().plusSeconds(3600));
-      String clientId = "projects/" + PROJECT + "/locations/us-central1/registries/"
+      String clientId = "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
           + REGISTRY + "/devices/GAT-123";
       // Send raw MQTT 3.1 (MQIsdp, level 3) CONNECT with >23-char legacy UDMI clientId.
       client.writeAndFlush(buildRawMqtt31Connect(clientId, "unused", jwt)).sync();
@@ -274,6 +301,9 @@ class MqttJwtProxyIntegrationTest {
       assertEquals(MqttVersion.MQTT_3_1_1.protocolLevel(),
           upstreamConnect.variableHeader().version());
       assertEquals("/r/" + REGISTRY + "/d/GAT-123", upstreamConnect.payload().clientIdentifier());
+      assertEquals("etcd-pass-gat123",
+          new String(upstreamConnect.payload().passwordInBytes(), StandardCharsets.UTF_8));
+      assertTrue(upstreamConnect.variableHeader().isCleanSession());
 
       // Subscribe /devices/GAT-123/config -> /r/ZZ-TRI-FECTA/d/GAT-123/config
       client.writeAndFlush(new MqttSubscribeMessage(
@@ -284,7 +314,7 @@ class MqttJwtProxyIntegrationTest {
           .sync();
       MqttSubscribeMessage brokerSub = (MqttSubscribeMessage) poll(brokerReceived);
       assertEquals("/r/" + REGISTRY + "/d/GAT-123/config",
-          brokerSub.payload().topicSubscriptions().get(0).topicFilter());
+          brokerSub.payload().topicSubscriptions().get(0).topicName());
       assertTrue(poll(clientInbox) instanceof MqttSubAckMessage);
 
       // Client -> Broker publish
@@ -300,6 +330,18 @@ class MqttJwtProxyIntegrationTest {
         brokerPub.release();
       }
       assertEquals(12, ((MqttPubAckMessage) poll(clientInbox)).variableHeader().messageId());
+
+      // Gateway /attach for a sub-device is rewritten and forwarded to Mosquitto dynsec.
+      client.writeAndFlush(buildPublish("/devices/SNS-4/attach", MqttQoS.AT_LEAST_ONCE, 13, "{}"))
+          .sync();
+      MqttPublishMessage brokerAttach = (MqttPublishMessage) poll(brokerReceived);
+      try {
+        assertEquals("/r/" + REGISTRY + "/d/SNS-4/attach",
+            brokerAttach.variableHeader().topicName());
+      } finally {
+        brokerAttach.release();
+      }
+      assertEquals(13, ((MqttPubAckMessage) poll(clientInbox)).variableHeader().messageId());
 
       // Broker -> Client config publish
       brokerActiveClient.get().writeAndFlush(buildPublish(
@@ -319,26 +361,110 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
-  void rejectsInvalidJwtWithConnAckBadUserPass() throws Exception {
+  void failsClosedOnDisallowedControlOrReflectTopics() throws Exception {
     BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
     Channel client = connectOneWayTlsClient(clientInbox);
     try {
-      KeyPair wrongKp = generateRsaKeyPair();
-      String badJwt = signJwt("RS256", wrongKp.getPrivate(), PROJECT,
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
           Instant.now(), Instant.now().plusSeconds(3600));
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
-          "projects/" + PROJECT + "/locations/us-central1/registries/"
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
               + REGISTRY + "/devices/AHU-1",
-          badJwt));
+          jwt,
+          true));
 
-      MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
-      assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD,
-          connAck.variableHeader().connectReturnCode());
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(clientInbox)).variableHeader().connectReturnCode());
+      assertNotNull(poll(brokerReceived)); // upstream CONNECT
+
+      // Attempt to publish to Mosquitto dynamic-security control topic must close session.
+      client.writeAndFlush(buildPublish(
+          "$CONTROL/dynamic-security/v1", MqttQoS.AT_LEAST_ONCE, 99, "{\"commands\":[]}")).sync();
+      assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to disconnect client on disallowed topic");
       assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
     } finally {
-      client.close().sync();
+      if (client.isActive()) {
+        client.close().sync();
+      }
     }
+  }
+
+  @Test
+  void slowAuthenticationDoesNotBlockOtherSessions() throws Exception {
+    deviceAuthRecords.put(REGISTRY + "/SLOW-1",
+        new DeviceAuthRecord(List.of(rsaDeviceKp.getPublic()), false, "etcd-pass-slow"));
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch gate = new CountDownLatch(1);
+    slowAuthStarted.set(started);
+    slowAuthGate.set(gate);
+
+    BlockingQueue<MqttMessage> activeInbox = new LinkedBlockingQueue<>();
+    BlockingQueue<MqttMessage> slowInbox = new LinkedBlockingQueue<>();
+    Channel activeClient = connectOneWayTlsClient(activeInbox);
+    Channel slowClient = connectOneWayTlsClient(slowInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      activeClient.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(activeInbox)).variableHeader().connectReturnCode());
+      assertNotNull(poll(brokerReceived)); // upstream CONNECT
+
+      // Kick off a slow auth on another connection.
+      slowClient.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/SLOW-1",
+          jwt,
+          true));
+      assertTrue(started.await(5, TimeUnit.SECONDS), "Slow auth did not start");
+
+      // Active session PINGREQ/PINGRESP must complete immediately while SLOW-1 auth is blocked.
+      activeClient.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+          MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0))).sync();
+      MqttMessage resp = poll(activeInbox);
+      assertEquals(MqttMessageType.PINGRESP, resp.fixedHeader().messageType());
+
+      gate.countDown();
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(slowInbox)).variableHeader().connectReturnCode());
+    } finally {
+      gate.countDown();
+      activeClient.close().sync();
+      slowClient.close().sync();
+    }
+  }
+
+  @Test
+  void rejectsInvalidJwtBlockedDeviceAndWrongProjectWithConnAckBadUserPass() throws Exception {
+    KeyPair wrongKp = generateRsaKeyPair();
+    String badJwt = signJwt("RS256", wrongKp.getPrivate(), PROJECT,
+        Instant.now(), Instant.now().plusSeconds(3600));
+    assertRejectedConnect(
+        "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+            + REGISTRY + "/devices/AHU-1",
+        badJwt);
+
+    String blockedJwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+        Instant.now(), Instant.now().plusSeconds(3600));
+    assertRejectedConnect(
+        "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+            + REGISTRY + "/devices/BLOCKED-1",
+        blockedJwt);
+
+    String otherProjectJwt = signJwt("RS256", rsaDeviceKp.getPrivate(), "other-project",
+        Instant.now(), Instant.now().plusSeconds(3600));
+    assertRejectedConnect(
+        "projects/other-project/locations/" + REGION + "/registries/"
+            + REGISTRY + "/devices/AHU-1",
+        otherProjectJwt);
   }
 
   @Test
@@ -347,20 +473,102 @@ class MqttJwtProxyIntegrationTest {
     Channel client = connectOneWayTlsClient(clientInbox);
     try {
       Instant nowSec = Instant.now().truncatedTo(ChronoUnit.SECONDS);
-      String shortLivedJwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
-          nowSec.minusSeconds(1), nowSec.plusSeconds(3));
+      // Token exp is already past raw exp but still within CLOCK_SKEW grace window by 3s.
+      Instant skewedExp = nowSec.minus(JwtAuthenticator.CLOCK_SKEW).plusSeconds(3);
+      String skewedJwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          skewedExp.minusSeconds(60), skewedExp);
       client.writeAndFlush(buildConnect(
           MqttVersion.MQTT_3_1_1,
-          "projects/" + PROJECT + "/locations/us-central1/registries/"
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
               + REGISTRY + "/devices/AHU-1",
-          shortLivedJwt)).sync();
+          skewedJwt,
+          true)).sync();
 
       MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
       assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
           connAck.variableHeader().connectReturnCode());
+      assertNotNull(poll(brokerReceived)); // upstream CONNECT
+
+      // Session must remain alive past raw exp while inside CLOCK_SKEW grace window.
+      client.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+          MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0))).sync();
+      MqttMessage pingResp = poll(clientInbox);
+      assertEquals(MqttMessageType.PINGRESP, pingResp.fixedHeader().messageType());
 
       assertTrue(client.closeFuture().await(6, TimeUnit.SECONDS),
-          "Expected proxy to disconnect client when JWT expires");
+          "Expected proxy to disconnect client when JWT exp + CLOCK_SKEW elapses");
+    } finally {
+      if (client.isActive()) {
+        client.close().sync();
+      }
+    }
+  }
+
+  @Test
+  void pipelinedConnectAndPublishInSingleSegmentSucceeds() throws Exception {
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      MqttConnectMessage connect = buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true);
+      MqttPublishMessage publish = buildPublish(
+          "/devices/AHU-1/events/pointset", MqttQoS.AT_LEAST_ONCE, 42, "{\"pipelined\":true}");
+
+      // Combine CONNECT + PUBLISH into a single TLS write so MqttDecoder emits both in one read.
+      client.writeAndFlush(encodePacketsToSingleBuffer(connect, publish)).sync();
+
+      MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          connAck.variableHeader().connectReturnCode());
+      assertNotNull(poll(brokerReceived)); // upstream CONNECT
+
+      MqttPublishMessage brokerPub = (MqttPublishMessage) poll(brokerReceived);
+      try {
+        assertEquals("/r/" + REGISTRY + "/d/AHU-1/events/pointset",
+            brokerPub.variableHeader().topicName());
+        assertEquals("{\"pipelined\":true}",
+            brokerPub.payload().toString(StandardCharsets.UTF_8));
+      } finally {
+        brokerPub.release();
+      }
+      assertEquals(42, ((MqttPubAckMessage) poll(clientInbox)).variableHeader().messageId());
+    } finally {
+      if (client.isActive()) {
+        client.close().sync();
+      }
+    }
+  }
+
+  @Test
+  void pipelinedPreConnAckOverflowClosesSession() throws Exception {
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      int total = 1 + MqttProxySessionHandler.MAX_PENDING_PRE_CONNACK_PACKETS + 1;
+      MqttMessage[] packets = new MqttMessage[total];
+      packets[0] = buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true);
+      for (int i = 1; i < total; i++) {
+        packets[i] = buildPublish(
+            "/devices/AHU-1/events/pointset", MqttQoS.AT_LEAST_ONCE, i, "{\"n\":" + i + "}");
+      }
+
+      client.writeAndFlush(encodePacketsToSingleBuffer(packets)).sync();
+      assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to fail closed when pre-CONNACK pipeline exceeds limit");
+      assertNull(brokerReceived.poll(300, TimeUnit.MILLISECONDS));
     } finally {
       if (client.isActive()) {
         client.close().sync();
@@ -374,6 +582,28 @@ class MqttJwtProxyIntegrationTest {
         () -> ProxyConfig.fromArgs(new String[] {"--unknown_flag=1"}));
     assertThrows(IllegalArgumentException.class,
         () -> ProxyConfig.fromArgs(new String[] {"--tls_port=8883"}));
+    // Missing --project_id and --cloud_region must fail fast.
+    assertThrows(IllegalArgumentException.class,
+        () -> ProxyConfig.fromArgs(new String[] {
+            "--tls_cert_path=/tmp/c.crt",
+            "--tls_key_path=/tmp/k.pem",
+            "--broker_tls=false",
+            "--etcd_target=http://etcd:2379"
+        }));
+  }
+
+  private void assertRejectedConnect(String clientId, String jwt) throws Exception {
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      client.writeAndFlush(buildConnect(MqttVersion.MQTT_3_1_1, clientId, jwt, true));
+      MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+      assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD,
+          connAck.variableHeader().connectReturnCode());
+      assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      client.close().sync();
+    }
   }
 
   private Channel connectOneWayTlsClient(BlockingQueue<MqttMessage> inbox) throws Exception {
@@ -440,12 +670,12 @@ class MqttJwtProxyIntegrationTest {
   }
 
   private static MqttConnectMessage buildConnect(
-      MqttVersion version, String clientId, String password) {
+      MqttVersion version, String clientId, String password, boolean cleanSession) {
     return new MqttConnectMessage(
         new MqttFixedHeader(MqttMessageType.CONNECT, false, MqttQoS.AT_MOST_ONCE, false, 0),
         new MqttConnectVariableHeader(
             version.protocolName(), version.protocolLevel(),
-            true, true, false, 0, false, true, 60),
+            true, true, false, 0, false, cleanSession, 60),
         new MqttConnectPayload(
             clientId, null, null, "unused", password.getBytes(StandardCharsets.UTF_8)));
   }
@@ -456,6 +686,24 @@ class MqttJwtProxyIntegrationTest {
         new MqttFixedHeader(MqttMessageType.PUBLISH, false, qos, false, 0),
         new MqttPublishVariableHeader(topic, packetId),
         Unpooled.copiedBuffer(body, StandardCharsets.UTF_8));
+  }
+
+  private static ByteBuf encodePacketsToSingleBuffer(MqttMessage... packets) {
+    EmbeddedChannel encoder = new EmbeddedChannel(MqttEncoder.INSTANCE);
+    ByteBuf combined = Unpooled.buffer();
+    try {
+      for (MqttMessage packet : packets) {
+        encoder.writeOutbound(packet);
+      }
+      ByteBuf chunk;
+      while ((chunk = encoder.readOutbound()) != null) {
+        combined.writeBytes(chunk);
+        chunk.release();
+      }
+      return combined;
+    } finally {
+      encoder.finishAndReleaseAll();
+    }
   }
 
   private static MqttMessage poll(BlockingQueue<MqttMessage> queue) throws InterruptedException {

@@ -115,6 +115,13 @@ if ! docker compose version >/dev/null 2>&1; then
     fail "Docker Compose plugin ('docker compose') is not available. Install the Docker Compose plugin."
 fi
 
+SITE_CONFIG="$SITE_MODEL_PATH/cloud_iot_config.json"
+[[ -f "$SITE_CONFIG" ]] || fail "Site config '$SITE_CONFIG' not found."
+CLOUD_REGION=$(jq -r '.cloud_region // empty' "$SITE_CONFIG")
+[[ -n "$CLOUD_REGION" ]] || fail "cloud_region not defined in '$SITE_CONFIG'."
+SITE_PROJECT_ID=$(jq -r '.project_id // empty' "$SITE_CONFIG")
+export CLOUD_REGION
+
 if [[ -n "$UDMI_VERSION" ]]; then
     for img in "$UDMIS_BASE_IMAGE" "$VALIDATOR_BASE_IMAGE"; do
         if ! docker image inspect "$img" >/dev/null 2>&1; then
@@ -157,17 +164,20 @@ fi
 
 mkdir -p "$SITE_MODEL_PATH/out"
 
-# 3. Setup .env if missing
+# 3. Setup .env if missing (and ensure required proxy settings exist on upgrades)
 if [[ ! -f .env ]]; then
     echo "Generating .env file..."
     HOST_IP=$(hostname -I | awk '{print $1}')
+    RESOLVED_PROJECT_ID="${PROJECT_ID:-${SITE_PROJECT_ID:-bridgehead}}"
     cat <<EOF > .env
 HOST_IP=${HOST_IP:-127.0.0.1}
 SITE_MODEL_PATH=${SITE_MODEL_PATH}
+PROJECT_ID=${RESOLVED_PROJECT_ID}
 AUTH_USER=scrumptious
 AUTH_PASS=aardvark
 SERV_USER=rocket
 SERV_PASS=monkey
+PROXY_PASS=$(openssl rand -hex 16)
 INFLUXDB_TOKEN=$(openssl rand -hex 32)
 INFLUX_USER=bridgehead
 INFLUX_PASSWORD=password
@@ -175,13 +185,25 @@ GRAFANA_USER=bridgehead
 GRAFANA_PASSWORD=password
 EOF
     echo ".env created successfully."
+else
+    if ! grep -q '^PROXY_PASS=' .env; then
+        echo "PROXY_PASS=$(openssl rand -hex 16)" >> .env
+    fi
 fi
+
+ENV_PROJECT_ID=$(grep -E '^PROJECT_ID=' .env | tail -n 1 | cut -d= -f2- || true)
+PROJECT_ID="${PROJECT_ID:-${SITE_PROJECT_ID:-${ENV_PROJECT_ID:-bridgehead}}}"
+export PROJECT_ID
 
 # 4. Prepare images and bring up Docker compose
 echo "Preparing bridgehead container images..."
-retry_cmd docker compose pull --ignore-buildable --policy missing
+if [[ "$LOCAL_BUILD" == "true" ]]; then
+    retry_cmd docker compose pull --ignore-buildable --policy missing etcd postgres influxdb grafana
+else
+    retry_cmd docker compose pull --ignore-buildable --policy missing
+fi
 retry_cmd docker compose build
-echo "Starting bridgehead services via docker compose (Site model: $SITE_MODEL_PATH, UDMIS: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}, Validator: ${VALIDATOR_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/validator:latest})..."
+echo "Starting bridgehead services via docker compose (Site model: $SITE_MODEL_PATH, Project: $PROJECT_ID, Region: $CLOUD_REGION, UDMIS: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}, Validator: ${VALIDATOR_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/validator:latest})..."
 rm -f var/tmp/udmis.log var/tmp/pod_ready.txt 2>/dev/null || true
 docker compose up -d --no-build "$@"
 
@@ -202,6 +224,24 @@ if [[ "$UDMIS_READY" != "true" ]]; then
     echo "Dumping UDMIS logs:"
     docker logs udmis || true
     fail "UDMIS failed to become ready within 120 seconds."
+fi
+
+echo "Waiting for MQTT JWT proxy to listen on port 8883..."
+PROXY_READY=false
+for i in {1..30}; do
+    if docker exec proxy bash -c 'exec 3<>/dev/tcp/127.0.0.1/8883' 2>/dev/null; then
+        PROXY_READY=true
+        echo "MQTT JWT proxy is ready on port 8883."
+        break
+    fi
+    echo "Waiting for proxy... [$i/30]"
+    sleep 2
+done
+
+if [[ "$PROXY_READY" != "true" ]]; then
+    echo "Dumping proxy logs:"
+    docker logs proxy || true
+    fail "MQTT JWT proxy failed to listen on port 8883 within 60 seconds."
 fi
 
 echo "=== Bridgehead deployment started successfully ==="

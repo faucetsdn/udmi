@@ -1,20 +1,4 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-package com.google.bos.udmi.bridgehead.proxy;
+package com.google.bos.udmi.service.proxy;
 
 import java.nio.file.Path;
 
@@ -32,17 +16,23 @@ public record ProxyConfig(
     Path brokerCaPath,
     Path brokerCertPath,
     Path brokerKeyPath,
-    Path siteModelPath,
+    String etcdTarget,
+    String etcdOptions,
+    String projectId,
+    String cloudRegion,
     Path readyFilePath,
     int startupWaitSeconds,
-    int maxKeepAliveSeconds) {
+    int maxKeepAliveSeconds,
+    int authThreads) {
 
   private static final String DEFAULT_LISTEN_HOST = "0.0.0.0";
   private static final int DEFAULT_TLS_PORT = 8883;
   private static final String DEFAULT_BROKER_HOST = "mosquitto";
-  private static final int DEFAULT_BROKER_PORT = 8983;
+  private static final int DEFAULT_BROKER_PORT = 8883;
+  private static final String DEFAULT_ETCD_TARGET = "http://etcd:2379";
   private static final int DEFAULT_STARTUP_WAIT_SECONDS = 60;
   private static final int DEFAULT_MAX_KEEP_ALIVE_SECONDS = 1800;
+  private static final int DEFAULT_AUTH_THREADS = 8;
 
   /**
    * Validates required fields and port bounds immediately on construction.
@@ -59,12 +49,17 @@ public record ProxyConfig(
       requirePath(brokerCertPath, "--broker_cert_path");
       requirePath(brokerKeyPath, "--broker_key_path");
     }
-    requirePath(siteModelPath, "--site_model_path");
+    requireNonBlank(etcdTarget, "--etcd_target");
+    requireNonBlank(projectId, "--project_id");
+    requireNonBlank(cloudRegion, "--cloud_region");
     if (startupWaitSeconds < 0) {
       throw new IllegalArgumentException("--startup_wait_seconds must be >= 0");
     }
     if (maxKeepAliveSeconds < 0) {
       throw new IllegalArgumentException("--max_keep_alive_seconds must be >= 0");
+    }
+    if (authThreads < 1) {
+      throw new IllegalArgumentException("--auth_threads must be >= 1");
     }
   }
 
@@ -83,10 +78,14 @@ public record ProxyConfig(
     Path brokerCaPath = null;
     Path brokerCertPath = null;
     Path brokerKeyPath = null;
-    Path siteModelPath = null;
+    String etcdTarget = DEFAULT_ETCD_TARGET;
+    String etcdOptions = null;
+    String projectId = null;
+    String cloudRegion = null;
     Path readyFilePath = null;
     int startupWaitSeconds = DEFAULT_STARTUP_WAIT_SECONDS;
     int maxKeepAliveSeconds = DEFAULT_MAX_KEEP_ALIVE_SECONDS;
+    int authThreads = DEFAULT_AUTH_THREADS;
 
     for (String arg : args) {
       int eq = arg.indexOf('=');
@@ -127,8 +126,17 @@ public record ProxyConfig(
         case "--broker_key_path":
           brokerKeyPath = Path.of(value);
           break;
-        case "--site_model_path":
-          siteModelPath = Path.of(value);
+        case "--etcd_target":
+          etcdTarget = value;
+          break;
+        case "--etcd_options":
+          etcdOptions = value.isEmpty() ? null : value;
+          break;
+        case "--project_id":
+          projectId = value;
+          break;
+        case "--cloud_region":
+          cloudRegion = value;
           break;
         case "--ready_file_path":
           readyFilePath = value.isEmpty() ? null : Path.of(value);
@@ -138,6 +146,9 @@ public record ProxyConfig(
           break;
         case "--max_keep_alive_seconds":
           maxKeepAliveSeconds = parseInt(flag, value);
+          break;
+        case "--auth_threads":
+          authThreads = parseInt(flag, value);
           break;
         default:
           throw new IllegalArgumentException("Unknown flag: " + flag);
@@ -155,10 +166,14 @@ public record ProxyConfig(
         brokerCaPath,
         brokerCertPath,
         brokerKeyPath,
-        siteModelPath,
+        etcdTarget,
+        etcdOptions,
+        projectId,
+        cloudRegion,
         readyFilePath,
         startupWaitSeconds,
-        maxKeepAliveSeconds);
+        maxKeepAliveSeconds,
+        authThreads);
   }
 
   private static int parseInt(String flag, String value) {

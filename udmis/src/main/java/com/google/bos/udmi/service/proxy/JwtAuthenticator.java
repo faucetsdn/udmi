@@ -1,24 +1,10 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-package com.google.bos.udmi.bridgehead.proxy;
+package com.google.bos.udmi.service.proxy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.bos.udmi.bridgehead.proxy.SiteModelKeyLoader.KeyLoadException;
+import com.google.bos.udmi.service.proxy.DeviceAuthProvider.AuthLookupException;
+import com.google.bos.udmi.service.proxy.DeviceAuthProvider.DeviceAuthRecord;
+import com.google.bos.udmi.service.proxy.TopicRewriter.ClientIdentity;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -33,8 +19,9 @@ import java.util.Base64;
 import java.util.List;
 
 /**
- * Verifies UDMI device JWTs (RS256 and ES256) against device public keys loaded from a UDMI site
- * model.
+ * Verifies UDMI device JWTs (RS256 and ES256) against registered credentials resolved from a
+ * {@link DeviceAuthProvider}, enforcing configured project audience, cloud region, and device
+ * blocked state.
  */
 public final class JwtAuthenticator {
 
@@ -44,55 +31,64 @@ public final class JwtAuthenticator {
   private static final int ES256_P1363_SIG_BYTES = 64;
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
-  private final KeyProvider keyProvider;
+  private final DeviceAuthProvider authProvider;
+  private final String expectedProjectId;
+  private final String expectedCloudRegion;
   private final Clock clock;
 
   /**
-   * Resolves verification public keys for a given registry and device.
+   * Successful authentication outcome containing token expiration, upstream broker password, and
+   * gateway role status.
    */
-  @FunctionalInterface
-  public interface KeyProvider {
-    /**
-     * Loads one or more candidate public keys for {@code deviceId} in {@code registryId}.
-     */
-    List<PublicKey> loadDevicePublicKeys(String registryId, String deviceId)
-        throws KeyLoadException;
+  public record AuthResult(Instant expiresAt, String brokerPassword, boolean gateway) {}
+
+  /**
+   * Creates an authenticator using the system UTC clock.
+   */
+  public JwtAuthenticator(
+      DeviceAuthProvider authProvider, String expectedProjectId, String expectedCloudRegion) {
+    this(authProvider, expectedProjectId, expectedCloudRegion, Clock.systemUTC());
   }
 
   /**
-   * Successful authentication outcome containing the verified token expiration instant.
+   * Creates an authenticator with an injectable {@link DeviceAuthProvider} and {@link Clock}.
    */
-  public record AuthResult(Instant expiresAt) {}
-
-  /**
-   * Creates an authenticator backed by {@code keyLoader} using the system UTC clock.
-   */
-  public JwtAuthenticator(SiteModelKeyLoader keyLoader) {
-    this(keyLoader::loadDevicePublicKeys, Clock.systemUTC());
-  }
-
-  /**
-   * Creates an authenticator with an injectable {@link KeyProvider} and {@link Clock}.
-   */
-  public JwtAuthenticator(KeyProvider keyProvider, Clock clock) {
-    this.keyProvider = keyProvider;
+  public JwtAuthenticator(
+      DeviceAuthProvider authProvider,
+      String expectedProjectId,
+      String expectedCloudRegion,
+      Clock clock) {
+    this.authProvider = authProvider;
+    this.expectedProjectId = expectedProjectId;
+    this.expectedCloudRegion = expectedCloudRegion;
     this.clock = clock;
   }
 
   /**
-   * Verifies {@code jwtToken} for {@code (projectId, registryId, deviceId)}.
+   * Verifies {@code jwtToken} for {@code identity}.
    *
    * <p>The required signature algorithm (RS256 or ES256) is chosen strictly from the device's
-   * registered public key, never from the untrusted token header.
+   * registered public key, never from the untrusted token header. Both {@code clientId}'s project
+   * and location as well as the JWT {@code aud} claim must match the proxy's configured
+   * {@code expectedProjectId} and {@code expectedCloudRegion}.
    *
-   * @throws AuthenticationException if the token is malformed, expired, has invalid claims, or
-   *     fails cryptographic signature verification
+   * @throws AuthenticationException if the token is malformed, expired, has invalid claims, the
+   *     device is unregistered or blocked, or cryptographic signature verification fails
    */
-  public AuthResult authenticate(
-      String jwtToken, String projectId, String registryId, String deviceId)
+  public AuthResult authenticate(String jwtToken, ClientIdentity identity)
       throws AuthenticationException {
     if (jwtToken == null || jwtToken.isEmpty()) {
       throw new AuthenticationException("JWT password is missing");
+    }
+    if (!expectedProjectId.equals(identity.projectId())) {
+      throw new AuthenticationException(
+          "Client ID project '" + identity.projectId()
+              + "' does not match configured project '" + expectedProjectId + "'");
+    }
+    if (!expectedCloudRegion.equals(identity.location())) {
+      throw new AuthenticationException(
+          "Client ID location '" + identity.location()
+              + "' does not match configured cloud region '" + expectedCloudRegion + "'");
     }
 
     String[] segments = splitCompactJws(jwtToken);
@@ -105,23 +101,39 @@ public final class JwtAuthenticator {
 
     final String tokenAlg = requireTextField(header, "alg", "JWT header missing string 'alg'");
     String audience = requireTextField(payload, "aud", "JWT payload missing string 'aud'");
-    if (!projectId.equals(audience)) {
+    if (!expectedProjectId.equals(audience)) {
       throw new AuthenticationException(
-          "JWT audience '" + audience + "' does not match project '" + projectId + "'");
+          "JWT audience '" + audience + "' does not match configured project '"
+              + expectedProjectId + "'");
     }
 
     Instant issuedAt = Instant.ofEpochSecond(requireEpochSeconds(payload, "iat"));
     Instant expiresAt = Instant.ofEpochSecond(requireEpochSeconds(payload, "exp"));
     validateTimestamps(issuedAt, expiresAt, clock.instant());
 
-    List<PublicKey> keys;
+    DeviceAuthRecord authRecord;
     try {
-      keys = keyProvider.loadDevicePublicKeys(registryId, deviceId);
-    } catch (KeyLoadException e) {
-      throw new AuthenticationException("Failed to load device key: " + e.getMessage(), e);
+      authRecord = authProvider.loadDeviceAuth(identity.registryId(), identity.deviceId());
+    } catch (AuthLookupException e) {
+      throw new AuthenticationException("Failed to load device auth: " + e.getMessage(), e);
     }
-    if (keys == null || keys.isEmpty()) {
-      throw new AuthenticationException("No public keys configured for device '" + deviceId + "'");
+
+    if (authRecord == null) {
+      throw new AuthenticationException(
+          "No auth record returned for device '" + identity.deviceId() + "'");
+    }
+    if (authRecord.blocked()) {
+      throw new AuthenticationException("Device '" + identity.deviceId() + "' is blocked");
+    }
+    if (authRecord.brokerPassword() == null || authRecord.brokerPassword().isBlank()) {
+      throw new AuthenticationException(
+          "Device '" + identity.deviceId() + "' is missing broker password");
+    }
+
+    List<PublicKey> keys = authRecord.publicKeys();
+    if (keys.isEmpty()) {
+      throw new AuthenticationException(
+          "No public keys configured for device '" + identity.deviceId() + "'");
     }
 
     byte[] signingInput = (segments[0] + "." + segments[1]).getBytes(StandardCharsets.US_ASCII);
@@ -143,7 +155,7 @@ public final class JwtAuthenticator {
     if (!verified) {
       throw new AuthenticationException("JWT verification failed: " + lastFailure);
     }
-    return new AuthResult(expiresAt);
+    return new AuthResult(expiresAt, authRecord.brokerPassword(), authRecord.gateway());
   }
 
   private static String[] splitCompactJws(String token) throws AuthenticationException {

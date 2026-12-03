@@ -1,8 +1,8 @@
 # Core UDMI Services Environment Set Up
 
 This guide provides instructions for deploying the core UDMI services bundle. This bundle includes:
-- MQTT JWT ingress proxy (`proxy`, host port `8883`: 1-way Server TLS + RS256/ES256 JWT)
-- Mosquitto broker (`mosquitto`, host port `8884`: mTLS + basic auth)
+- MQTT JWT ingress proxy (`proxy`, host port `8883`: 1-way Server TLS + RS256/ES256 JWT, backed by `etcd` and Mosquitto `dynsec`)
+- Mosquitto broker (`mosquitto`, internal `udminet` port `8883`: `dynsec` ACL enforcement)
 - etcd server 
 - udmis service 
 - validator service (includes registrar tool)
@@ -119,7 +119,7 @@ Pubber requires access to the site model. There are 2 ways to get pubber setup w
 
 Start pubber container: `docker run -d --rm --name pubber -v $(realpath udmi_site_model):/root/site_model ghcr.io/faucetsdn/udmi/pubber:latest /bin/bash -c "tail -f /dev/null"`
 
-Run pubber: `docker exec pubber bin/pubber site_model/ //mqtt/<YOUR_HOST_IP> AHU-22 123456`
+Run pubber: `docker exec pubber bin/pubber site_model/ //jwt/<PROJECT_ID>@<YOUR_HOST_IP> AHU-22 123456`
 
 Pubber is running successfully if there are no obvious error messages or retries. An **unsuccessful** run will retry multiple times, will see messages like `Attempt #10 failed`. 
 
@@ -138,7 +138,7 @@ docker exec validator /bin/bash -c "bin/registrar site_model/ //mqtt/mosquitto -
 
 docker run -d --rm --name pubber -v $(realpath udmi_site_model):/root/site_model ghcr.io/faucetsdn/udmi/pubber:latest /bin/bash -c "tail -f /dev/null"
 
-docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //mqtt/<YOUR_HOST_IP> GAT-123 852649" 
+docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/<PROJECT_ID>@<YOUR_HOST_IP> GAT-123 852649" 
 
 docker exec validator /root/discovery.sh GAT-123
 
@@ -184,15 +184,11 @@ bridgehead/bin/sequencer GAT-123 system_last_update
 
 If onboarding a physical device (or refreshing device registration after editing `metadata.json` while Bridgehead is running), run:
 ```bash
-# Default: 1-way Server TLS + RS256/ES256 JWT via proxy (port 8883)
+# 1-way Server TLS + RS256/ES256 JWT via proxy (port 8883)
 # Works for both hardware-only public-key DUTs and generated-key devices:
 bridgehead/bin/setup_device AHU-1
-
-# Alternative: mTLS + basic auth directly to Mosquitto (port 8884):
-bridgehead/bin/setup_device --auth basic GAT-123
 ```
-- **`--auth jwt` (default, port `8883`):** Preserves existing hardware `*_public.pem`/`*_cert.pem` files without requiring a local private key or client certificate (auto-generates keys from `cloud.auth_type` only if no keys exist), registers the device via `registrar`, writes a JWT `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the CA cert (`reflector/ca.crt`), client ID, and JWT audience.
-- **`--auth basic` (port `8884`):** Generates any missing keypair and CA-signed client certificate, registers the device via `registrar`, writes a basic-auth `endpoint.json`, and prints the 4 host files (`endpoint.json`, `reflector/ca.crt`, `*_private.crt`, `*_private.pem`).
+This preserves existing hardware `*_public.pem`/`*_cert.pem` files without requiring a local private key or client certificate (auto-generating keys from `cloud.auth_type` only if no keys exist), registers the device in `etcd` and Mosquitto `dynsec` via `registrar`, writes a JWT `site_model/out/devices/<DEVICE_ID>/endpoint.json`, and prints the CA cert (`reflector/ca.crt`), client ID, and JWT audience.
 
 #### Optional: Fast Warm Reset Between Runs (`bridgehead/bin/reset`)
 
