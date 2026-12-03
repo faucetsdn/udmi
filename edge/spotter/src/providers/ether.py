@@ -1,7 +1,9 @@
 """Ethernet Protocol Family Provider for UDMI Spotter."""
 
+import collections
 import concurrent.futures
 import dataclasses
+import io
 import ipaddress
 import logging
 import os
@@ -10,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Set
 import xml.etree.ElementTree as ET
 
 from udmi.core.managers.providers.family_provider import FamilyProvider
@@ -23,7 +25,10 @@ from udmi.schema import (
 
 LOGGER = logging.getLogger(__name__)
 
-_CANONICAL_ETHER_DEPTHS = frozenset({"buckets", "entries", "system", "details"})
+_CANONICAL_ETHER_DEPTHS = frozenset(
+    {"buckets", "entries", "parts", "system", "details"}
+)
+_NMAP_SERVICE_DEPTHS = frozenset({"parts", "details"})
 
 
 def _signal_process_group(proc: subprocess.Popen, sig: int) -> None:
@@ -40,9 +45,9 @@ def _signal_process_group(proc: subprocess.Popen, sig: int) -> None:
       pass
 
 
-def _expand_ping_targets(addrs: List[str]) -> List[str]:
-  """Expands CIDR netblocks into individual host IP strings for ping."""
-  expanded: List[str] = []
+def _validate_targets(addrs: List[str]) -> List[str]:
+  """Validates IPv4 target addresses/CIDRs before starting ping or nmap."""
+  validated: List[str] = []
   for raw in addrs:
     target = str(raw).strip()
     if not target or target.startswith("-"):
@@ -52,36 +57,70 @@ def _expand_ping_targets(addrs: List[str]) -> List[str]:
         net = ipaddress.ip_network(target, strict=False)
       except ValueError as err:
         raise ValueError(f"Invalid CIDR target '{target}': {err}") from err
-      if net.prefixlen == net.max_prefixlen:
-        expanded.append(str(net.network_address))
-      else:
-        expanded.extend(str(host) for host in net.hosts())
+      if net.version != 4:
+        raise ValueError(
+            f"IPv6 target '{target}' is not supported by ether discovery"
+        )
     else:
-      expanded.append(target)
-  return expanded
-
-
-def _validate_nmap_targets(addrs: List[str]) -> List[str]:
-  """Validates target addresses/CIDRs before passing them to nmap."""
-  validated: List[str] = []
-  for raw in addrs:
-    target = str(raw).strip()
-    if not target or target.startswith("-"):
-      raise ValueError(f"Invalid ether discovery target: '{raw}'")
-    if "/" in target:
       try:
-        ipaddress.ip_network(target, strict=False)
-      except ValueError as err:
-        raise ValueError(f"Invalid CIDR target '{target}': {err}") from err
+        ip_obj = ipaddress.ip_address(target)
+      except ValueError:
+        ip_obj = None
+      if ip_obj is not None and ip_obj.version != 4:
+        raise ValueError(
+            f"IPv6 target '{target}' is not supported by ether discovery"
+        )
     validated.append(target)
   return validated
 
 
-def _log_nmap_progress(output: str) -> None:
-  """Logs nmap --stats-every progress lines without polluting XML parsing."""
-  for line in output.splitlines():
-    if "Stats:" in line or "Timing:" in line:
-      LOGGER.info("nmap: %s", line.strip())
+def _iter_ping_targets(addrs: List[str]) -> Iterator[str]:
+  """Lazily yields individual IPv4 host strings from validated targets/CIDRs."""
+  for target in addrs:
+    if "/" in target:
+      net = ipaddress.ip_network(target, strict=False)
+      if net.prefixlen == net.max_prefixlen:
+        yield str(net.network_address)
+      else:
+        for host in net.hosts():
+          yield str(host)
+    else:
+      yield target
+
+
+def _drain_pipe(stream: Any) -> bytes:
+  """Reads currently available bytes from a non-blocking binary pipe."""
+  if stream is None:
+    return b""
+  chunks: List[bytes] = []
+  while True:
+    try:
+      data = stream.read(65536)
+    except BlockingIOError:
+      break
+    except (OSError, ValueError):
+      break
+    if not data:
+      break
+    if isinstance(data, str):
+      data = data.encode("utf-8", errors="replace")
+    chunks.append(data)
+    if len(data) < 65536:
+      break
+  return b"".join(chunks)
+
+
+def _process_nmap_output(raw_bytes: bytes, error_tail: Deque[str]) -> None:
+  """Logs live nmap progress lines and retains recent non-progress output."""
+  text = raw_bytes.decode("utf-8", errors="replace")
+  for line in text.splitlines():
+    stripped = line.strip()
+    if not stripped:
+      continue
+    if "Stats:" in stripped or "Timing:" in stripped:
+      LOGGER.info("nmap: %s", stripped)
+    else:
+      error_tail.append(stripped)
 
 
 @dataclasses.dataclass
@@ -120,7 +159,9 @@ def parse_nmap_xml(xml_content: str) -> List[HostInfo]:
       address_elem = host_elem.find("address[@addrtype='ipv4']")
       if address_elem is None:
         continue
-      ip = address_elem.get("addr")
+      ip = (address_elem.get("addr") or "").strip()
+      if not ip:
+        continue
 
       mac_elem = host_elem.find("address[@addrtype='mac']")
       mac = (
@@ -136,8 +177,13 @@ def parse_nmap_xml(xml_content: str) -> List[HostInfo]:
       ports_elem = host_elem.find("ports")
       if ports_elem is not None:
         for port_elem in ports_elem.findall("port"):
-          port_id = int(port_elem.get("portid"))
-          protocol = port_elem.get("protocol")
+          raw_port_id = port_elem.get("portid")
+          try:
+            port_id = int(raw_port_id)
+          except (TypeError, ValueError):
+            LOGGER.debug("Skipping malformed nmap portid: %r", raw_port_id)
+            continue
+          protocol = port_elem.get("protocol") or "unknown"
           state_elem = port_elem.find("state")
           state = (
               state_elem.get("state")
@@ -237,13 +283,7 @@ class EtherFamilyProvider(FamilyProvider):
         else None
     )
 
-    if addrs:
-      if depth in ("buckets", "entries"):
-        targets = _expand_ping_targets(addrs)
-      else:
-        targets = _validate_nmap_targets(addrs)
-    else:
-      targets = []
+    targets = _validate_targets(addrs) if addrs else []
 
     LOGGER.info(
         "Starting Ether discovery scan (depth: %s, generation: %s,"
@@ -277,7 +317,12 @@ class EtherFamilyProvider(FamilyProvider):
       return
 
     if depth in ("buckets", "entries"):
-      self._run_ping_scan(targets, generation, publish_func, deadline=deadline)
+      self._run_ping_scan(
+          _iter_ping_targets(targets),
+          generation,
+          publish_func,
+          deadline=deadline,
+      )
     else:
       self._run_nmap_scan(
           targets, depth, generation, publish_func, deadline=deadline
@@ -305,40 +350,67 @@ class EtherFamilyProvider(FamilyProvider):
 
   def _run_ping_scan(
       self,
-      targets: List[str],
+      targets: Iterable[str],
       generation: Any,
       publish_func: Callable[[str, DiscoveryEvents], None],
       deadline: Optional[float] = None,
   ) -> None:
-    """Performs concurrent ICMP ping sweeps across target IP addresses."""
+    """Performs bounded concurrent ICMP ping sweeps lazily over targets."""
     ping_bin = (
         "/usr/bin/ping" if os.path.exists("/usr/bin/ping") else "/bin/ping"
     )
     if not os.path.exists(ping_bin):
       raise RuntimeError("Ping binary not found at /usr/bin/ping or /bin/ping")
 
+    target_iter = iter(targets)
+    max_in_flight = max(self.ping_concurrency * 2, 1)
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self.ping_concurrency
     ) as executor:
-      futures = {
-          executor.submit(
-              self._ping_target, ip, generation, publish_func
-          ): ip
-          for ip in targets
-      }
-      for future in concurrent.futures.as_completed(futures):
+      in_flight: Set[concurrent.futures.Future] = set()
+      future_to_ip: Dict[concurrent.futures.Future, str] = {}
+      exhausted = False
+
+      while not exhausted or in_flight:
         if self._cancelled.is_set() or (deadline and time.time() >= deadline):
           LOGGER.info(
               "Ping scan interrupted by cancellation or duration timeout."
           )
           executor.shutdown(wait=False, cancel_futures=True)
           break
-        try:
-          future.result()
-        except Exception as e:  # pylint: disable=broad-exception-caught
-          LOGGER.debug(
-              "Ping worker exception for %s: %s", futures[future], e
-          )
+
+        while not exhausted and len(in_flight) < max_in_flight:
+          if self._cancelled.is_set() or (deadline and time.time() >= deadline):
+            break
+          try:
+            ip = next(target_iter)
+          except StopIteration:
+            exhausted = True
+            break
+          fut = executor.submit(self._ping_target, ip, generation, publish_func)
+          in_flight.add(fut)
+          future_to_ip[fut] = ip
+
+        if not in_flight:
+          break
+
+        wait_sec = (
+            min(1.0, max(0.0, deadline - time.time())) if deadline else 1.0
+        )
+        return_when = (
+            concurrent.futures.ALL_COMPLETED
+            if exhausted
+            else concurrent.futures.FIRST_COMPLETED
+        )
+        done, in_flight = concurrent.futures.wait(
+            in_flight, timeout=wait_sec, return_when=return_when
+        )
+        for fut in done:
+          ip = future_to_ip.pop(fut, "unknown")
+          try:
+            fut.result()
+          except Exception as e:  # pylint: disable=broad-exception-caught
+            LOGGER.debug("Ping worker exception for %s: %s", ip, e)
 
   def _ping_target(
       self,
@@ -404,25 +476,53 @@ class EtherFamilyProvider(FamilyProvider):
       xml_path = tmp_xml.name
 
     cmd = ["/usr/bin/nmap", "-O"]
-    if depth == "details":
+    if depth in _NMAP_SERVICE_DEPTHS:
       cmd.extend(["--script", "banner", "-sV", "-p-"])
     cmd.extend(["-T3", "--stats-every", "60s", "-oX", xml_path])
     cmd.extend(targets)
 
+    error_tail: Deque[str] = collections.deque(maxlen=20)
     try:
       with self._lock:
+        if self._cancelled.is_set():
+          return
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
+            stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         self._active_proc = proc
 
+      if proc.stdout is not None:
+        try:
+          os.set_blocking(proc.stdout.fileno(), False)
+        except (AttributeError, OSError, io.UnsupportedOperation, TypeError):
+          pass
+
+      buf = b""
       with proc:
         while True:
-          if self._cancelled.is_set() or (deadline and time.time() >= deadline):
+          chunk = _drain_pipe(proc.stdout)
+          if chunk:
+            buf += chunk
+            *complete_lines, buf = buf.split(b"\n")
+            if complete_lines:
+              _process_nmap_output(b"\n".join(complete_lines), error_tail)
+
+          if proc.poll() is not None:
+            tail = _drain_pipe(proc.stdout)
+            if tail:
+              buf += tail
+            if buf:
+              _process_nmap_output(buf, error_tail)
+            break
+
+          wait_sec = (
+              min(1.0, max(0.0, deadline - time.time())) if deadline else 1.0
+          )
+          cancelled = self._cancelled.wait(timeout=wait_sec)
+          if cancelled or (deadline and time.time() >= deadline):
             LOGGER.info(
                 "Nmap scan timed out or cancelled; signaling process group."
             )
@@ -432,23 +532,16 @@ class EtherFamilyProvider(FamilyProvider):
             except subprocess.TimeoutExpired:
               _signal_process_group(proc, signal.SIGKILL)
             return
-          try:
-            stdout, stderr = proc.communicate(timeout=1.0)
-            if stdout:
-              _log_nmap_progress(stdout)
-            if stderr:
-              _log_nmap_progress(stderr)
-            break
-          except subprocess.TimeoutExpired:
-            continue
 
         if self._cancelled.is_set():
           return
 
         if proc.returncode != 0:
-          raise RuntimeError(
-              f"Nmap process failed with exit code {proc.returncode}"
-          )
+          detail = "; ".join(error_tail)
+          msg = f"Nmap process failed with exit code {proc.returncode}"
+          if detail:
+            msg = f"{msg}: {detail}"
+          raise RuntimeError(msg)
 
         xml_content = ""
         if os.path.exists(xml_path):
@@ -459,7 +552,7 @@ class EtherFamilyProvider(FamilyProvider):
           hosts = parse_nmap_xml(xml_content)
           for host in hosts:
             refs = {}
-            if depth == "details":
+            if depth in _NMAP_SERVICE_DEPTHS:
               for p in host.ports:
                 adjunct = {
                     "port_number": str(p.port_number),
