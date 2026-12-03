@@ -2,9 +2,12 @@
 
 import concurrent.futures
 import dataclasses
+import ipaddress
 import logging
 import os
+import signal
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -15,9 +18,70 @@ from udmi.schema import (
     DiscoveryEvents,
     FamilyDiscovery,
     RefDiscovery,
+    System,
 )
 
 LOGGER = logging.getLogger(__name__)
+
+_CANONICAL_ETHER_DEPTHS = frozenset({"buckets", "entries", "system", "details"})
+
+
+def _signal_process_group(proc: subprocess.Popen, sig: int) -> None:
+  """Sends a signal to the subprocess process group with safe fallback."""
+  try:
+    os.killpg(os.getpgid(proc.pid), sig)
+  except (ProcessLookupError, PermissionError, OSError, TypeError):
+    try:
+      if sig == signal.SIGKILL:
+        proc.kill()
+      else:
+        proc.terminate()
+    except OSError:
+      pass
+
+
+def _expand_ping_targets(addrs: List[str]) -> List[str]:
+  """Expands CIDR netblocks into individual host IP strings for ping."""
+  expanded: List[str] = []
+  for raw in addrs:
+    target = str(raw).strip()
+    if not target or target.startswith("-"):
+      raise ValueError(f"Invalid ether discovery target: '{raw}'")
+    if "/" in target:
+      try:
+        net = ipaddress.ip_network(target, strict=False)
+      except ValueError as err:
+        raise ValueError(f"Invalid CIDR target '{target}': {err}") from err
+      if net.prefixlen == net.max_prefixlen:
+        expanded.append(str(net.network_address))
+      else:
+        expanded.extend(str(host) for host in net.hosts())
+    else:
+      expanded.append(target)
+  return expanded
+
+
+def _validate_nmap_targets(addrs: List[str]) -> List[str]:
+  """Validates target addresses/CIDRs before passing them to nmap."""
+  validated: List[str] = []
+  for raw in addrs:
+    target = str(raw).strip()
+    if not target or target.startswith("-"):
+      raise ValueError(f"Invalid ether discovery target: '{raw}'")
+    if "/" in target:
+      try:
+        ipaddress.ip_network(target, strict=False)
+      except ValueError as err:
+        raise ValueError(f"Invalid CIDR target '{target}': {err}") from err
+    validated.append(target)
+  return validated
+
+
+def _log_nmap_progress(output: str) -> None:
+  """Logs nmap --stats-every progress lines without polluting XML parsing."""
+  for line in output.splitlines():
+    if "Stats:" in line or "Timing:" in line:
+      LOGGER.info("nmap: %s", line.strip())
 
 
 @dataclasses.dataclass
@@ -39,6 +103,7 @@ class HostInfo:
 
   ip: str
   mac: Optional[str] = None
+  os_name: Optional[str] = None
   ports: List[PortInfo] = dataclasses.field(default_factory=list)
 
 
@@ -63,6 +128,9 @@ def parse_nmap_xml(xml_content: str) -> List[HostInfo]:
           if mac_elem is not None and mac_elem.get("addr")
           else None
       )
+
+      osmatch_elem = host_elem.find("os/osmatch")
+      os_name = osmatch_elem.get("name") if osmatch_elem is not None else None
 
       ports = []
       ports_elem = host_elem.find("ports")
@@ -102,7 +170,7 @@ def parse_nmap_xml(xml_content: str) -> List[HostInfo]:
                   banner=banner,
               )
           )
-      hosts.append(HostInfo(ip=ip, mac=mac, ports=ports))
+      hosts.append(HostInfo(ip=ip, mac=mac, os_name=os_name, ports=ports))
   except Exception as err:  # pylint: disable=broad-exception-caught
     LOGGER.error("Failed to parse nmap XML: %s", err)
   return hosts
@@ -152,9 +220,15 @@ class EtherFamilyProvider(FamilyProvider):
       self._event_count = 0
 
     generation = getattr(discovery_config, "generation", None)
-    raw_depth = getattr(discovery_config, "depth", "entries")
+    raw_depth = getattr(discovery_config, "depth", None)
     depth_val = getattr(raw_depth, "value", raw_depth)
     depth = str(depth_val).lower() if depth_val else "entries"
+    if depth not in _CANONICAL_ETHER_DEPTHS:
+      raise ValueError(
+          f"Unsupported ether discovery depth '{depth}'; expected one of"
+          f" {sorted(_CANONICAL_ETHER_DEPTHS)}"
+      )
+
     addrs = getattr(discovery_config, "addrs", None) or []
     scan_duration_sec = getattr(discovery_config, "scan_duration_sec", None)
     deadline = (
@@ -162,6 +236,14 @@ class EtherFamilyProvider(FamilyProvider):
         if (scan_duration_sec and float(scan_duration_sec) > 0)
         else None
     )
+
+    if addrs:
+      if depth in ("buckets", "entries"):
+        targets = _expand_ping_targets(addrs)
+      else:
+        targets = _validate_nmap_targets(addrs)
+    else:
+      targets = []
 
     LOGGER.info(
         "Starting Ether discovery scan (depth: %s, generation: %s,"
@@ -182,7 +264,7 @@ class EtherFamilyProvider(FamilyProvider):
         ),
     )
 
-    if not addrs:
+    if not targets:
       LOGGER.warning("No target addresses provided for ether scan.")
       publish_func(
           "self",
@@ -194,17 +276,12 @@ class EtherFamilyProvider(FamilyProvider):
       )
       return
 
-    if depth in ("entries", "ping"):
-      self._run_ping_scan(addrs, generation, publish_func, deadline=deadline)
-    elif depth in ("details", "ports", "services", "parts"):
-      self._run_nmap_scan(
-          addrs, depth, generation, publish_func, deadline=deadline
-      )
+    if depth in ("buckets", "entries"):
+      self._run_ping_scan(targets, generation, publish_func, deadline=deadline)
     else:
-      LOGGER.warning(
-          "Unrecognized ether scan depth: '%s'. Defaulting to ping.", depth
+      self._run_nmap_scan(
+          targets, depth, generation, publish_func, deadline=deadline
       )
-      self._run_ping_scan(addrs, generation, publish_func, deadline=deadline)
 
     with self._event_lock:
       count = self._event_count
@@ -218,15 +295,13 @@ class EtherFamilyProvider(FamilyProvider):
     )
 
   def stop_scan(self) -> None:
-    """Stops any active ether scan subprocess immediately."""
+    """Stops any active ether scan subprocess group immediately."""
     LOGGER.info("Stopping Ether discovery scan...")
     self._cancelled.set()
     with self._lock:
-      if self._active_proc and self._active_proc.poll() is None:
-        try:
-          self._active_proc.terminate()
-        except Exception:  # pylint: disable=broad-exception-caught
-          pass
+      proc = self._active_proc
+    if proc and proc.poll() is None:
+      _signal_process_group(proc, signal.SIGTERM)
 
   def _run_ping_scan(
       self,
@@ -319,14 +394,19 @@ class EtherFamilyProvider(FamilyProvider):
       *,
       deadline: Optional[float] = None,
   ) -> None:
-    """Executes an Nmap port/service scan subprocess across target addresses."""
+    """Executes an Nmap OS/port/service scan writing XML to a temp file."""
     if not os.path.exists("/usr/bin/nmap"):
       raise RuntimeError("nmap binary not found at /usr/bin/nmap")
 
-    cmd = ["/usr/bin/nmap"]
-    if depth in ("services", "parts"):
-      cmd.extend(["--script", "banner", "-sV"])
-    cmd.extend(["-p-", "-T3", "-oX", "-"])
+    with tempfile.NamedTemporaryFile(
+        prefix="spotter_nmap_", suffix=".xml", delete=False
+    ) as tmp_xml:
+      xml_path = tmp_xml.name
+
+    cmd = ["/usr/bin/nmap", "-O"]
+    if depth == "details":
+      cmd.extend(["--script", "banner", "-sV", "-p-"])
+    cmd.extend(["-T3", "--stats-every", "60s", "-oX", xml_path])
     cmd.extend(targets)
 
     try:
@@ -336,26 +416,28 @@ class EtherFamilyProvider(FamilyProvider):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",
+            start_new_session=True,
         )
         self._active_proc = proc
 
-      stdout_chunks = []
       with proc:
         while True:
           if self._cancelled.is_set() or (deadline and time.time() >= deadline):
             LOGGER.info(
-                "Nmap scan timed out or cancelled; terminating subprocess."
+                "Nmap scan timed out or cancelled; signaling process group."
             )
-            proc.terminate()
+            _signal_process_group(proc, signal.SIGTERM)
             try:
               proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-              proc.kill()
+              _signal_process_group(proc, signal.SIGKILL)
             return
           try:
-            stdout, _ = proc.communicate(timeout=1.0)
+            stdout, stderr = proc.communicate(timeout=1.0)
             if stdout:
-              stdout_chunks.append(stdout)
+              _log_nmap_progress(stdout)
+            if stderr:
+              _log_nmap_progress(stderr)
             break
           except subprocess.TimeoutExpired:
             continue
@@ -368,35 +450,45 @@ class EtherFamilyProvider(FamilyProvider):
               f"Nmap process failed with exit code {proc.returncode}"
           )
 
-        full_stdout = "".join(stdout_chunks)
-        if full_stdout:
-          hosts = parse_nmap_xml(full_stdout)
+        xml_content = ""
+        if os.path.exists(xml_path):
+          with open(xml_path, "r", encoding="utf-8") as xml_file:
+            xml_content = xml_file.read()
+
+        if xml_content:
+          hosts = parse_nmap_xml(xml_content)
           for host in hosts:
             refs = {}
-            for p in host.ports:
-              adjunct = {
-                  "port_number": str(p.port_number),
-                  "protocol": str(p.protocol),
-                  "state": str(p.state),
-              }
-              if p.service_name:
-                adjunct["service"] = str(p.service_name)
-              if p.product:
-                adjunct["product"] = str(p.product)
-              if p.version:
-                adjunct["version"] = str(p.version)
-              if p.banner:
-                adjunct["banner"] = str(p.banner)
+            if depth == "details":
+              for p in host.ports:
+                adjunct = {
+                    "port_number": str(p.port_number),
+                    "protocol": str(p.protocol),
+                    "state": str(p.state),
+                }
+                if p.service_name:
+                  adjunct["service"] = str(p.service_name)
+                if p.product:
+                  adjunct["product"] = str(p.product)
+                if p.version:
+                  adjunct["version"] = str(p.version)
+                if p.banner:
+                  adjunct["banner"] = str(p.banner)
 
-              refs[f"{p.port_number}"] = RefDiscovery(
-                  name=f"port_{p.port_number}",
-                  description=(
-                      f"{p.protocol} service"
-                      f' {p.service_name or "unknown"}'
-                  ),
-                  adjunct=adjunct,
-              )
+                refs[f"{p.port_number}"] = RefDiscovery(
+                    name=f"port_{p.port_number}",
+                    description=(
+                        f"{p.protocol} service"
+                        f' {p.service_name or "unknown"}'
+                    ),
+                    adjunct=adjunct,
+                )
             mac = host.mac or get_mac_for_ip(host.ip)
+            system_info = (
+                System(ancillary={"os": host.os_name})
+                if host.os_name
+                else None
+            )
             with self._event_lock:
               self._event_count += 1
               event_no = self._event_count
@@ -405,6 +497,7 @@ class EtherFamilyProvider(FamilyProvider):
                 family="ether",
                 addr=mac,
                 families={"ipv4": FamilyDiscovery(addr=host.ip)},
+                system=system_info,
                 refs=refs if refs else None,
                 event_no=event_no,
             )
@@ -416,6 +509,14 @@ class EtherFamilyProvider(FamilyProvider):
     except Exception as e:  # pylint: disable=broad-exception-caught
       LOGGER.error("Nmap scan failed: %s", e)
       raise
+    finally:
+      with self._lock:
+        self._active_proc = None
+      if os.path.exists(xml_path):
+        try:
+          os.unlink(xml_path)
+        except OSError:
+          pass
 
   def enumerate_refs(self, addr: str) -> Dict[str, RefDiscovery]:
     """Enumerates references for target address (unused for ether)."""

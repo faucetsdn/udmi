@@ -14,6 +14,7 @@ from edge.spotter.src.providers.passive import PassiveFamilyProvider
 from edge.spotter.src.providers.passive import PassiveScanRecord
 from edge.spotter.src.providers.passive import PRIVATE_IP_BPF_FILTER
 from udmi.schema import FamilyDiscoveryConfig
+from udmi.schema.common import Depth
 
 
 class TestBacnetFamilyProvider(unittest.TestCase):
@@ -176,7 +177,7 @@ class TestEtherFamilyProvider(unittest.TestCase):
     provider = EtherFamilyProvider(ping_concurrency=1)
     config = FamilyDiscoveryConfig(
         generation="2026-09-01T12:00:00Z",
-        depth="ping",
+        depth=Depth.entries,
         addrs=["10.0.0.1", "10.0.0.2", "10.0.0.3"],
         scan_duration_sec=0.001,
     )
@@ -199,7 +200,9 @@ class TestEtherFamilyProvider(unittest.TestCase):
 
     provider = EtherFamilyProvider(ping_concurrency=2)
     config = FamilyDiscoveryConfig(
-        generation="2026-09-01T12:00:00Z", depth="ping", addrs=["10.0.0.1"]
+        generation="2026-09-01T12:00:00Z",
+        depth=Depth.entries,
+        addrs=["10.0.0.1"],
     )
 
     published = []
@@ -230,7 +233,9 @@ class TestEtherFamilyProvider(unittest.TestCase):
 
     provider = EtherFamilyProvider(ping_concurrency=2)
     config = FamilyDiscoveryConfig(
-        generation="2026-09-01T12:00:00Z", depth="ping", addrs=["10.0.0.1"]
+        generation="2026-09-01T12:00:00Z",
+        depth=Depth.entries,
+        addrs=["10.0.0.1"],
     )
 
     published = []
@@ -322,7 +327,7 @@ class TestEtherFamilyProvider(unittest.TestCase):
     provider = EtherFamilyProvider()
     config = FamilyDiscoveryConfig(
         generation="2026-09-01T12:00:00Z",
-        depth="ports",
+        depth=Depth.details,
         addrs=["10.0.0.1"],
     )
     with self.assertRaises(RuntimeError) as ctx:
