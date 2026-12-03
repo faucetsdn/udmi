@@ -428,6 +428,11 @@ class SpotterDiscoveryManager(DiscoveryManager):
         state_updated = True
 
     for provider in providers_to_stop:
+      with self._state_lock:
+        if provider not in self._active_providers or any(
+            prov is provider for _, prov in self._active_runs.values()
+        ):
+          continue
       try:
         provider.stop_scan()
       except Exception as err:  # pylint: disable=broad-exception-caught
@@ -879,7 +884,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
       depth_val = getattr(scan_cfg, "depth", None) if scan_cfg else None
       if depth_val in (Depth.trace, Depth.trace.value):
-        self._run_trace_capture_key(scan_key, family, scan_cfg)
+        self._run_trace_capture_key(
+            scan_key, family, scan_cfg, run_token=active_token
+        )
         return
 
       with self._state_lock:
@@ -944,7 +951,12 @@ class SpotterDiscoveryManager(DiscoveryManager):
     self._run_trace_capture_key(("families", family), family, fam_config)
 
   def _run_trace_capture_key(
-      self, scan_key: ScanKey, family: str, fam_config: Any
+      self,
+      scan_key: ScanKey,
+      family: str,
+      fam_config: Any,
+      *,
+      run_token: Optional[object] = None,
   ) -> None:
     """Executes PCAP capture and streams chunks over events/streams."""
     section, name = scan_key
@@ -952,7 +964,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
         "discovery.family.scan" if section == "scans" else "discovery.family"
     )
     with self._state_lock:
-      if not self._is_scan_configured(scan_key):
+      if not self._is_active_owner(scan_key, run_token):
         return
       f_state = self._get_or_create_state(scan_key)
 
@@ -962,7 +974,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           family,
       )
       with self._state_lock:
-        if self._is_scan_configured(scan_key):
+        if self._is_active_owner(scan_key, run_token):
           f_state.active = False
           f_state.phase = DiscoveryPhase.stopped
           f_state.status = _make_status(
@@ -978,7 +990,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           fam_config.get("generation") if isinstance(fam_config, dict) else None
       )
     with self._state_lock:
-      if not self._is_scan_configured(scan_key):
+      if not self._is_active_owner(scan_key, run_token):
         return
       if target_gen:
         f_state.generation = target_gen
@@ -1088,6 +1100,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
       )
 
       for idx in range(total_chunks):
+        with self._state_lock:
+          if not self._is_active_owner(scan_key, run_token):
+            return
         start = idx * chunk_size
         end = min(start + chunk_size, total_bytes)
         chunk_data = full_data[start:end]
@@ -1112,7 +1127,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
         )
 
       with self._state_lock:
-        if self._is_scan_configured(scan_key):
+        if self._is_active_owner(scan_key, run_token):
           f_state.phase = DiscoveryPhase.stopped
           f_state.active_count = total_chunks
           f_state.status = _make_status(
@@ -1126,7 +1141,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           "Trace capture failed for family '%s': %s", family, e, exc_info=True
       )
       with self._state_lock:
-        if self._is_scan_configured(scan_key):
+        if self._is_active_owner(scan_key, run_token):
           f_state.phase = DiscoveryPhase.stopped
           f_state.status = _make_status(
               status_category,
@@ -1135,7 +1150,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
           )
     finally:
       with self._state_lock:
-        if self._is_scan_configured(scan_key):
+        is_owner = self._is_active_owner(scan_key, run_token)
+        if is_owner:
           f_state.active = False
-      self.trigger_state_update()
+      if is_owner:
+        self.trigger_state_update()
 

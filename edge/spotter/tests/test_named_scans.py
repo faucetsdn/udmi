@@ -427,7 +427,7 @@ class TestSpotterNamedScans(unittest.TestCase):
   def test_named_trace_capture_uses_scan_category_and_unique_session(
       self, mock_capture
   ):
-    """Named trace capture uses discovery.scan category and scan session_id."""
+    """Named trace uses discovery.family.scan category and scan session_id."""
     mock_capture.return_value = [b"PCAP_DATA"]
     mgr = self._make_manager()
     now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -863,6 +863,60 @@ class TestSpotterNamedScans(unittest.TestCase):
         mgr._discovery_state.scans["sporadic_b"].phase, DiscoveryPhase.stopped
     )
     self.assertEqual(bacnet_prov.run_count, 2)
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_stale_trace_worker_does_not_overwrite_replacement_scan(
+      self, mock_capture
+  ):
+    """Unwinding trace worker with stale run_token drops chunks and state."""
+    mgr = self._make_manager()
+    gen = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    trace_cfg = FamilyDiscoveryConfig(
+        family="ether",
+        generation=gen,
+        depth=Depth.trace,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", filter=""),
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"pcap_a": trace_cfg}))
+    )
+
+    # Simulate replacement mid-capture: capture_packets yields after eviction
+    token_1 = object()
+    mgr._active_runs[("scans", "pcap_a")] = (token_1, MagicMock())
+
+    def _capture_and_replace(**kwargs):
+      del kwargs
+      mgr.handle_config(
+          Config(
+              discovery=DiscoveryConfig(
+                  scans={
+                      "pcap_a": FamilyDiscoveryConfig(
+                          family="ipv4",
+                          generation=gen,
+                          depth=Depth.entries,
+                      )
+                  }
+              )
+          )
+      )
+      yield b"LATE_PCAP_DATA"
+
+    mock_capture.side_effect = _capture_and_replace
+    mgr._run_trace_capture_key(
+        ("scans", "pcap_a"), "ether", trace_cfg, run_token=token_1
+    )
+
+    stream_events = [
+        msg for ch, msg in self.published_events if ch == "events/streams"
+    ]
+    self.assertEqual(stream_events, [])
+    f_state = mgr._discovery_state.scans["pcap_a"]
+    self.assertEqual(f_state.phase, DiscoveryPhase.pending)
+    self.assertIsNone(f_state.status)
 
 
 if __name__ == "__main__":
