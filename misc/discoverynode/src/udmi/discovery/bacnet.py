@@ -14,34 +14,21 @@ from udmi.schema.discovery_event import DiscoveryPoint
 import udmi.schema.state
 import ipaddress
 import enum
-import copy
-import re
 import concurrent.futures
-from typing import Iterable
 
 BACNET_DEVICE_ID = 4194300
 BACNET_MODEL_NAME = "DiscoveryNode"
+
+# Simultaneous ip->bacnet resolve tasks in a targetted scan
+RESOLVE_CONCURRENCY = 3
+
+# Seconds without a new device after which a scan is considered complete
+UNCHANGED_COUNT_THRESHOLD = 300
 
 BAC0.log_level("silence")
 for name in logging.getLogger().manager.loggerDict:
   if name.startswith("BAC0"):
     logging.getLogger(name).setLevel(logging.CRITICAL)
-
-_IP_ADDRESS_REGEX = r"([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})"
-
-def future_wait_and_count_outstanding(futures: Iterable[concurrent.futures.Future], timeout: int) -> int:
-  """A wrapper arround concurrent.futures.wait which returns a count of 
-  outstanding (not done or cancelled) futures.
-
-  Args:
-    futures: iteratable of futures
-    timeout: maximum time to wait
-  
-  Returns:
-    count of outstanding futures
-  """
-  _, outstanding = concurrent.futures.wait(futures, timeout)
-  return len(outstanding)
 
 class BacnetObjectAcronyms(enum.StrEnum):
   """ Mapping of object names to accepted aronyms"""
@@ -103,17 +90,69 @@ class GlobalBacnetDiscovery(discovery.DiscoveryController):
     
     super().__init__(state_entry, publisher, scan_id=scan_id)
 
-  def resolve_task_dispatcher(self, target_ips: list[str]):
-    """Dispatches ip->bacnet resolv tasks across simulateous workers"""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-      futures = [executor.submit(self.resolve_task, ip) for ip in target_ips]
-      while (
-          future_wait_and_count_outstanding(futures, 1) > 0
-      ):
+  def resolve_task_dispatcher(self, targets: list[ipaddress.IPv4Network]):
+    """Dispatches ip->bacnet resolv tasks across simulateous workers
+
+    Args:
+      targets: networks whose host addresses are resolved. Hosts are expanded
+        lazily, with a bounded number of tasks in flight, so that a large
+        netblock is never held in memory or queued up front.
+    """
+    hosts_iter = (
+        str(host)
+        for target in targets
+        for host in target.hosts()
+    )
+    max_in_flight = RESOLVE_CONCURRENCY * 2
+    with concurrent.futures.ThreadPoolExecutor(max_workers=RESOLVE_CONCURRENCY) as executor:
+      in_flight: set[concurrent.futures.Future] = set()
+      exhausted = False
+      while not exhausted or in_flight:
         if self.cancelled:
           executor.shutdown(True, cancel_futures=True)
           break
-  
+        while not exhausted and len(in_flight) < max_in_flight:
+          if self.cancelled:
+            break
+          try:
+            ip = next(hosts_iter)
+          except StopIteration:
+            exhausted = True
+            break
+          in_flight.add(executor.submit(self.resolve_task, ip))
+        if not in_flight:
+          break
+        return_when = (
+            concurrent.futures.ALL_COMPLETED
+            if exhausted
+            else concurrent.futures.FIRST_COMPLETED
+        )
+        _, in_flight = concurrent.futures.wait(
+            in_flight, timeout=1, return_when=return_when
+        )
+
+  def parse_targets(self, addrs: list[str]) -> list[ipaddress.IPv4Network]:
+    """Parses the targets of a targetted scan.
+
+    Args:
+      addrs: IPv4 addresses and netblocks, e.g. 192.168.1.5 or 192.168.1.0/24
+
+    Returns:
+      one network per target, a single address being a /32 network
+
+    Raises:
+      RuntimeError: if a target is not an IPv4 address or netblock
+    """
+    targets = []
+    for addr in addrs:
+      try:
+        targets.append(ipaddress.IPv4Network(addr, strict=False))
+      except ValueError as err:
+        raise RuntimeError(
+            f"bacnet scan target {addr} is not an IPv4 address or netblock"
+        ) from err
+    return targets
+
   def resolve_task(self, ip_address: str) -> None:
     if id := self.get_bacnet_id_from_ip(ip_address):
       self.log.debug("found bacnet %s at ip %s", id, ip_address)
@@ -141,13 +180,12 @@ class GlobalBacnetDiscovery(discovery.DiscoveryController):
       device_list_function = self.discovery_device_list_producer
     else:
       # addrs could in thory be a device IP + address
-      # or an MSTP address, but currently only IP addresses are supported.
-      for addr in self.config.addrs:
-        if not re.match(_IP_ADDRESS_REGEX, addr):
-          raise RuntimeError("Only IP adress supported")
-        
+      # or an MSTP address, but currently only IP addresses and netblocks
+      # are supported.
+      targets = self.parse_targets(self.config.addrs)
+
       self.resolver_dispatcher_thread = threading.Thread(
-          target=self.resolve_task_dispatcher, args=[copy.copy(self.config.addrs)], daemon=True
+          target=self.resolve_task_dispatcher, args=[targets], daemon=True
       )
       self.resolver_dispatcher_thread.start()
       device_list_function = self.targetted_scan_device_list_producer
@@ -277,18 +315,25 @@ class GlobalBacnetDiscovery(discovery.DiscoveryController):
     # in reality to a who/is scan devices will respond very quickly (seconds)
     unchanged_device_count_seconds:int = 0
 
-    # when to determine done
-    UNCHANGED_COUNT_THRESHOLD:int = 300
-
     try:
       while not self.cancelled:
         try:
+          # Read before the devices, so that a device found by the last
+          # resolve task is never missed.
+          resolving = (
+              self.resolver_dispatcher_thread is not None
+              and self.resolver_dispatcher_thread.is_alive()
+          )
           new_devices = (
               producer() - self.devices_published
           )
           
           if not new_devices:
-            unchanged_device_count_seconds += 1
+            # A targetted scan can go a long time without finding a device
+            # whilst it is still working through a netblock, so it is only
+            # idle once every target has been resolved.
+            if not resolving:
+              unchanged_device_count_seconds += 1
             continue
           unchanged_device_count_seconds = 0
 
