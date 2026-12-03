@@ -5,6 +5,7 @@ remote ephemeral packet capture (PCAP), and automated lifecycle management.
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import logging
@@ -135,24 +136,25 @@ def normalize_discovery_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
   discovery = payload.get("discovery")
   if isinstance(discovery, dict):
-    families = discovery.get("families")
-    if isinstance(families, dict):
-      for fam_name, fam_conf in families.items():
-        if isinstance(fam_conf, dict) and "depth" in fam_conf:
-          raw_depth = fam_conf["depth"]
-          if (
-              isinstance(raw_depth, str)
-              and raw_depth.lower() in LEGACY_DEPTH_MAP
-          ):
-            canonical = LEGACY_DEPTH_MAP[raw_depth.lower()]
-            LOGGER.info(
-                "Normalizing legacy discovery depth '%s' -> '%s' for family"
-                " '%s'",
-                raw_depth,
-                canonical,
-                fam_name,
-            )
-            fam_conf["depth"] = canonical
+    for section in ("families", "scans"):
+      entries = discovery.get(section)
+      if isinstance(entries, dict):
+        for entry_name, entry_conf in entries.items():
+          if isinstance(entry_conf, dict) and "depth" in entry_conf:
+            raw_depth = entry_conf["depth"]
+            if (
+                isinstance(raw_depth, str)
+                and raw_depth.lower() in LEGACY_DEPTH_MAP
+            ):
+              canonical = LEGACY_DEPTH_MAP[raw_depth.lower()]
+              LOGGER.info(
+                  "Normalizing legacy discovery depth '%s' -> '%s' for %s '%s'",
+                  raw_depth,
+                  canonical,
+                  section,
+                  entry_name,
+              )
+              entry_conf["depth"] = canonical
     enumerations = discovery.get("enumerations")
     if isinstance(enumerations, dict):
       for enum_field, enum_val in enumerations.items():
@@ -457,14 +459,16 @@ def main():
   ipv4_enabled = is_truthy(discovery_cfg.get("ipv4", True))
 
   localnet_manager = LocalnetManager()
+  provider_factories: Dict[str, Any] = {}
 
   if bacnet_enabled:
     bacnet_cfg = config.get("bacnet", {})
-    bacnet_ip = bacnet_cfg.get("ip")
-    bacnet_port = bacnet_cfg.get("port")
     localnet_manager.register_provider(
         "bacnet",
-        BacnetFamilyProvider(bacnet_ip=bacnet_ip, bacnet_port=bacnet_port),
+        BacnetFamilyProvider(
+            bacnet_ip=bacnet_cfg.get("ip"),
+            bacnet_port=bacnet_cfg.get("port"),
+        ),
     )
 
   if ether_enabled:
@@ -473,24 +477,25 @@ def main():
       ping_concurrency = int(ether_cfg.get("ping_concurrency", 4))
     except (ValueError, TypeError):
       ping_concurrency = 4
-    localnet_manager.register_provider(
-        "ether",
-        EtherFamilyProvider(ping_concurrency=ping_concurrency),
+    ether_factory = functools.partial(
+        EtherFamilyProvider, ping_concurrency=ping_concurrency
     )
+    provider_factories["ether"] = ether_factory
+    localnet_manager.register_provider("ether", ether_factory())
 
   if ipv4_enabled:
     ip_cfg = config.get("ip", {})
-    subnet_filter = ip_cfg.get("subnet_filter")
-    interface = ip_cfg.get("interface")
-    localnet_manager.register_provider(
-        "ipv4",
-        PassiveFamilyProvider(
-            interface=interface, subnet_filter=subnet_filter
-        ),
+    ipv4_factory = functools.partial(
+        PassiveFamilyProvider,
+        interface=ip_cfg.get("interface"),
+        subnet_filter=ip_cfg.get("subnet_filter"),
     )
+    provider_factories["ipv4"] = ipv4_factory
+    localnet_manager.register_provider("ipv4", ipv4_factory())
 
   discovery_manager = SpotterDiscoveryManager(
-      max_mem_pct=circuit_breaker_mem_pct
+      max_mem_pct=circuit_breaker_mem_pct,
+      provider_factories=provider_factories,
   )
 
   # Create Unified Device
