@@ -314,9 +314,16 @@ class SpotterDiscoveryManager(DiscoveryManager):
       elapsed = (now_dt - gen_dt).total_seconds()
       cycles = int(elapsed // interval_sec)
       target_dt = gen_dt + timedelta(seconds=interval_sec * cycles)
-      if (now_dt - target_dt).total_seconds() > 10.0:
+      last_run = self._get_last_scan_time(scan_key)
+      if (
+          (now_dt - target_dt).total_seconds() > 10.0
+          or target_dt.timestamp() <= last_run
+      ):
         target_dt += timedelta(seconds=interval_sec)
-      f_state.generation = _format_generation(target_dt)
+      target_gen = _format_generation(target_dt)
+      if f_state.phase == DiscoveryPhase.pending and state_gen == target_gen:
+        return False
+      f_state.generation = target_gen
       f_state.phase = DiscoveryPhase.pending
     else:
       f_state.phase = DiscoveryPhase.pending
@@ -885,7 +892,11 @@ class SpotterDiscoveryManager(DiscoveryManager):
       depth_val = getattr(scan_cfg, "depth", None) if scan_cfg else None
       if depth_val in (Depth.trace, Depth.trace.value):
         self._run_trace_capture_key(
-            scan_key, family, scan_cfg, run_token=active_token
+            scan_key,
+            family,
+            scan_cfg,
+            run_token=active_token,
+            trigger_on_exit=False,
         )
         return
 
@@ -957,6 +968,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
       fam_config: Any,
       *,
       run_token: Optional[object] = None,
+      trigger_on_exit: bool = True,
   ) -> None:
     """Executes PCAP capture and streams chunks over events/streams."""
     section, name = scan_key
@@ -1153,6 +1165,6 @@ class SpotterDiscoveryManager(DiscoveryManager):
         is_owner = self._is_active_owner(scan_key, run_token)
         if is_owner:
           f_state.active = False
-      if is_owner:
+      if is_owner and trigger_on_exit:
         self.trigger_state_update()
 

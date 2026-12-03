@@ -918,6 +918,73 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertEqual(f_state.phase, DiscoveryPhase.pending)
     self.assertIsNone(f_state.status)
 
+  def test_redelivered_config_does_not_rewind_skipped_periodic_slot(self):
+    """Re-delivering config within 10s grace window keeps skipped slot."""
+    started_a = threading.Event()
+    release_a = threading.Event()
+    bacnet_prov = _BlockingProvider("bacnet", started_a, release_a)
+    mgr = self._make_manager(provider_factories={"bacnet": lambda: bacnet_prov})
+
+    slot_gen = (datetime.now(timezone.utc) - timedelta(seconds=2)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    cfg_a = FamilyDiscoveryConfig(
+        family="bacnet", generation=slot_gen, depth=Depth.entries
+    )
+    cfg_periodic = FamilyDiscoveryConfig(
+        family="bacnet",
+        generation=slot_gen,
+        scan_interval_sec=300,
+        depth=Depth.entries,
+    )
+    cfg = Config(
+        discovery=DiscoveryConfig(
+            scans={"scan_a": cfg_a, "periodic_b": cfg_periodic}
+        )
+    )
+    mgr.handle_config(cfg)
+    mgr._trigger_scan_key(("scans", "scan_a"), "bacnet", cfg_a)
+    self.assertTrue(started_a.wait(timeout=2.0))
+
+    # Defer periodic_b to next 300s slot
+    mgr._trigger_scan_key(("scans", "periodic_b"), "bacnet", cfg_periodic)
+    advanced_gen = mgr._discovery_state.scans["periodic_b"].generation
+    self.assertNotEqual(advanced_gen, slot_gen)
+
+    # Re-deliver identical config within 10s grace window -> must not rewind
+    self.mock_device.trigger_state_update.reset_mock()
+    mgr.handle_config(cfg)
+    self.assertEqual(
+        mgr._discovery_state.scans["periodic_b"].generation, advanced_gen
+    )
+    self.mock_device.trigger_state_update.assert_not_called()
+
+    release_a.set()
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_run_scan_key_trace_triggers_state_update_once_on_completion(
+      self, mock_capture
+  ):
+    """Running a trace scan via _run_scan_key does not double-trigger state."""
+    mock_capture.return_value = [b"PCAP_DATA"]
+    mgr = self._make_manager()
+    now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    trace_cfg = FamilyDiscoveryConfig(
+        family="ether",
+        generation=now_gen,
+        depth=Depth.trace,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", filter=""),
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"pcap_once": trace_cfg}))
+    )
+    self.mock_device.trigger_state_update.reset_mock()
+
+    mgr._run_scan_key(("scans", "pcap_once"), "ether", MagicMock(), trace_cfg)
+    # Exactly 2 state updates: start (active) + completion (stopped)
+    self.assertEqual(self.mock_device.trigger_state_update.call_count, 2)
+
 
 if __name__ == "__main__":
   unittest.main()
