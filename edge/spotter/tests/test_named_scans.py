@@ -230,12 +230,14 @@ class TestSpotterNamedScans(unittest.TestCase):
     }
     self.assertEqual(scan_tags, {"quick_ping", "deep_scan"})
 
-  def test_bacnet_exclusivity_lock_blocks_overlapping_scans_and_releases(self):
-    """Overlapping bacnet scans skip with 500 while another holds the lock."""
+  def test_bacnet_exclusivity_lock_defers_overlapping_scans_until_free(self):
+    """Overlapping bacnet scans defer in pending (no error) until lock frees."""
     started_first = threading.Event()
     release_first = threading.Event()
 
     mgr = self._make_manager()
+    wake_event = threading.Event()
+    mgr._scan_wake_event = wake_event
     now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cfg_a = FamilyDiscoveryConfig(
         family="bacnet", generation=now_gen, depth=Depth.entries
@@ -252,6 +254,7 @@ class TestSpotterNamedScans(unittest.TestCase):
             )
         )
     )
+    wake_event.clear()
 
     prov_a = _BlockingProvider("bacnet", started_first, release_first)
     t_a = threading.Thread(
@@ -261,29 +264,29 @@ class TestSpotterNamedScans(unittest.TestCase):
     t_a.start()
     self.assertTrue(started_first.wait(timeout=2.0))
 
-    # Overlapping named scan skips with status 500
+    # Overlapping named scan stays pending (no error) and does not hot-loop
     prov_b = _BlockingProvider("bacnet", threading.Event(), threading.Event())
     mgr._run_scan_key(("scans", "scan_b"), "bacnet", prov_b, cfg_b)
     self.assertEqual(prov_b.run_count, 0)
     self.assertEqual(
-        mgr._discovery_state.scans["scan_b"].phase, DiscoveryPhase.stopped
+        mgr._discovery_state.scans["scan_b"].phase, DiscoveryPhase.pending
     )
-    self.assertEqual(mgr._discovery_state.scans["scan_b"].status.level, 500)
-    self.assertIn(
-        "busy", mgr._discovery_state.scans["scan_b"].status.message.lower()
-    )
+    self.assertIsNone(mgr._discovery_state.scans["scan_b"].status)
+    self.assertEqual(mgr._get_check_interval(), 60.0)
 
-    # Overlapping legacy family scan also skips with status 500
+    # Overlapping legacy family scan also defers in pending with no error
     prov_fam = _BlockingProvider("bacnet", threading.Event(), threading.Event())
     mgr._run_scan_key(("families", "bacnet"), "bacnet", prov_fam, cfg_fam)
     self.assertEqual(prov_fam.run_count, 0)
     self.assertEqual(
-        mgr._discovery_state.families["bacnet"].status.level, 500
+        mgr._discovery_state.families["bacnet"].phase, DiscoveryPhase.pending
     )
+    self.assertIsNone(mgr._discovery_state.families["bacnet"].status)
 
-    # Once scan_a finishes, lock is released and scan_b executes cleanly
+    # Once scan_a finishes, lock releases, wake_event fires, and scan_b runs
     release_first.set()
     t_a.join(timeout=2.0)
+    self.assertTrue(wake_event.is_set())
     self.assertIsNone(mgr._discovery_state.scans["scan_a"].status)
 
     prov_b2 = _BlockingProvider("bacnet", threading.Event(), threading.Event())
@@ -486,15 +489,15 @@ class TestSpotterNamedScans(unittest.TestCase):
     mgr._trigger_scan_key(("scans", "scan_a"), "bacnet", cfg_a)
     self.assertTrue(started_a.wait(timeout=2.0))
 
-    # Trigger overlapping scan_b -> rejected synchronously before active=True
+    # Trigger overlapping scan_b -> deferred synchronously in pending
     mgr._trigger_scan_key(("scans", "scan_b"), "bacnet", cfg_b)
     self.assertNotIn(True, scan_b_active_seen)
     self.assertEqual(
-        mgr._discovery_state.scans["scan_b"].phase, DiscoveryPhase.stopped
+        mgr._discovery_state.scans["scan_b"].phase, DiscoveryPhase.pending
     )
-    self.assertEqual(mgr._discovery_state.scans["scan_b"].status.level, 500)
+    self.assertIsNone(mgr._discovery_state.scans["scan_b"].status)
 
-    # Removing rejected scan_b must NOT stop scan_a's shared bacnet singleton
+    # Removing deferred scan_b must NOT stop scan_a's shared bacnet singleton
     mgr.handle_config(
         Config(discovery=DiscoveryConfig(scans={"scan_a": cfg_a}))
     )
@@ -784,6 +787,82 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertEqual(
         mgr._discovery_state.scans["s1"].phase, DiscoveryPhase.pending
     )
+
+  def test_periodic_bacnet_busy_skips_slot_and_sporadic_runs_on_release(self):
+    """Periodic busy bacnet scan advances slot; sporadic auto-runs on free."""
+    started_a = threading.Event()
+    release_a = threading.Event()
+    bacnet_prov = _BlockingProvider("bacnet", started_a, release_a)
+
+    mgr = self._make_manager(provider_factories={"bacnet": lambda: bacnet_prov})
+    wake_event = threading.Event()
+    mgr._scan_wake_event = wake_event
+
+    past_gen = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    cfg_a = FamilyDiscoveryConfig(
+        family="bacnet", generation=past_gen, depth=Depth.entries
+    )
+    cfg_periodic = FamilyDiscoveryConfig(
+        family="bacnet",
+        generation=past_gen,
+        scan_interval_sec=300,
+        depth=Depth.entries,
+    )
+    cfg_sporadic = FamilyDiscoveryConfig(
+        family="bacnet", generation=past_gen, depth=Depth.system
+    )
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(
+                scans={
+                    "scan_a": cfg_a,
+                    "periodic_b": cfg_periodic,
+                    "sporadic_b": cfg_sporadic,
+                }
+            )
+        )
+    )
+    wake_event.clear()
+
+    # Start scan_a holding the bacnet lock
+    mgr._trigger_scan_key(("scans", "scan_a"), "bacnet", cfg_a)
+    self.assertTrue(started_a.wait(timeout=2.0))
+
+    # Periodic scan skips busy slot and schedules next upcoming 300s slot
+    mgr._trigger_scan_key(("scans", "periodic_b"), "bacnet", cfg_periodic)
+    p_state = mgr._discovery_state.scans["periodic_b"]
+    self.assertEqual(p_state.phase, DiscoveryPhase.pending)
+    self.assertIsNone(p_state.status)
+    self.assertNotEqual(p_state.generation, past_gen)
+    self.assertFalse(
+        mgr._should_scan_key(("scans", "periodic_b"), cfg_periodic)
+    )
+
+    # Sporadic scan stays pending on same generation without hot-looping
+    mgr._trigger_scan_key(("scans", "sporadic_b"), "bacnet", cfg_sporadic)
+    s_state = mgr._discovery_state.scans["sporadic_b"]
+    self.assertEqual(s_state.phase, DiscoveryPhase.pending)
+    self.assertIsNone(s_state.status)
+    self.assertGreater(mgr._get_check_interval(), 1.0)
+
+    # Release scan_a -> wake_event fires and next scheduler tick runs sporadic_b
+    release_a.set()
+    self.assertTrue(wake_event.wait(timeout=2.0))
+    mgr._check_scheduled_scans()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+      if (
+          mgr._discovery_state.scans["sporadic_b"].phase
+          == DiscoveryPhase.stopped
+      ):
+        break
+      time.sleep(0.05)
+    self.assertEqual(
+        mgr._discovery_state.scans["sporadic_b"].phase, DiscoveryPhase.stopped
+    )
+    self.assertEqual(bacnet_prov.run_count, 2)
 
 
 if __name__ == "__main__":

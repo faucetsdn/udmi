@@ -463,7 +463,15 @@ class SpotterDiscoveryManager(DiscoveryManager):
           target_dt = _parse_generation(f_state.generation)
           if target_dt:
             diff = (target_dt - now_dt).total_seconds()
-            min_wait = min(min_wait, diff if diff > 0 else 1.0)
+            if diff > 0:
+              min_wait = min(min_wait, diff)
+            else:
+              family = self._resolve_family(scan_key, scan_cfg)
+              if not (
+                  family in _EXCLUSIVE_FAMILIES
+                  and self._get_family_lock(family).locked()
+              ):
+                min_wait = min(min_wait, 1.0)
         if scan_cfg.scan_interval_sec and scan_cfg.scan_interval_sec > 0:
           min_wait = min(min_wait, float(scan_cfg.scan_interval_sec))
     return max(1.0, min_wait)
@@ -640,6 +648,45 @@ class SpotterDiscoveryManager(DiscoveryManager):
     """Determines whether a discovery scan is due for the given family."""
     return self._should_scan_key(("families", family), config)
 
+  def _defer_busy_scan(
+      self,
+      scan_key: ScanKey,
+      scan_cfg: Optional[FamilyDiscoveryConfig],
+  ) -> bool:
+    """Defers a scan when its exclusive family lock is busy per UDMI spec.
+
+    Sporadic scans stay pending (no error) and run once the lock frees;
+    periodic scans skip the busy slot and advance to the next interval slot.
+    """
+    with self._state_lock:
+      if not self._is_scan_configured(scan_key):
+        return False
+      f_state = self._get_or_create_state(scan_key)
+      f_state.active = False
+      f_state.phase = DiscoveryPhase.pending
+      f_state.status = None
+
+      interval_sec = (
+          getattr(scan_cfg, "scan_interval_sec", None) if scan_cfg else None
+      )
+      if interval_sec and interval_sec > 0:
+        now_dt = datetime.now(timezone.utc)
+        base_dt = (
+            _parse_generation(f_state.generation)
+            or _parse_generation(getattr(scan_cfg, "generation", None))
+            or now_dt
+        )
+        if base_dt <= now_dt:
+          steps = int((now_dt - base_dt).total_seconds() // interval_sec) + 1
+          next_dt = base_dt + timedelta(seconds=interval_sec * steps)
+        else:
+          next_dt = base_dt + timedelta(seconds=interval_sec)
+        f_state.generation = _format_generation(next_dt)
+        self._set_last_scan_time(scan_key, time.time())
+      elif scan_cfg and scan_cfg.generation and not f_state.generation:
+        f_state.generation = scan_cfg.generation
+      return True
+
   def _trigger_scan(self, family: str) -> None:
     """Initiates a command-triggered family scan via the unified scan path."""
     with self._state_lock:
@@ -694,29 +741,13 @@ class SpotterDiscoveryManager(DiscoveryManager):
     if family in _EXCLUSIVE_FAMILIES:
       candidate_lock = self._get_family_lock(family)
       if not candidate_lock.acquire(blocking=False):
-        LOGGER.warning(
-            "%s Family '%s' is busy with another active scan; skipping.",
+        LOGGER.info(
+            "%s Family '%s' is busy with another active scan; deferring.",
             label,
             family,
         )
-        with self._state_lock:
-          if (
-              self._is_scan_configured(scan_key)
-              and scan_key not in self._active_runs
-          ):
-            f_state = self._get_or_create_state(scan_key)
-            f_state.active = False
-            f_state.phase = DiscoveryPhase.stopped
-            if scan_cfg and scan_cfg.generation and not f_state.generation:
-              f_state.generation = scan_cfg.generation
-            f_state.status = _make_status(
-                status_category,
-                500,
-                f"Family '{family}' is busy with another active scan; skipping"
-                f" {label}",
-            )
-            self._set_last_scan_time(scan_key, time.time())
-        self.trigger_state_update()
+        if self._defer_busy_scan(scan_key, scan_cfg):
+          self.trigger_state_update()
         return
       fam_lock = candidate_lock
 
@@ -750,8 +781,11 @@ class SpotterDiscoveryManager(DiscoveryManager):
         self._cleanup_active_run(scan_key, run_token, provider)
         if is_owner:
           self._update_scan_state(scan_key, False)
+        wake_event = self._scan_wake_event
       if fam_lock is not None:
         fam_lock.release()
+        if wake_event:
+          wake_event.set()
       if is_owner:
         self.trigger_state_update()
       raise
@@ -789,6 +823,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
     )
     direct_call = run_token is None
     active_token = object() if direct_call else run_token
+    deferred = False
 
     try:
       if check_safety_circuit_breaker(self.max_mem_pct):
@@ -831,25 +866,14 @@ class SpotterDiscoveryManager(DiscoveryManager):
       if family in _EXCLUSIVE_FAMILIES and fam_lock is None:
         candidate_lock = self._get_family_lock(family)
         if not candidate_lock.acquire(blocking=False):
-          LOGGER.warning(
-              "%s Family '%s' is busy with another active scan; skipping.",
+          LOGGER.info(
+              "%s Family '%s' is busy with another active scan; deferring.",
               label,
               family,
           )
-          with self._state_lock:
-            if self._is_active_owner(scan_key, active_token):
-              f_state = self._get_or_create_state(scan_key)
-              f_state.active = False
-              f_state.phase = DiscoveryPhase.stopped
-              if scan_cfg and scan_cfg.generation and not f_state.generation:
-                f_state.generation = scan_cfg.generation
-              f_state.status = _make_status(
-                  status_category,
-                  500,
-                  f"Family '{family}' is busy with another active scan;"
-                  f" skipping {label}",
-              )
-              self._set_last_scan_time(scan_key, time.time())
+          deferred = self._defer_busy_scan(scan_key, scan_cfg)
+          if deferred:
+            self.trigger_state_update()
           return
         fam_lock = candidate_lock
 
@@ -901,11 +925,14 @@ class SpotterDiscoveryManager(DiscoveryManager):
       with self._state_lock:
         is_owner = self._is_active_owner(scan_key, active_token)
         self._cleanup_active_run(scan_key, active_token, provider)
-        if is_owner:
+        if is_owner and not deferred:
           self._update_scan_state(scan_key, False)
+        wake_event = self._scan_wake_event
       if fam_lock is not None:
         fam_lock.release()
-      if is_owner:
+        if wake_event:
+          wake_event.set()
+      if is_owner and not deferred:
         self.trigger_state_update()
 
   def _run_scan(self, family: str, provider: Any) -> None:
