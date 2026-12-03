@@ -4,10 +4,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional
 
 from ._base import DataModel
 from .entry import Entry
+
+
+class Action(Enum):
+    """
+    Client-originated control action requested on the target resource channel
+    """
+
+    query = 'query'
+    delete = 'delete'
+
+
+class Result(Enum):
+    """
+    System-originated terminal outcome closing the transaction; absence indicates a non-terminal message
+    """
+
+    ok = 'ok'
+    deleted = 'deleted'
+    missing = 'missing'
+    error = 'error'
 
 
 @dataclass
@@ -16,13 +37,15 @@ class Control(DataModel):
     UUFI control-plane payload block
     """
 
+    action: Optional[Action] = None
+    result: Optional[Result] = None
     status: Optional[Entry] = None
 
 
 @dataclass
 class UufiControl(DataModel):
     """
-    Control-plane payload for UUFI status, progress, and error replies
+    Control-plane payload for UUFI actions, terminal results, progress, and error status
     """
 
     timestamp: Optional[str] = None

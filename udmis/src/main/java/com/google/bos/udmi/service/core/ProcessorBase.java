@@ -40,7 +40,6 @@ import com.google.bos.udmi.service.messaging.ConfigUpdate;
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
 import com.google.bos.udmi.service.messaging.MessageDispatcher.HandlerSpecification;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.SentinelPayload;
 import com.google.bos.udmi.service.messaging.StateUpdate;
 import com.google.bos.udmi.service.messaging.impl.MessageBase;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
@@ -65,6 +64,7 @@ import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
+import udmi.schema.UufiControlBlock.Action;
 
 /**
  * Base class for UDMIS components.
@@ -77,10 +77,10 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
       Pattern.compile("^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$");
   static final Pattern SUBSET_KEY_STRICT_PATTERN =
       Pattern.compile("^[a-z][a-z0-9]*(_[a-z0-9]+)*$");
-  static final String DELETE_SENTINEL = "delete";
-  static final String DELETED_SENTINEL = "deleted";
-  static final String MISSING_SENTINEL = "missing";
   static final String CONTROL_KEY = "control";
+  static final String CONTROL_ACTION_KEY = "action";
+  static final String CONTROL_RESULT_KEY = "result";
+  static final String CONTROL_STATUS_KEY = "status";
   private static final Map<SubFolder, SubSetConfigSpec> SUBSET_CONFIG_SPECS = Map.of(
       SubFolder.POINTSET, new SubSetConfigSpec("points", SUBSET_KEY_STRICT_PATTERN),
       SubFolder.DISCOVERY, new SubSetConfigSpec("scans", SUBSET_KEY_STRICT_PATTERN),
@@ -177,38 +177,56 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return spec;
   }
 
-  private static boolean isDeleteSentinel(Object rawPayload) {
-    if (rawPayload instanceof SentinelPayload sentinel) {
-      return DELETE_SENTINEL.equals(sentinel.value);
+  static Action extractControlAction(Map<?, ?> payloadMap) {
+    for (Object key : payloadMap.keySet()) {
+      if (!CONTROL_KEY.equals(key) && !VERSION_KEY.equals(key) && !TIMESTAMP_KEY.equals(key)) {
+        throw new IllegalArgumentException(
+            "Unexpected root property in UUFI control payload: " + key);
+      }
     }
-    return rawPayload instanceof String str && DELETE_SENTINEL.equals(str);
+    Object controlObj = payloadMap.get(CONTROL_KEY);
+    if (!(controlObj instanceof Map<?, ?> controlMap)) {
+      throw new IllegalArgumentException("UUFI control block must be a JSON object");
+    }
+    if (controlMap.isEmpty()) {
+      throw new IllegalArgumentException("UUFI control block cannot be empty");
+    }
+    for (Object key : controlMap.keySet()) {
+      if (!CONTROL_ACTION_KEY.equals(key)) {
+        throw new IllegalArgumentException(
+            "Invalid property in UUFI control action request: " + key);
+      }
+    }
+    Object actionObj = controlMap.get(CONTROL_ACTION_KEY);
+    if (!(actionObj instanceof String actionStr)) {
+      throw new IllegalArgumentException("UUFI control action must be a string");
+    }
+    try {
+      return Action.fromValue(actionStr);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Unsupported UUFI control action: " + actionStr);
+    }
+  }
+
+  private static boolean isDeleteControl(Object rawPayload) {
+    return rawPayload instanceof Map<?, ?> payloadMap
+        && payloadMap.containsKey(CONTROL_KEY)
+        && extractControlAction(payloadMap) == Action.DELETE;
   }
 
   private static void validateSubSetPayload(Object rawPayload) {
-    if (rawPayload instanceof SentinelPayload sentinel) {
-      if (!DELETE_SENTINEL.equals(sentinel.value)) {
+    if (!(rawPayload instanceof Map<?, ?> payloadMap)) {
+      throw new IllegalArgumentException(
+          "Partial config update payload must be a JSON object");
+    }
+    if (payloadMap.containsKey(CONTROL_KEY)) {
+      Action action = extractControlAction(payloadMap);
+      if (action != Action.DELETE) {
         throw new IllegalArgumentException(
-            "Unsupported string sentinel payload '" + sentinel.value
+            "Unsupported UUFI control action '" + action.value()
                 + "' for partial config update");
       }
-      return;
     }
-    if (rawPayload instanceof String str) {
-      if (!DELETE_SENTINEL.equals(str)) {
-        throw new IllegalArgumentException(
-            "Unsupported string sentinel payload '" + str + "' for partial config update");
-      }
-      return;
-    }
-    if (rawPayload instanceof Map<?, ?> payloadMap) {
-      if (payloadMap.containsKey(CONTROL_KEY)) {
-        throw new IllegalArgumentException(
-            "Client-originated control payload is not permitted on config writes");
-      }
-      return;
-    }
-    throw new IllegalArgumentException(
-        "Partial config update payload must be a JSON object or '" + DELETE_SENTINEL + "'");
   }
 
   protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
@@ -388,7 +406,7 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     String subFolderKey = attributes.subFolder.value();
     String subSetKey = attributes.subSetKey;
     final String reason;
-    if (isDeleteSentinel(rawPayload)) {
+    if (isDeleteControl(rawPayload)) {
       Map<String, Object> subFolderMap = getSubMapNull(fullConfig, subFolderKey);
       Map<String, Object> entriesMap = getSubMapNull(subFolderMap, spec.containerField());
       if (entriesMap == null || !entriesMap.containsKey(subSetKey)) {

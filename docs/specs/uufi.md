@@ -23,32 +23,35 @@ UUFI utilizes a messaging transport where Clients and Systems interact via dedic
 
 ### 1.1. Layer 2 Message-Role Truth Table
 
-Without adding any extra properties to `schema/envelope.json`, the tuple `{ source, principal, payload, control }` deterministically classifies every Layer 2 UUFI message (Layer 1 session bootstrap continues to use `/uufi/c/state/udmi` → `/uufi/c/config/udmi`):
+Without adding any extra properties to `schema/envelope.json`, every UUFI payload is a **JSON object**, and the tuple `{ source, principal, control }` deterministically classifies every Layer 2 UUFI message (Layer 1 session bootstrap continues to use `/uufi/c/state/udmi` → `/uufi/c/config/udmi`):
 
-| Direction | `principal` | `payload` | `control` | Payload Schema | Role & Receiver Behavior |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Client → System** (`source != "udmis"`) | `null` | `null` | *—* | *N/A* | **NOP / Invalid**: Dropped and logged without reply. |
-| **Client → System** (`source != "udmis"`) | `null` | `!= null` | *—* | *N/A* | **Invalid (Missing Principal)**: Dropped and logged without reply (`principal` is mandatory on all client messages). |
-| **Client → System** (`source != "udmis"`) | `!= null` | `null` | *—* | *None (`null`)* | **Query (Read)**: Fetch current `(subType, subFolder)` state/config/model and reply on the **exact same channel**. |
-| **Client → System** (`source != "udmis"`) | `!= null` | `!= null` | `null` | `<subType>_<subFolder>.json` *(or `String`)* | **Write (Mutate)**: Validate and apply payload (or dispatch string sentinel to lower handler layer) and reply on the **exact same channel**. |
-| **Client → System** (`source != "udmis"`) | `!= null` | `!= null` | `!= null` | *N/A* | **Invalid (Client Control)**: Dropped and logged **without reply** (prevents control ping-pong loops). |
-| **System → Client** (`source == "udmis"`) | `null` | `null` | *—* | *N/A* | **NOP / Invalid**: Dropped and logged (System never emits a `null` payload). |
-| **System → Client** (`source == "udmis"`) | `null` | `!= null` | `null` | `<subType>_<subFolder>.json` *(or `String`)* | **Stream (Broadcast)**: Unsolicited live telemetry, state, or model update (or string sentinel) with a fresh `transactionId`. |
-| **System → Client** (`source == "udmis"`) | `null` | `!= null` | `!= null` | `control_uufi.json` | **Control Stream (Broadcast)**: Unsolicited broadcast control notice with a fresh `transactionId`. |
-| **System → Client** (`source == "udmis"`) | `!= null` | `null` | *—* | *N/A* | **NOP / Invalid**: Dropped and logged (System never emits a `null` payload). |
-| **System → Client** (`source == "udmis"`) | `!= null` | `!= null` | `null` | `<subType>_<subFolder>.json` *(or `String`)* | **Success Ack**: Applied/queried domain payload (or string sentinel from the lower layer); clears pending `transactionId`. |
-| **System → Client** (`source == "udmis"`) | `!= null` | `!= null` | `!= null` | `control_uufi.json` | **Control Ack**: Control-plane reply on `transactionId` (`status.level < 500` interim progress keeps `transactionId` open; `status.level >= 500` terminal error fails `transactionId`). |
+| Direction | `principal` | `control` | Payload Schema | Role & Receiver Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| **Client → System** (`source != "udmis"`) | `null` | *any* | *N/A* | **Invalid (Missing Principal)**: Dropped and logged without reply (`principal` is mandatory on all client messages). |
+| **Client → System** (`source != "udmis"`) | `!= null` | `null` | `<subType>_<subFolder>.json` *(or entry schema)* | **Write (Mutate)**: Validate and apply JSON object payload and reply on the **exact same channel**. |
+| **Client → System** (`source != "udmis"`) | `!= null` | `action` | `control_uufi.json` | **Control Action**: Execute control action (`"query"` = Read; `"delete"` = Delete on `config/<subFolder>/<subSetKey>`) and reply on the **exact same channel**. |
+| **Client → System** (`source != "udmis"`) | `!= null` | `result` / `status` *(no `action`)* | *N/A* | **Invalid (Client System Control)**: Dropped and logged **without reply** (prevents control ping-pong loops). |
+| **System → Client** (`source == "udmis"`) | `null` | `null` | `<subType>_<subFolder>.json` | **Stream (Broadcast)**: Unsolicited live telemetry, state, or model update with a fresh `transactionId`. |
+| **System → Client** (`source == "udmis"`) | `null` | `!= null` | `control_uufi.json` | **Control Stream (Broadcast)**: Unsolicited broadcast control notice with a fresh `transactionId`. |
+| **System → Client** (`source == "udmis"`) | `!= null` | `null` | `<subType>_<subFolder>.json` *(or entry schema)* | **Success Ack**: Applied/queried domain payload; closes pending `transactionId`. |
+| **System → Client** (`source == "udmis"`) | `!= null` | `status` *(no `result`)* | `control_uufi.json` | **Control Progress / Status**: Interim non-terminal control notice; **keeps `transactionId` open** regardless of `status.level`. |
+| **System → Client** (`source == "udmis"`) | `!= null` | `result` *(optional `status`)* | `control_uufi.json` | **Terminal Control Ack**: Closes pending `transactionId` with terminal outcome (`"ok"`, `"deleted"`, `"missing"`, or `"error"`). |
 
-### 1.2. Control-Plane Payloads, String Sentinels & Error Channel Exclusion
+### 1.2. Control-Plane Payloads & Error Channel Exclusion
 
-- **Control-Plane Discriminator (`schema/control_uufi.json`):** System control-plane replies (interim progress or terminal errors) are emitted on the **exact same resource channel** (`subType`, `subFolder`, `deviceRegistryId`, `deviceId`) with identical envelope attributes (`source: "udmis"`, matching `principal` and `transactionId`) and a payload containing the unique top-level `"control"` object conforming to `schema/control_uufi.json`.
-  - `control.status.level < 500` (e.g., `200` `INFO`, `300` `NOTICE`, `400` `WARNING`): interim progress or advisory notice; the client MUST keep the pending `transactionId` open.
-  - `control.status.level >= 500` (e.g., `500` `ERROR`): terminal failure; the client MUST close and fail the pending `transactionId`.
-  - Clients MUST NOT send payloads with a root `"control"` key; any client-originated `"control"` message is dropped without reply.
-- **String Sentinel Transport:** Because all standard UDMI message schemas (including `control_uufi.json` and value-only partial config entry schemas) are strictly JSON objects, a bare JSON `String` payload is recognized at the UUFI transport layer as a sentinel value without overloading `null`. The UUFI protocol layer safely transports string sentinels between Client and System; specific token names and semantics are defined and validated by lower handler layers (unrecognized client strings fail fast with a `status.level = 500` Control Ack). For device-scoped partial configuration operations (`config/<subFolder>/<subSetKey>`), the canonical sentinels are:
-  - **`"delete"`** *(Client → System)*: Removes `<subSetKey>` from the target container (`pointset.points`, `discovery.scans`, or `blobset.blobs`), preserving sibling entries and block-level fields.
-  - **`"deleted"`** *(System → Client Ack)*: Returned on the same channel when `"delete"` removed an existing entry.
-  - **`"missing"`** *(System → Client Ack)*: Returned on the same channel when `"delete"` targeted an already-absent entry (no config write is performed) or when a single-entry or whole-block Query finds no stored entry.
+- **Uniform JSON Object Framing:** Every UUFI payload on both MQTT and PubSub MUST be a JSON object. Non-object payloads (`null`, empty data, bare strings, numbers, arrays) fail fast with a terminal `control.result: "error"` Control Ack (when `principal` is present).
+- **Control-Plane Discriminator (`schema/control_uufi.json`):** Because no other UDMI domain schema permits a top-level `"control"` property, any JSON object payload containing a root `"control"` block on a UUFI channel is unambiguously classified as `schema/control_uufi.json`. All control-plane requests and replies flow on the **exact same resource channel** (`subType`, `subFolder`, `deviceRegistryId`, `deviceId`, and optional `subSetKey`) with matching `principal` and `transactionId`:
+  - **`control.action` *(Client → System)***: Requests a control action on the target resource channel. Must not be combined with `control.result` or `control.status`. Supported actions:
+    - **`"query"`**: Fetches the current resource at `(subType, subFolder[, subSetKey])` (`config`, `state`, `model/system`, `model/cloud`, or `config/<subFolder>/<subSetKey>`) and replies on the exact same channel with the domain object or `control.result: "missing"`.
+    - **`"delete"`**: On device-scoped partial configuration channels (`config/<subFolder>/<subSetKey>`), removes `<subSetKey>` from the target container (`pointset.points`, `discovery.scans`, or `blobset.blobs`) while preserving sibling entries and block-level fields.
+    - Unrecognized or misplaced actions fail fast with a terminal `control.result: "error"` Control Ack.
+  - **`control.result` *(System → Client, Transaction Closure Gate)***: Presence of `control.result` unambiguously terminates the pending `transactionId`; absence of `control.result` indicates an interim, non-terminal control message that MUST keep the transaction open regardless of `control.status`:
+    - **`"ok"`**: Generic terminal non-error Ack when an operation completes without returning a domain object.
+    - **`"deleted"`**: Terminal non-error Ack confirming `"delete"` removed an existing entry.
+    - **`"missing"`**: Terminal non-error Ack indicating `"delete"` targeted an already-absent entry (no config write performed) or a `"query"` found no stored entity/sub-block/entry.
+    - **`"error"`**: Terminal failure Ack; `control.status` carries the structured `Entry` details (`message`, `category`, `level`, `detail`, `timestamp`).
+  - **`control.status` *(System → Client, Optional `Entry`)***: Structured status/diagnostic `Entry` (`schema/entry.json`). May be emitted alone (with `control.result` omitted) for interim progress/advisory updates without closing the transaction, or paired with `control.result` (e.g., `control.result: "error"`).
+  - **Loopback Protection:** Clients MUST NOT send system control reply fields (`control.result` or `control.status` without `control.action`); any such client-originated payload is dropped without reply.
 - **Exclusion of `events/error`:** Internal error channels (`subFolder: error` and `subType: errors`) are excluded from both inbound and outbound UUFI paths. All client-visible request failures are reported on the originating resource channel via `schema/control_uufi.json`.
 
 ## 2. Connectivity
@@ -89,20 +92,20 @@ Format: `scheme://[user@]host[:port][/path]`
   - **Uniqueness and Nonces:** To ensure absolute uniqueness and prevent session hijacking or connection drops when multiple clients share a broker, implementations MAY append a random, unique alphanumeric suffix (e.g., `_sess123` or a secure random nonce) to the formatted Client ID.
 - **Project Identity:** For the MQTT transport, the `projectId` field in the envelope SHOULD be treated as a general environment or project identifier. All components within a single UUFI session MUST use a consistent `projectId` (default: `vibrant`) to avoid ambiguity in message processing.
 - **Single-Channel Query Service (Config, State, System/Cloud Model):**
-  - **Query:** Clients publish a `null`-payload request (`"payload": null` on MQTT; `"null"` or empty data on PubSub) with mandatory `principal` and `transactionId` directly on the target resource channel:
+  - **Query:** Clients publish a `schema/control_uufi.json` request with `control.action: "query"` and mandatory `principal` and `transactionId` directly on the target resource channel:
     - System Model: `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/model/system`
     - Cloud Model (non-secret metadata; `password` and `credentials` removed): `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/model/cloud`
     - Cached State: `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/state/{subFolder}`
     - Active Config: `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/config/{subFolder}`
-    - Scoped Config Entry (`pointset`, `discovery`, `blobset`): `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/config/{subFolder}/{subSetKey}` (returns the value-only entry object or `"missing"` sentinel)
-  - **Response:** The System replies on the **exact same channel** with `source: "udmis"`, copying the caller's `principal` and `transactionId`, returning either the matching domain payload (conforming to `<subType>_<subFolder>.json`), a lower-layer string sentinel if the target resource is absent, or a `schema/control_uufi.json` Control Ack on error. If no response is received within 15 seconds, the Client SHOULD consider the query timed out.
+    - Scoped Config Entry (`pointset`, `discovery`, `blobset`): `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/config/{subFolder}/{subSetKey}` (returns the value-only entry object or `control_uufi.json` with `control.result: "missing"`)
+  - **Response:** The System replies on the **exact same channel** with `source: "udmis"`, copying the caller's `principal` and `transactionId`, returning either the matching domain payload (conforming to `<subType>_<subFolder>.json` or the scoped entry schema), a `schema/control_uufi.json` reply with `control.result: "missing"` if the target resource is absent, or a `schema/control_uufi.json` reply with `control.result: "error"` on failure. If no response is received within 15 seconds, the Client SHOULD consider the query timed out.
   - **Retirement of `subType: query`:** Channel-switching `query/*` topics (`query/system`, `query/state`) are retired on UUFI and MUST NOT be used.
 - **Telemetry and Event Service:**
   - **Telemetry (Pointset):** Devices or clients publish pointset telemetry reports to `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/events/pointset`.
   - **Discovery:** Devices or clients publish discovery reports to `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/events/discovery`.
   - **Structure:** Event payloads MUST conform strictly to their respective authoritative UDMI schemas (`schema/events_pointset.json` or `schema/events_discovery.json`) nested within the standard `payload` key for MQTT or the root of the message data object for PubSub.
-- **Control-Plane Progress & Error Service:**
-  - **Same-Channel Control Replies:** The System reports request validation failures, processing errors (`status.level >= 500`), and interim progress updates (`status.level < 500`) directly on the originating resource channel using `schema/control_uufi.json` (root `"control"` block containing an `Entry` under `control.status`), copying `principal` and `transactionId` from the originating request.
+- **Control-Plane Progress, Result & Error Service:**
+  - **Same-Channel Control Replies:** The System reports terminal outcomes (`control.result`: `"ok"`, `"deleted"`, `"missing"`, or `"error"` with `control.status` `Entry`) and interim progress/status updates (`control.status` with `control.result` omitted) directly on the originating resource channel using `schema/control_uufi.json`, copying `principal` and `transactionId` from the originating request.
   - **Retention Prohibition:** Transient UUFI `config/*` requests, Success Acks, and Control Acks MUST NOT be published with the MQTT `retain` flag set.
 
 ### 2.3. Resource Identifier Constraints
@@ -215,18 +218,14 @@ Inner JSON object `payload` (for whole-block Writes, Streams, Success Acks, and 
 - `timestamp`: RFC 3339 (minimal precision).
 - `version`: UDMI schema version.
 
-Device-scoped partial configuration messages (`deviceId != null`, `subType == "config"`, `subSetKey != null`) carry **value-only entry payloads** conforming directly to `schema/config_pointset_point.json` (`pointset` -> `points.<subSetKey>`), `schema/config_discovery_family.json` (`discovery` -> `scans.<subSetKey>`), or `schema/config_blobset_blob.json` (`blobset` -> `blobs.<subSetKey>`). These value-only entry objects enforce `additionalProperties: false` and MUST NOT include root `version` or `timestamp` (transport `publishTime` remains on the envelope). Any other `subFolder` fails fast with a level-500 Control Ack.
-
-Special non-object payload forms:
-- `null` (MQTT `"payload": null`, PubSub `"null"` or empty data): signifies a single-channel **Query (Read)**.
-- Bare JSON `String`: signifies a lower-layer **String Sentinel** value (`"delete"`, `"deleted"`, or `"missing"` for partial config operations) transported intact without object metadata injection.
+Device-scoped partial configuration messages (`deviceId != null`, `subType == "config"`, `subSetKey != null`) carry either **value-only entry payloads** conforming directly to `schema/config_pointset_point.json` (`pointset` -> `points.<subSetKey>`), `schema/config_discovery_family.json` (`discovery` -> `scans.<subSetKey>`), or `schema/config_blobset_blob.json` (`blobset` -> `blobs.<subSetKey>`), or a `schema/control_uufi.json` payload (for `control.action: "query" | "delete"` and `control.result: "ok" | "deleted" | "missing" | "error"`). Value-only entry objects enforce `additionalProperties: false` and MUST NOT include root `version` or `timestamp` (transport `publishTime` remains on the envelope). Any other `subFolder` fails fast with a `control.result: "error"` Control Ack.
 
 ### Transport Mapping
 
 | Transport | Envelope Location | Payload Location |
 | :--- | :--- | :--- |
-| **PubSub** | Message Attributes | Message Data (JSON object, `"null"`, or JSON `String`) |
-| **MQTT** | JSON Wrapper | Payload `payload` key (JSON object, `null`, or JSON `String`) |
+| **PubSub** | Message Attributes | Message Data (JSON object) |
+| **MQTT** | JSON Wrapper | Payload `payload` key (JSON object) |
 
 #### MQTT Constraints
 - **Envelope Consistency & Header Duplication Rule:** Senders MUST populate and duplicate all defined envelope header fields (`subType`, `subFolder`, and when applicable `deviceRegistryId`, `deviceId`, `subSetKey`) within the JSON envelope payload object across all transport mechanisms. The envelope structure MUST be identical across both MQTT and PubSub transports. For MQTT transport, omitting any of these mandatory envelope header fields from the JSON payload object (including omitting `"subSetKey"` when the topic includes a trailing `subSetKey` segment, or setting `"subSetKey"` in the wrapper when the topic omits it), or providing envelope fields that conflict with the topic path coordinates, MUST be treated as a validation error, and the message MUST be rejected.
@@ -254,7 +253,7 @@ To ensure protocol compatibility, data integrity, and protection against replay 
 - **Addressing (Topic & Envelope Attributes):**
   To ensure consistent routing and avoid parsing complexity, all system model updates, queries, and replies MUST NOT use a nested JSON registries hierarchy (such as `"registries"` or `"devices"`) inside the payload. Instead, the registry ID and device ID MUST be specified strictly as message attributes (envelope level) or MQTT topic path segments:
   - **MQTT Topic:** `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/model/system`
-  - **PubSub Attributes:** Envelope attributes MUST include `deviceRegistryId` and `deviceId` (along with `subFolder` set to `"system"` and `subType` set to `"model"`). Queries send a `null` payload on this same channel.
+  - **PubSub Attributes:** Envelope attributes MUST include `deviceRegistryId` and `deviceId` (along with `subFolder` set to `"system"` and `subType` set to `"model"`). Queries send a `control_uufi.json` `control.action: "query"` payload on this same channel.
 - **Payload Structure:**
   The inner message payload MUST follow the flat, unnested `schema/model_system.json` schema representing only the specified device.
 - **Prohibited Formats:** 
@@ -262,7 +261,7 @@ To ensure protocol compatibility, data integrity, and protection against replay 
   - Sourcing or publishing system model updates from `/uufi/c/config/system` or any other unscoped/registry-less topics is strictly prohibited.
 
 ### 5.2. Update Semantics and Current Write Status
-Device model updates originate from the administrative registrar/reflector pipeline and are broadcast outbound to UUFI clients on `model/system` (`source: "udmis"`, `principal: null`). Inbound client writes on `model/*` over UUFI are not yet implemented and are rejected with a `status.level = 500` `schema/control_uufi.json` Control Ack. When write support is added, the `UPDATE` operation for the `system` subfolder will apply a partial merge at the device subsystem level without modifying omitted fields.
+Device model updates originate from the administrative registrar/reflector pipeline and are broadcast outbound to UUFI clients on `model/system` (`source: "udmis"`, `principal: null`). Inbound client writes on `model/*` over UUFI are not yet implemented and are rejected with a `control.result: "error"` (`status.level = 500`) `schema/control_uufi.json` Control Ack. When write support is added, the `UPDATE` operation for the `system` subfolder will apply a partial merge at the device subsystem level without modifying omitted fields.
 
 ### 5.3. Device System Configuration
 To configure a device's expected or desired software subsystem version, implementations MUST adhere to exactly ONE standard schema:
@@ -281,18 +280,18 @@ To report a device's actual or currently running software subsystem version, imp
 | Handshake State | `state` | `udmi` | Publish | Layer 1 flat `UdmiState` (Step 1) |
 | Handshake Config | `config` | `udmi` | Receive | Layer 1 flat `UdmiConfig` (Step 2) |
 | Config Write / Ack | `config` | *varies* | Publish / Receive | Domain object Write; same-channel Success Ack or `control_uufi.json` Control Ack |
-| Partial Config Write / Delete (`subSetKey`) | `config` | `pointset`, `discovery`, `blobset` | Publish / Receive | Value-only entry object replaces `<container>.<subSetKey>` (Ack returns entry); `"delete"` removes `<subSetKey>` (Ack returns `"deleted"` or `"missing"`) |
-| Config Query / Reply | `config` | *varies* | Publish / Receive | `payload: null` Query; same-channel domain payload (or value-only entry when `subSetKey` is set) or `"missing"` sentinel |
+| Partial Config Write / Delete (`subSetKey`) | `config` | `pointset`, `discovery`, `blobset` | Publish / Receive | Value-only entry object replaces `<container>.<subSetKey>` (Ack returns entry); `control_uufi.json` `control.action: "delete"` removes `<subSetKey>` (Ack returns `control.result: "deleted"` or `"missing"`) |
+| Config Query / Reply | `config` | *varies* | Publish / Receive | `control_uufi.json` `control.action: "query"`; same-channel domain payload (or value-only entry when `subSetKey` is set) or `control_uufi.json` (`control.result: "missing"`) |
 | State Stream | `state` | *varies* | Receive | Broadcast Stream (`principal: null`) |
-| State Query / Reply | `state` | *varies* | Publish / Receive | `payload: null` Query; same-channel cached state (or sentinel) Success Ack |
+| State Query / Reply | `state` | *varies* | Publish / Receive | `control_uufi.json` `control.action: "query"`; same-channel cached state or `control_uufi.json` (`control.result: "missing"`) |
 | Telemetry Stream | `events` | `pointset` | Receive | Broadcast Stream (`principal: null`) |
 | Discovery Stream | `events` | `discovery` | Receive | Broadcast Stream (`principal: null`) |
-| System Model Query / Reply | `model` | `system` | Publish / Receive | `payload: null` Query; same-channel `model_system.json` (or sentinel) Success Ack |
-| Cloud Model Query / Reply | `model` | `cloud` | Publish / Receive | `payload: null` Query; same-channel `model_cloud.json` with `password`/`credentials` removed |
-| System Model Broadcast | `model` | `system` | Receive | Outbound `model_system.json` Broadcast (`principal: null`); inbound `model/*` writes currently return level-500 Control Ack |
+| System Model Query / Reply | `model` | `system` | Publish / Receive | `control_uufi.json` `control.action: "query"`; same-channel `model_system.json` or `control_uufi.json` (`control.result: "missing"`) |
+| Cloud Model Query / Reply | `model` | `cloud` | Publish / Receive | `control_uufi.json` `control.action: "query"`; same-channel `model_cloud.json` with `password`/`credentials` removed |
+| System Model Broadcast | `model` | `system` | Receive | Outbound `model_system.json` Broadcast (`principal: null`); inbound `model/*` writes currently return `control.result: "error"` Control Ack |
 | Blobset Config / Ack | `config` | `blobset` | Publish / Receive | `config_blobset.json` Write; same-channel Success Ack or Control Ack |
 | Blobset State | `state` | `blobset` | Receive | Broadcast Stream (`principal: null`) |
-| Control Progress / Error | *matches request* | *matches request* | Receive | `control_uufi.json` (`status.level < 500` progress, `>= 500` terminal error) |
+| Control Progress / Result / Error | *matches request* | *matches request* | Receive | `control_uufi.json` (no `control.result` keeps transaction open; `control.result` = `"ok" \| "deleted" \| "missing" \| "error"` closes transaction) |
 
 ## 7. Reliability
 
@@ -408,7 +407,7 @@ bin/site_trigger update sites/udmi_site_model AHU-1 system 1.0.0 //mqtt/localhos
   Publishing model/system update to /uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/model/system...
   Model update message triggered successfully.
   ```
-- **Expected Wire-Level Message Output:** The utility publishes a flat, device-scoped system model message directly to the topic path `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/model/system` (for example, `/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/model/system`). Because inbound `model/*` writes over UUFI are currently rejected, the System replies on the same channel with a level-500 `schema/control_uufi.json` Control Ack. The published MQTT payload contains the standard envelope metadata and the flat `schema/model_system.json` structure:
+- **Expected Wire-Level Message Output:** The utility publishes a flat, device-scoped system model message directly to the topic path `[/{prefix}]/uufi/r/{deviceRegistryId}/d/{deviceId}/c/model/system` (for example, `/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/model/system`). Because inbound `model/*` writes over UUFI are currently rejected, the System replies on the same channel with a `control.result: "error"` (`status.level = 500`) `schema/control_uufi.json` Control Ack. The published MQTT payload contains the standard envelope metadata and the flat `schema/model_system.json` structure:
   ```json
   {
     "subType": "model",
@@ -760,9 +759,9 @@ This appendix references the formal JSON schemas and provides message examples f
 }
 ```
 
-### A.1.9. Single-Channel Query (`payload: null`)
+### A.1.9. Single-Channel Query (`control.action: "query"`)
 
-**PubSub Attributes** (Data is `"null"`):
+**PubSub Attributes:**
 ```json
 {
   "subType": "state",
@@ -772,6 +771,16 @@ This appendix references the formal JSON schemas and provides message examples f
   "transactionId": "UUFI:sess123:005",
   "source": "client-id",
   "principal": "client-id@"
+}
+```
+Data:
+```json
+{
+  "version": "1.5.7",
+  "timestamp": "2026-11-24T19:00:00Z",
+  "control": {
+    "action": "query"
+  }
 }
 ```
 
@@ -787,11 +796,17 @@ This appendix references the formal JSON schemas and provides message examples f
   "publishTime": "2026-11-24T19:00:00Z",
   "source": "client-id",
   "principal": "client-id",
-  "payload": null
+  "payload": {
+    "version": "1.5.7",
+    "timestamp": "2026-11-24T19:00:00Z",
+    "control": {
+      "action": "query"
+    }
+  }
 }
 ```
 
-### A.1.10. Control-Plane Progress & Error Replies (`schema/control_uufi.json`)
+### A.1.10. Control-Plane Progress, Result & Error Replies (`schema/control_uufi.json`)
 
 **PubSub Control Error Reply** (`projects/<proj>/topics/udmi_uufi`):
 
@@ -815,6 +830,7 @@ Data:
   "version": "1.5.7",
   "timestamp": "2026-11-24T19:00:01Z",
   "control": {
+    "result": "error",
     "status": {
       "message": "Invalid pointset payload",
       "detail": "IllegalArgumentException: ...",
@@ -826,7 +842,7 @@ Data:
 }
 ```
 
-**MQTT Control Progress Reply** (`/uufi/r/reg-1/d/dev-1/c/config/pointset`):
+**MQTT Control Progress Reply** (`/uufi/r/reg-1/d/dev-1/c/config/pointset`, no `control.result` keeps transaction open):
 ```json
 {
   "subType": "config",
@@ -887,10 +903,16 @@ Data:
   "publishTime": "2026-11-30T19:01:00Z",
   "source": "client-id",
   "principal": "client-id",
-  "payload": "delete"
+  "payload": {
+    "version": "1.5.7",
+    "timestamp": "2026-11-30T19:01:00Z",
+    "control": {
+      "action": "delete"
+    }
+  }
 }
 ```
-System Ack (`source: "udmis"`): `"payload": "deleted"` when removed, or `"payload": "missing"` if already absent.
+System Ack (`source: "udmis"`): `schema/control_uufi.json` payload with `"control": {"result": "deleted"}` when removed, or `"control": {"result": "missing"}` if already absent.
 
 **PubSub Partial Config Attributes** (`projects/<proj>/topics/udmi_uufi`):
 ```json
@@ -905,7 +927,7 @@ System Ack (`source: "udmis"`): `"payload": "deleted"` when removed, or `"payloa
   "principal": "client-id@"
 }
 ```
-Data: `{"phase": "final", "generation": "2026-11-30T19:02:00Z"}` (replace), `"\"delete\""` (delete), or `"null"` (single-entry query).
+Data: `{"phase": "final", "generation": "2026-11-30T19:02:00Z"}` (replace), `{"version": "1.5.7", "timestamp": "2026-11-30T19:02:00Z", "control": {"action": "delete"}}` (delete), or `{"version": "1.5.7", "timestamp": "2026-11-30T19:02:00Z", "control": {"action": "query"}}` (single-entry query).
 
 ## A.2. Authoritative Schemas
 
@@ -914,7 +936,7 @@ UUFI implementations MUST adhere to the following schemas from the UDMI reposito
 | UUFI Component | Authoritative UDMI Schema |
 | :--- | :--- |
 | **Message Envelope** | `schema/envelope.json` |
-| **Control-Plane Reply** | `schema/control_uufi.json` |
+| **Control-Plane Action / Reply** | `schema/control_uufi.json` |
 | **Handshake State** | `schema/state_udmi.json` |
 | **Handshake Config** | `schema/config_udmi.json` |
 | **System Model** | `schema/model_system.json` |

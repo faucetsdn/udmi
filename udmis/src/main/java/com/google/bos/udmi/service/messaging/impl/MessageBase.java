@@ -22,9 +22,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.Optional.ofNullable;
 
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.NullMessage;
 import com.google.bos.udmi.service.messaging.MessageDispatcher.RawString;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.SentinelPayload;
 import com.google.bos.udmi.service.messaging.MessagePipe;
 import com.google.bos.udmi.service.pod.ContainerBase;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
@@ -355,19 +353,18 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
 
   private void receiveMessageRaw(Map<String, String> attributesMap, String messageString) {
     Object messageObject;
+    boolean isUufi = isUufiChannel(attributesMap);
     try {
       String trimmed = messageString == null ? null : messageString.trim();
-      if (isUufiChannel(attributesMap)
-          && (Strings.isNullOrEmpty(trimmed) || "null".equals(trimmed))) {
-        messageObject = MessageDispatcher.nullMessage();
-      } else if (isUufiChannel(attributesMap)
-          && trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
-        messageObject = MessageDispatcher.sentinelPayload(fromString(String.class, trimmed));
-      } else {
-        messageObject = parseJson(messageString);
+      if (isUufi && (Strings.isNullOrEmpty(trimmed) || !trimmed.startsWith("{"))) {
+        throw new IllegalArgumentException("UUFI payload must be a JSON object");
       }
+      messageObject = parseJson(messageString);
     } catch (Exception e) {
-      receiveException(attributesMap, messageString, e, SubFolder.ERROR);
+      receiveException(attributesMap, messageString, e, isUufi ? null : SubFolder.ERROR);
+      if (isUufi) {
+        return;
+      }
       messageObject = MessageDispatcher.rawString(messageString);
     }
     final Envelope envelope;
@@ -531,8 +528,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     public Object message;
     public Map<String, String> attributesMap;
     public String payload;
-    public Boolean nullMessage;
-    public String sentinelValue;
 
     public Bundle() {
       this.envelope = new Envelope();
@@ -556,10 +551,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     private void assignMessage(Object checkMessage) {
       if (checkMessage instanceof RawString rawString) {
         payload = rawString.rawString;
-      } else if (checkMessage instanceof NullMessage) {
-        nullMessage = true;
-      } else if (checkMessage instanceof SentinelPayload sentinelPayload) {
-        sentinelValue = sentinelPayload.value;
       } else {
         message = checkMessage;
       }
@@ -569,12 +560,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
      * Get the actual send bytes for this bundle, either from raw payload or message object.
      */
     public byte[] sendBytes() {
-      if (Boolean.TRUE.equals(nullMessage)) {
-        return "null".getBytes();
-      }
-      if (sentinelValue != null) {
-        return JsonUtil.stringifyTerse(sentinelValue).getBytes();
-      }
       checkState(message != null || payload != null, "no message or payload");
       checkState(message == null || payload == null, "both message and payload");
       return ofNullable(message).map(JsonUtil::stringifyTerse).orElse(payload).getBytes();

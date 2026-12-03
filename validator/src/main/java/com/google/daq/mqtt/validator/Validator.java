@@ -42,7 +42,6 @@ import static java.util.Objects.requireNonNull;
 import static java.util.Optional.ofNullable;
 import static udmi.schema.IotAccess.IotProvider.PUBSUB;
 
-import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.bos.iot.core.proxy.IotReflectorClient;
@@ -713,11 +712,6 @@ public class Validator {
 
     try {
       boolean isString = messageObj instanceof String;
-      if (isString && isUufiSentinelString((String) messageObj, attributes)) {
-        outputLogger.info("Accepted UUFI string sentinel for %s", messageTag);
-        return device;
-      }
-
       Map<String, Object> message = isString ? null : mapCast(messageObj);
       validateTimestamp(device, message, attributes);
 
@@ -948,7 +942,8 @@ public class Validator {
     String source = attributes.get("source");
     return "uufi".equals(attributes.get("gatewayId"))
         || "udmis".equals(source)
-        || "pubsub+udmis".equals(source);
+        || "pubsub+udmis".equals(source)
+        || (!Strings.isNullOrEmpty(source) && !Strings.isNullOrEmpty(attributes.get("principal")));
   }
 
   private boolean shouldProcessMessage(Map<String, String> attributes, Object msgObject) {
@@ -985,17 +980,6 @@ public class Validator {
     String category = attributes.get("category");
     boolean isConfig = CONFIG_CATEGORY.equals(category) || SubType.CONFIG.value().equals(subType);
     return !isConfig;
-  }
-
-  private boolean isUufiSentinelString(String raw, Map<String, String> attributes) {
-    if (raw == null || !isUufiMessage(attributes)) {
-      return false;
-    }
-    try (var parser = OBJECT_MAPPER.getFactory().createParser(raw)) {
-      return parser.nextToken() == JsonToken.VALUE_STRING && parser.nextToken() == null;
-    } catch (Exception e) {
-      return false;
-    }
   }
 
   private void writeDeviceOutCapture(Object message, Map<String, String> attributes,

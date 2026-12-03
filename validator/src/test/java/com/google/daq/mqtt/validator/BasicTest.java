@@ -411,32 +411,69 @@ public class BasicTest extends TestBase {
   }
 
   @Test
-  public void malformedQuotedStringRejectedAsUufiSentinel() {
+  public void uufiBareStringPayloadRejected() {
     MessageBundle bundle = getMessageBundle(EVENTS_SUBTYPE, POINTSET_SUBFOLDER, new HashMap<>());
     bundle.attributes.put("source", "udmis");
-    bundle.attributes.put("gatewayId", "uufi");
+    bundle.attributes.put("principal", "client-1");
     bundle.message = null;
-    bundle.rawMessage = "\"foo\" \"bar\"";
+    bundle.rawMessage = "\"missing\"";
 
     validator.validateMessage(bundle);
 
     ValidationState report = getValidationReport();
-    assertEquals("Syntactically invalid JSON string must not be accepted as UUFI sentinel",
+    assertEquals("Bare JSON string on UUFI channel must fail validation",
         1, report.summary.error_devices.size());
   }
 
   @Test
-  public void reflectedNonUufiEmptyStringWithPrincipalNotAcceptedAsSentinel() {
-    MessageBundle bundle = getMessageBundle(EVENTS_SUBTYPE, POINTSET_SUBFOLDER, new HashMap<>());
-    bundle.attributes.put("principal", "instance-abc");
-    bundle.message = null;
-    bundle.rawMessage = "\"\"";
+  public void validUufiControlActionAndResultAccepted() {
+    UufiControl actionCtrl = new UufiControl();
+    actionCtrl.timestamp = new Date();
+    actionCtrl.version = TestCommon.UDMI_VERSION;
+    actionCtrl.control = new UufiControlBlock();
+    actionCtrl.control.action = UufiControlBlock.Action.DELETE;
 
-    validator.validateMessage(bundle);
+    MessageBundle actionBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, actionCtrl);
+    actionBundle.attributes.put("source", "client-1");
+    actionBundle.attributes.put("principal", "client-1");
+    validator.validateMessage(actionBundle);
 
-    ValidationState report = getValidationReport();
-    assertEquals("Non-UUFI message with principal and empty JSON string must fail validation",
-        1, report.summary.error_devices.size());
+    UufiControl resultCtrl = new UufiControl();
+    resultCtrl.timestamp = new Date();
+    resultCtrl.version = TestCommon.UDMI_VERSION;
+    resultCtrl.control = new UufiControlBlock();
+    resultCtrl.control.result = UufiControlBlock.Result.MISSING;
+
+    MessageBundle resultBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, resultCtrl);
+    resultBundle.attributes.put("source", "udmis");
+    resultBundle.attributes.put("principal", "client-1");
+    validator.validateMessage(resultBundle);
+
+    UufiControl queryCtrl = new UufiControl();
+    queryCtrl.timestamp = new Date();
+    queryCtrl.version = TestCommon.UDMI_VERSION;
+    queryCtrl.control = new UufiControlBlock();
+    queryCtrl.control.action = UufiControlBlock.Action.QUERY;
+
+    MessageBundle queryBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, queryCtrl);
+    queryBundle.attributes.put("source", "client-1");
+    queryBundle.attributes.put("principal", "client-1");
+    validator.validateMessage(queryBundle);
+
+    UufiControl okCtrl = new UufiControl();
+    okCtrl.timestamp = new Date();
+    okCtrl.version = TestCommon.UDMI_VERSION;
+    okCtrl.control = new UufiControlBlock();
+    okCtrl.control.result = UufiControlBlock.Result.OK;
+
+    MessageBundle okBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, okCtrl);
+    okBundle.attributes.put("source", "udmis");
+    okBundle.attributes.put("principal", "client-1");
+    validator.validateMessage(okBundle);
+
+    ReportingDevice device = validator.getReportingDevices().get(TestCommon.DEVICE_ID);
+    assertFalse("Valid control_uufi action and result payloads must pass validation",
+        device.hasErrors());
   }
 
   @Test

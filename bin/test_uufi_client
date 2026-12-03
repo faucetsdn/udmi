@@ -125,13 +125,13 @@ fi
 
 echo "Comprehensive Exchange SUCCESS: Received Config Ack and matching state update"
 
-# 2b. Single-Channel Query (payload: null)
-echo "Starting single-channel null-payload Query test..."
+# 2b. Single-Channel Query (UufiControl action: "query")
+echo "Starting single-channel UufiControl Query test..."
 QUERY_TXN_ID="${TXN_ID}-qry"
 QUERY_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$QUERY_REPLY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-QUERY_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$QUERY_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":null}"
+QUERY_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$QUERY_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
 uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$QUERY_TXN_ID" "$QUERY_MSG" "$QUERY_REPLY_FILE"
 Q_SETVAL=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
 if [[ "$Q_SETVAL" != "42" ]]; then
@@ -140,22 +140,23 @@ if [[ "$Q_SETVAL" != "42" ]]; then
 fi
 echo "Single-channel Query SUCCESS!"
 
-# 2c. Control-Plane Error Reply (unsupported string sentinel -> UufiControl level 500)
+# 2c. Control-Plane Error Reply (unsupported UufiControl action -> control.result="error", level 500)
 echo "Starting Control-Plane Error Reply test..."
 ERR_TXN_ID="${TXN_ID}-err"
 ERR_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$ERR_REPLY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-BAD_SENTINEL_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$ERR_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":\"unsupported_sentinel\"}"
-uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$ERR_TXN_ID" "$BAD_SENTINEL_MSG" "$ERR_REPLY_FILE"
+BAD_CTRL_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$ERR_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"unsupported_action\"}}}"
+uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$ERR_TXN_ID" "$BAD_CTRL_MSG" "$ERR_REPLY_FILE"
+E_RESULT=$(jq -r '.payload.control.result // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
 E_LEVEL=$(jq -r '.payload.control.status.level // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
-if [[ "$E_LEVEL" != "500" ]]; then
-    echo "ERROR: Expected UufiControl level 500 error reply, got: $(cat "$ERR_REPLY_FILE")" >&2
+if [[ "$E_RESULT" != "error" || "$E_LEVEL" != "500" ]]; then
+    echo "ERROR: Expected UufiControl result=error level=500 reply, got: $(cat "$ERR_REPLY_FILE")" >&2
     exit 1
 fi
-echo "Control-Plane Error Reply SUCCESS (level=500): $(cat "$ERR_REPLY_FILE")"
+echo "Control-Plane Error Reply SUCCESS (result=error, level=500): $(cat "$ERR_REPLY_FILE")"
 
-# 3. System Model Write Rejection Test (inbound model/system write -> UufiControl level 500)
+# 3. System Model Write Rejection Test (inbound model/system write -> UufiControl result=error, level 500)
 echo "Starting System Model Write Rejection test..."
 cp "$METADATA_FILE" "${METADATA_FILE}.bak"
 
@@ -173,12 +174,13 @@ BG_PIDS+=("$MODEL_MOSQ_PID")
         if [[ "$MODEL_SOURCE" == "udmis" && "$MODEL_PRINCIPAL" == "site_trigger" ]]; then
             echo "Received UUFI System Model reply: $line"
             echo "$line" > "$MODEL_REPLY_FILE"
+            MODEL_RESULT=$(jq -r '.payload.control.result // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
             MODEL_LEVEL=$(jq -r '.payload.control.status.level // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
-            if [[ "$MODEL_LEVEL" != "500" ]]; then
-                echo "ERROR: Expected UufiControl level 500 rejection for model write, got: $line" >&2
+            if [[ "$MODEL_RESULT" != "error" || "$MODEL_LEVEL" != "500" ]]; then
+                echo "ERROR: Expected UufiControl result=error level=500 rejection for model write, got: $line" >&2
                 exit 1
             fi
-            echo "Received expected level-500 Control Ack rejecting inbound model/system write!"
+            echo "Received expected result=error level-500 Control Ack rejecting inbound model/system write!"
             kill -USR1 $$ 2>/dev/null || true
             exit 0
         fi

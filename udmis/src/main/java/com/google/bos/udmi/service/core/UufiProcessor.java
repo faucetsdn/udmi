@@ -13,9 +13,6 @@ import static com.google.udmi.util.JsonUtil.toMap;
 import static java.util.Optional.ofNullable;
 
 import com.google.bos.udmi.service.messaging.MessageContinuation;
-import com.google.bos.udmi.service.messaging.MessageDispatcher;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.NullMessage;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.SentinelPayload;
 import com.google.bos.udmi.service.messaging.StateUpdate;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.BundleException;
 import com.google.bos.udmi.service.messaging.impl.PubSubPipe;
@@ -45,6 +42,8 @@ import udmi.schema.UdmiConfig;
 import udmi.schema.UdmiState;
 import udmi.schema.UufiControl;
 import udmi.schema.UufiControlBlock;
+import udmi.schema.UufiControlBlock.Action;
+import udmi.schema.UufiControlBlock.Result;
 
 /**
  * Processor for the Unified UDMI Functional Interface (UUFI).
@@ -85,6 +84,19 @@ public class UufiProcessor extends ProcessorBase {
 
   private static boolean hasControlRoot(Object payload) {
     return payload instanceof Map<?, ?> payloadMap && payloadMap.containsKey(CONTROL_KEY);
+  }
+
+  private static boolean isSystemControlPayload(Object payload) {
+    if (!(payload instanceof Map<?, ?> payloadMap) || !payloadMap.containsKey(CONTROL_KEY)) {
+      return false;
+    }
+    Object controlObj = payloadMap.get(CONTROL_KEY);
+    if (!(controlObj instanceof Map<?, ?> controlMap)) {
+      return false;
+    }
+    return !controlMap.containsKey(CONTROL_ACTION_KEY)
+        && (controlMap.containsKey(CONTROL_STATUS_KEY)
+            || controlMap.containsKey(CONTROL_RESULT_KEY));
   }
 
   private static void validateEnvelopeSubSetKey(String subSetKey) {
@@ -214,14 +226,6 @@ public class UufiProcessor extends ProcessorBase {
     }
 
     if (isHandshake(envelope)) {
-      if (message instanceof NullMessage || message instanceof SentinelPayload) {
-        warn("Invalid non-object UUFI handshake payload for principal=%s, txn=%s",
-            envelope.principal, envelope.transactionId);
-        sendControlError(envelope, envelope.principal, envelope.transactionId,
-            errorCategoryFor(envelope),
-            new IllegalArgumentException("UUFI handshake requires a UdmiState JSON object"));
-        return;
-      }
       info("Processing UUFI handshake request");
       handleHandshake(envelope, convertTo(UdmiState.class, message));
       return;
@@ -246,11 +250,11 @@ public class UufiProcessor extends ProcessorBase {
       return;
     }
 
-    Object payload = (message instanceof NullMessage) ? null
-        : (message instanceof SentinelPayload) ? message : toMap(message);
+    Object payload = toMap(message);
 
-    if (hasControlRoot(payload)) {
-      warn("Dropping client-originated UUFI control message for %s/%s (principal=%s, txn=%s)",
+    if (isSystemControlPayload(payload)) {
+      warn("Dropping client-originated UUFI system control message for %s/%s "
+          + "(principal=%s, txn=%s)",
           envelope.subType, envelope.subFolder, reqPrincipal, reqTxnId);
       return;
     }
@@ -273,12 +277,6 @@ public class UufiProcessor extends ProcessorBase {
   }
 
   private void handleMqttIngress(Envelope envelope, Object message) {
-    if (message instanceof NullMessage || message instanceof SentinelPayload) {
-      warn("Dropping unwrapped UUFI MQTT message without envelope headers for %s/%s",
-          envelope.subType, envelope.subFolder);
-      return;
-    }
-
     Map<String, Object> messageMap = toMap(message);
     String principal = extractString(messageMap.get("principal"), envelope.principal);
 
@@ -378,8 +376,9 @@ public class UufiProcessor extends ProcessorBase {
       return;
     }
 
-    if (hasControlRoot(payloadRaw)) {
-      warn("Dropping client-originated UUFI control message for %s/%s (principal=%s, txn=%s)",
+    if (isSystemControlPayload(payloadRaw)) {
+      warn("Dropping client-originated UUFI system control message for %s/%s "
+          + "(principal=%s, txn=%s)",
           envelope.subType, envelope.subFolder, reqPrincipal, reqTxnId);
       return;
     }
@@ -436,16 +435,7 @@ public class UufiProcessor extends ProcessorBase {
       replyCoords = innerEnvelope;
       validateEnvelopeSubSetKey(innerEnvelope.subSetKey);
 
-      Object innerPayload = (payloadRaw instanceof String strPayload)
-          ? MessageDispatcher.sentinelPayload(strPayload) : payloadRaw;
-
-      if (hasControlRoot(innerPayload)) {
-        warn("Dropping client-originated UUFI control payload for %s/%s (principal=%s, txn=%s)",
-            innerEnvelope.subType, innerEnvelope.subFolder, reqPrincipal, reqTxnId);
-        return;
-      }
-
-      dispatchUufiRequest(innerEnvelope, innerPayload, reqPrincipal, reqTxnId);
+      dispatchUufiRequest(innerEnvelope, payloadRaw, reqPrincipal, reqTxnId);
     } catch (Exception e) {
       error("Error processing UUFI inbound request: " + friendlyStackTrace(e));
       sendControlError(replyCoords, reqPrincipal, reqTxnId, errorCategoryFor(replyCoords), e);
@@ -456,16 +446,16 @@ public class UufiProcessor extends ProcessorBase {
       String reqPrincipal, String reqTxnId) {
     if (innerEnvelope.subType == SubType.QUERY) {
       throw new IllegalArgumentException(
-          "Unsupported UUFI subType 'query'; send a null payload on the target channel");
+          "Unsupported UUFI subType 'query'; send a UufiControl query action on the target "
+              + "channel");
     }
 
-    if (innerPayload == null) {
-      handleUufiQuery(innerEnvelope, reqPrincipal, reqTxnId);
-      return;
+    if (!(innerPayload instanceof Map<?, ?> payloadMap)) {
+      throw new IllegalArgumentException("UUFI payload must be a JSON object");
     }
 
-    if (innerPayload instanceof SentinelPayload sentinel) {
-      handleStringSentinelWrite(innerEnvelope, sentinel, reqPrincipal, reqTxnId);
+    if (hasControlRoot(payloadMap)) {
+      handleControlRequest(innerEnvelope, payloadMap, reqPrincipal, reqTxnId);
       return;
     }
 
@@ -483,11 +473,7 @@ public class UufiProcessor extends ProcessorBase {
         throw new IllegalArgumentException(
             "Missing required deviceRegistryId/deviceId for UUFI config write");
       }
-      if (!(innerPayload instanceof Map<?, ?>)) {
-        throw new IllegalArgumentException(
-            "UUFI config write payload must be a JSON object");
-      }
-      String configUpdate = processConfigChange(innerEnvelope, innerPayload, null);
+      String configUpdate = processConfigChange(innerEnvelope, payloadMap, null);
       if (configUpdate == null) {
         throw new IllegalStateException("UUFI config update failed or produced no result");
       }
@@ -504,41 +490,43 @@ public class UufiProcessor extends ProcessorBase {
       return;
     }
 
-    publish(innerEnvelope, innerPayload);
+    publish(innerEnvelope, payloadMap);
   }
 
-  private void handleStringSentinelWrite(Envelope innerEnvelope, SentinelPayload sentinel,
+  private void handleControlRequest(Envelope innerEnvelope, Map<?, ?> payloadMap,
       String reqPrincipal, String reqTxnId) {
-    if (innerEnvelope.subType == SubType.CONFIG && innerEnvelope.subSetKey != null) {
+    Action action = extractControlAction(payloadMap);
+    if (action == Action.QUERY) {
+      handleUufiQuery(innerEnvelope, reqPrincipal, reqTxnId);
+      return;
+    }
+    if (action == Action.DELETE
+        && innerEnvelope.subType == SubType.CONFIG && innerEnvelope.subSetKey != null) {
       if (Strings.isNullOrEmpty(innerEnvelope.deviceRegistryId)
           || Strings.isNullOrEmpty(innerEnvelope.deviceId)) {
         throw new IllegalArgumentException(
             "Missing required deviceRegistryId/deviceId for UUFI config write");
       }
       validateSubSetConfigRequest(innerEnvelope.subFolder, innerEnvelope.subSetKey);
-      if (!DELETE_SENTINEL.equals(sentinel.value)) {
-        throw new IllegalArgumentException(
-            "Unsupported string sentinel payload '" + sentinel.value + "' for "
-                + innerEnvelope.subType + "/" + innerEnvelope.subFolder
-                + "/" + innerEnvelope.subSetKey);
-      }
-      String configUpdate = processConfigChange(innerEnvelope, sentinel, null);
+      String configUpdate = processConfigChange(innerEnvelope, payloadMap, null);
       if (configUpdate != null) {
         Envelope busEnvelope = deepCopy(innerEnvelope);
         busEnvelope.subFolder = null;
         busEnvelope.subSetKey = null;
         publish(busEnvelope, toMap(configUpdate));
         sendUufiSuccessReply(innerEnvelope, reqPrincipal, reqTxnId,
-            MessageDispatcher.sentinelPayload(DELETED_SENTINEL));
+            makeControlResult(Result.DELETED));
       } else {
         sendUufiSuccessReply(innerEnvelope, reqPrincipal, reqTxnId,
-            MessageDispatcher.sentinelPayload(MISSING_SENTINEL));
+            makeControlResult(Result.MISSING));
       }
       return;
     }
+    String target = innerEnvelope.subSetKey != null
+        ? innerEnvelope.subType + "/" + innerEnvelope.subFolder + "/" + innerEnvelope.subSetKey
+        : innerEnvelope.subType + "/" + innerEnvelope.subFolder;
     throw new IllegalArgumentException(
-        "Unsupported string sentinel payload '" + sentinel.value + "' for "
-            + innerEnvelope.subType + "/" + innerEnvelope.subFolder);
+        "Unsupported UUFI control action '" + action.value() + "' for " + target);
   }
 
   private void handleUufiQuery(Envelope requestEnvelope, String reqPrincipal, String reqTxnId) {
@@ -562,7 +550,7 @@ public class UufiProcessor extends ProcessorBase {
         Map.Entry<Long, String> entry = iotAccess.fetchConfig(registryId, deviceId);
         Object replyPayload;
         if (entry == null || Strings.isNullOrEmpty(entry.getValue())) {
-          replyPayload = MessageDispatcher.sentinelPayload(MISSING_SENTINEL);
+          replyPayload = makeControlResult(Result.MISSING);
         } else if (isNotEmpty(requestEnvelope.subSetKey)) {
           replyPayload = extractSubSetEntryPayload(
               toMap(entry.getValue()), requestEnvelope.subFolder, requestEnvelope.subSetKey);
@@ -574,7 +562,7 @@ public class UufiProcessor extends ProcessorBase {
       case STATE -> {
         String stateJson = iotAccess.fetchState(registryId, deviceId);
         Object replyPayload = Strings.isNullOrEmpty(stateJson)
-            ? MessageDispatcher.sentinelPayload(MISSING_SENTINEL)
+            ? makeControlResult(Result.MISSING)
             : extractSubBlockPayload(toMap(stateJson), requestEnvelope.subFolder);
         sendUufiSuccessReply(requestEnvelope, reqPrincipal, reqTxnId, replyPayload);
       }
@@ -582,7 +570,7 @@ public class UufiProcessor extends ProcessorBase {
         CloudModel deviceModel = iotAccess.fetchDevice(registryId, deviceId);
         if (deviceModel == null) {
           sendUufiSuccessReply(requestEnvelope, reqPrincipal, reqTxnId,
-              MessageDispatcher.sentinelPayload(MISSING_SENTINEL));
+              makeControlResult(Result.MISSING));
           return;
         }
         if (requestEnvelope.subFolder == SubFolder.SYSTEM) {
@@ -592,7 +580,7 @@ public class UufiProcessor extends ProcessorBase {
               ? catchToNull(() -> fromString(Metadata.class, metadataStr).system) : null;
           if (systemModel == null) {
             sendUufiSuccessReply(requestEnvelope, reqPrincipal, reqTxnId,
-                MessageDispatcher.sentinelPayload(MISSING_SENTINEL));
+                makeControlResult(Result.MISSING));
             return;
           }
           Envelope replyCoords = deepCopy(requestEnvelope);
@@ -627,7 +615,7 @@ public class UufiProcessor extends ProcessorBase {
     Map<String, Object> container = getSubMapNull(subBlock, spec.containerField());
     if (container == null || !container.containsKey(subSetKey)
         || container.get(subSetKey) == null) {
-      return MessageDispatcher.sentinelPayload(MISSING_SENTINEL);
+      return makeControlResult(Result.MISSING);
     }
     return toMap(container.get(subSetKey));
   }
@@ -638,7 +626,7 @@ public class UufiProcessor extends ProcessorBase {
     }
     Object subBlock = fullDocument.get(subFolder.value());
     if (subBlock == null) {
-      return MessageDispatcher.sentinelPayload(MISSING_SENTINEL);
+      return makeControlResult(Result.MISSING);
     }
     Map<String, Object> subMap = toMap(subBlock);
     if (!subMap.containsKey("version") && fullDocument.get("version") != null) {
@@ -650,9 +638,18 @@ public class UufiProcessor extends ProcessorBase {
     return subMap;
   }
 
+  private UufiControl makeControlResult(Result result) {
+    UufiControl control = new UufiControl();
+    control.timestamp = CleanDateFormat.cleanDate();
+    control.version = UDMI_VERSION;
+    control.control = new UufiControlBlock();
+    control.control.result = result;
+    return control;
+  }
+
   protected void sendControlProgress(Envelope requestEnvelope, String principal,
       String transactionId, String category, String message) {
-    sendControlReply(requestEnvelope, principal, transactionId, category,
+    sendControlReply(requestEnvelope, principal, transactionId, null, category,
         Level.INFO.value(), message, null);
   }
 
@@ -661,12 +658,13 @@ public class UufiProcessor extends ProcessorBase {
     String message = ofNullable(Common.getExceptionMessage(e))
         .orElse(e.getClass().getSimpleName());
     String detail = friendlyStackTrace(e);
-    sendControlReply(requestEnvelope, principal, transactionId, category,
+    sendControlReply(requestEnvelope, principal, transactionId, Result.ERROR, category,
         Level.ERROR.value(), message, detail);
   }
 
   private void sendControlReply(Envelope requestEnvelope, String principal,
-      String transactionId, String category, int level, String message, String detail) {
+      String transactionId, Result result, String category, int level, String message,
+      String detail) {
     if (Strings.isNullOrEmpty(principal)) {
       debug("Suppressing UUFI control reply because principal is absent");
       return;
@@ -689,6 +687,7 @@ public class UufiProcessor extends ProcessorBase {
     control.timestamp = now;
     control.version = UDMI_VERSION;
     control.control = new UufiControlBlock();
+    control.control.result = result;
     control.control.status = status;
 
     Envelope replyEnvelope = makeReplyEnvelope(requestEnvelope, principal, transactionId);
@@ -749,9 +748,7 @@ public class UufiProcessor extends ProcessorBase {
       } else {
         wrapper.remove("principal");
       }
-      Object wirePayload = payload instanceof SentinelPayload sentinel
-          ? sentinel.value : payload;
-      wrapper.put(PAYLOAD_KEY, wirePayload);
+      wrapper.put(PAYLOAD_KEY, payload);
       publishSidecarOrMain(uufiEnvelope, wrapper);
     }
   }

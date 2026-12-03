@@ -7,7 +7,7 @@ paho-mqtt, TLS certificates, raw topic paths, or broker connection lifecycles.
 
 import itertools
 import json
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
 
@@ -104,7 +104,7 @@ class UUFIClient:
         registry_id: str,
         device_id: str,
         sub_folder: str,
-        payload: Union[Dict[str, Any], str],
+        payload: Dict[str, Any],
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
         sub_set_key: Optional[str] = None,

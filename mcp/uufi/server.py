@@ -54,8 +54,9 @@ MCP_TOOLS = [
     {
         "name": "publish_config",
         "description": (
-            "Publish device configuration update (dict or string sentinel) to the UUFI bus "
-            "(subType: config) with mandatory envelope headers and optional Ack correlation."
+            "Publish device configuration update (whole-block, value-only entry, or UufiControl "
+            "action) to the UUFI bus (subType: config) with mandatory envelope headers and "
+            "optional Ack correlation."
         ),
         "inputSchema": {
             "type": "object",
@@ -80,13 +81,11 @@ MCP_TOOLS = [
                     ),
                 },
                 "payload": {
-                    "oneOf": [
-                        {"type": "object"},
-                        {"type": "string"},
-                    ],
+                    "type": "object",
                     "description": (
-                        "UDMI-compliant configuration payload dictionary (whole-block or "
-                        "value-only entry when sub_set_key is set) or string sentinel ('delete')"
+                        "UDMI-compliant configuration payload dictionary (whole-block, "
+                        "value-only entry when sub_set_key is set, or UufiControl "
+                        "{'control': {'action': 'delete'}})"
                     ),
                 },
                 "wait_for_ack": {
@@ -104,8 +103,8 @@ MCP_TOOLS = [
     {
         "name": "query_config",
         "description": (
-            "Query active device configuration on the UUFI bus via canonical single-channel "
-            "null-payload request on config/<sub_folder>[/<sub_set_key>] and await correlated reply."
+            "Query active device configuration on the UUFI bus via UufiControl action='query' "
+            "on config/<sub_folder>[/<sub_set_key>] and await correlated reply."
         ),
         "inputSchema": {
             "type": "object",
@@ -137,8 +136,8 @@ MCP_TOOLS = [
     {
         "name": "query_state",
         "description": (
-            "Query live device state on the UUFI bus via canonical single-channel null-payload "
-            "request on state/<sub_folder> and await correlated reply matching transactionId."
+            "Query live device state on the UUFI bus via UufiControl action='query' "
+            "on state/<sub_folder> and await correlated reply matching transactionId."
         ),
         "inputSchema": {
             "type": "object",
@@ -166,8 +165,8 @@ MCP_TOOLS = [
     {
         "name": "query_system_model",
         "description": (
-            "Query device system model on the UUFI bus via canonical single-channel null-payload "
-            "request on model/system and await correlated reply."
+            "Query device system model on the UUFI bus via UufiControl action='query' "
+            "on model/system and await correlated reply."
         ),
         "inputSchema": {
             "type": "object",

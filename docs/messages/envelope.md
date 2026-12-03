@@ -26,7 +26,8 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
   * For device-scoped partial configuration operations (`deviceId` set, `subType` set to `config`),
     `subSetKey` scopes an individual entry within `pointset.points`, `discovery.scans`, or
     `blobset.blobs` using value-only entry payloads (`config_pointset_point.json`,
-    `config_discovery_family.json`, or `config_blobset_blob.json`) or the string sentinels
-    `"delete"`, `"deleted"`, and `"missing"`. The optional leading underscore accommodates system
+    `config_discovery_family.json`, or `config_blobset_blob.json`) or `control_uufi.json` control
+    payloads (`control.action: "query" | "delete"` and `control.result: "ok" | "deleted" | "missing" | "error"`). The optional
+    leading underscore accommodates system
     blob keys (such as `_iot_endpoint_config`); `pointset` and `discovery` keys must start with a
     lowercase letter (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`).

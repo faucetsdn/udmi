@@ -17,8 +17,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.google.bos.udmi.service.messaging.MessageDispatcher;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.SentinelPayload;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
 import com.google.bos.udmi.service.messaging.impl.MessageDispatcherImpl;
 import com.google.bos.udmi.service.pod.ContainerBase;
@@ -52,6 +50,7 @@ import udmi.schema.SetupUdmiState;
 import udmi.schema.UdmiConfig;
 import udmi.schema.UdmiState;
 import udmi.schema.UufiControl;
+import udmi.schema.UufiControlBlock.Result;
 
 /**
  * Tests for the UUFI processor function.
@@ -59,6 +58,13 @@ import udmi.schema.UufiControl;
 public class UufiProcessorTest extends ProcessorTestBase {
 
   private static final String TEST_PRINCIPAL = "test-client";
+
+  private static Map<String, Object> queryControlPayload() {
+    return Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "query"));
+  }
 
   private void activeTestInstance(Runnable action) {
     action.run();
@@ -222,7 +228,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     writeWrapper.put("payload", Map.of("points", Map.of("temp", 22)));
 
     Map<String, Object> queryWrapper = toMap(writeEnv);
-    queryWrapper.put("payload", null);
+    queryWrapper.put("payload", queryControlPayload());
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
@@ -239,7 +245,8 @@ public class UufiProcessorTest extends ProcessorTestBase {
   }
 
   /**
-   * Test that client-originated payloads with root "control" are dropped without reply.
+   * Test that client-originated system control replies (status or result without action) are
+   * dropped without reply to prevent loopback/error storms.
    */
   @Test
   public void inboundClientControlDroppedWithoutReplyTest() {
@@ -249,10 +256,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
     innerEnvelope.deviceId = "dev-1";
     innerEnvelope.deviceRegistryId = "reg-1";
     innerEnvelope.principal = TEST_PRINCIPAL;
-    innerEnvelope.transactionId = "UUFI:ctrl-loop";
+    innerEnvelope.transactionId = "UUFI:ctrl-loop-status";
 
-    Map<String, Object> uufiWrapper = toMap(innerEnvelope);
-    uufiWrapper.put("payload", Map.of(
+    Map<String, Object> statusWrapper = toMap(innerEnvelope);
+    statusWrapper.put("payload", Map.of(
         "version", TEST_VERSION,
         "timestamp", "2026-11-24T19:00:01Z",
         "control", Map.of("status", Map.of(
@@ -262,20 +269,31 @@ public class UufiProcessorTest extends ProcessorTestBase {
             "timestamp", "2026-11-24T19:00:01Z"
         ))));
 
+    Map<String, Object> resultWrapper = toMap(innerEnvelope);
+    resultWrapper.put("transactionId", "UUFI:ctrl-loop-result");
+    resultWrapper.put("payload", Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("result", "deleted")));
+
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
     transportEnvelope.gatewayId = "uufi";
     transportEnvelope.subType = SubType.CONFIG;
     transportEnvelope.subFolder = SubFolder.POINTSET;
 
-    activeTestInstance(() -> getReverseDispatcher().publish(
-        new Bundle(transportEnvelope, uufiWrapper)));
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(transportEnvelope, statusWrapper));
+      getReverseDispatcher().publish(new Bundle(transportEnvelope, resultWrapper));
+    });
 
-    assertEquals(0, captured.size(), "Client-originated control messages must drop without reply");
+    assertEquals(0, captured.size(),
+        "Client-originated system control messages must drop without reply");
   }
 
   /**
-   * Test single-channel payload:null queries for config, state, model, and absent targets.
+   * Test single-channel UufiControl action='query' requests for config, state, model, and absent
+   * targets.
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -311,7 +329,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     configQuery.put("deviceId", "dev-1");
     configQuery.put("principal", TEST_PRINCIPAL);
     configQuery.put("transactionId", "UUFI:q-cfg");
-    configQuery.put("payload", null);
+    configQuery.put("payload", queryControlPayload());
 
     Map<String, Object> stateQuery = new HashMap<>(configQuery);
     stateQuery.put("subType", "state");
@@ -360,49 +378,75 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertNotNull(((Map<String, Object>) modelReply.get("payload")).get("software"));
 
     Map<String, Object> missingReply = byTxn.get("UUFI:q-missing");
-    assertEquals("missing", missingReply.get("payload"),
-        "Absent query target should return 'missing' string sentinel");
+    UufiControl missingCtrl = convertTo(UufiControl.class, missingReply.get("payload"));
+    assertNotNull(missingCtrl.control, "Absent query target should return UufiControl reply");
+    assertEquals(Result.MISSING, missingCtrl.control.result,
+        "Absent query target should return control.result='missing'");
+    assertNull(missingCtrl.control.status);
   }
 
   /**
-   * Test unknown client string sentinels and retired SubType.QUERY return UufiControl level 500.
+   * Test bare string payloads, unsupported control actions, and retired SubType.QUERY return
+   * UufiControl with result='error' and status level 500.
    */
   @Test
   @SuppressWarnings("unchecked")
-  public void inboundUnknownSentinelAndRetiredQueryReturnControlErrorTest() {
+  public void inboundInvalidPayloadAndRetiredQueryReturnControlErrorTest() {
     Envelope transport = new Envelope();
     transport.source = "app-1";
     transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
 
-    Map<String, Object> badSentinel = new HashMap<>();
-    badSentinel.put("subType", "config");
-    badSentinel.put("subFolder", "pointset");
-    badSentinel.put("deviceRegistryId", "reg-1");
-    badSentinel.put("deviceId", "dev-1");
-    badSentinel.put("principal", TEST_PRINCIPAL);
-    badSentinel.put("transactionId", "UUFI:bad-sentinel");
-    badSentinel.put("payload", "bogus_token");
+    Map<String, Object> bareString = new HashMap<>();
+    bareString.put("subType", "config");
+    bareString.put("subFolder", "pointset");
+    bareString.put("deviceRegistryId", "reg-1");
+    bareString.put("deviceId", "dev-1");
+    bareString.put("principal", TEST_PRINCIPAL);
+    bareString.put("transactionId", "UUFI:bare-string");
+    bareString.put("payload", "bogus_token");
 
-    Map<String, Object> retiredQuery = new HashMap<>(badSentinel);
+    Map<String, Object> badAction = new HashMap<>(bareString);
+    badAction.put("transactionId", "UUFI:bad-action");
+    badAction.put("payload", Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "unsupported_action")));
+
+    Map<String, Object> deleteWithoutKey = new HashMap<>(bareString);
+    deleteWithoutKey.put("transactionId", "UUFI:delete-no-key");
+    deleteWithoutKey.put("payload", Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "delete")));
+
+    Map<String, Object> nullPayload = new HashMap<>(bareString);
+    nullPayload.put("transactionId", "UUFI:null-payload");
+    nullPayload.put("payload", null);
+
+    Map<String, Object> retiredQuery = new HashMap<>(bareString);
     retiredQuery.put("subType", "query");
     retiredQuery.put("subFolder", "system");
     retiredQuery.put("transactionId", "UUFI:retired-query");
     retiredQuery.put("payload", Map.of());
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transport, badSentinel));
+      getReverseDispatcher().publish(new Bundle(transport, bareString));
+      getReverseDispatcher().publish(new Bundle(transport, badAction));
+      getReverseDispatcher().publish(new Bundle(transport, deleteWithoutKey));
+      getReverseDispatcher().publish(new Bundle(transport, nullPayload));
       getReverseDispatcher().publish(new Bundle(transport, retiredQuery));
     });
 
-    assertEquals(2, captured.size(), "expected 2 control error replies");
+    assertEquals(5, captured.size(), "expected 5 control error replies");
     for (Object item : captured) {
       Map<String, Object> wrapper = toMap(item);
       assertEquals("udmis", wrapper.get("source"));
       assertEquals(TEST_PRINCIPAL, wrapper.get("principal"));
       UufiControl control = convertTo(UufiControl.class, wrapper.get("payload"));
       assertNotNull(control.control);
+      assertEquals(Result.ERROR, control.control.result);
       assertNotNull(control.control.status);
       assertEquals(Level.ERROR.value(), control.control.status.level);
     }
@@ -744,7 +788,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     loopback.transactionId = "UUFI:loop-1";
     mainPeer.publish(new Bundle(loopback, Map.of("points", Map.of())));
 
-    // 2. NullMessage Query on absent state -> unwrapped SentinelPayload("missing") on sidecar
+    // 2. UufiControl query action on absent state -> unwrapped UufiControl(result=missing)
     Envelope queryEnv = new Envelope();
     queryEnv.subType = SubType.STATE;
     queryEnv.subFolder = SubFolder.BLOBSET;
@@ -753,7 +797,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     queryEnv.source = "pubsub+app";
     queryEnv.principal = "app@";
     queryEnv.transactionId = "UUFI:ps-q1";
-    mainPeer.publish(new Bundle(queryEnv, MessageDispatcher.nullMessage()));
+    mainPeer.publish(new Bundle(queryEnv, queryControlPayload()));
 
     // 3. Valid CONFIG write -> internal forward on mainPeer + unwrapped Success Ack on sidecar
     Envelope cfgEnv = new Envelope();
@@ -766,18 +810,21 @@ public class UufiProcessorTest extends ProcessorTestBase {
     cfgEnv.transactionId = "UUFI:ps-cfg1";
     mainPeer.publish(new Bundle(cfgEnv, Map.of("points", Map.of("temp", Map.of("set_value", 23)))));
 
-    // 4. Unknown SentinelPayload write -> unwrapped UufiControl level 500 on sidecar
-    Envelope sentinelEnv = new Envelope();
-    sentinelEnv.subType = SubType.CONFIG;
-    sentinelEnv.subFolder = SubFolder.POINTSET;
-    sentinelEnv.deviceRegistryId = "reg-1";
-    sentinelEnv.deviceId = "dev-1";
-    sentinelEnv.source = "pubsub+app";
-    sentinelEnv.principal = "app@";
-    sentinelEnv.transactionId = "UUFI:ps-bad-sentinel";
-    mainPeer.publish(new Bundle(sentinelEnv, MessageDispatcher.sentinelPayload("unknown_op")));
+    // 4. Unsupported control action write -> unwrapped UufiControl result=error on sidecar
+    Envelope badCtrlEnv = new Envelope();
+    badCtrlEnv.subType = SubType.CONFIG;
+    badCtrlEnv.subFolder = SubFolder.POINTSET;
+    badCtrlEnv.deviceRegistryId = "reg-1";
+    badCtrlEnv.deviceId = "dev-1";
+    badCtrlEnv.source = "pubsub+app";
+    badCtrlEnv.principal = "app@";
+    badCtrlEnv.transactionId = "UUFI:ps-bad-action";
+    mainPeer.publish(new Bundle(badCtrlEnv, Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "unknown_op"))));
 
-    // 5. Interim progress control reply -> unwrapped UufiControl level 200 on sidecar
+    // 5. Interim progress control reply -> unwrapped UufiControl (no result, level 200) on sidecar
     psProcessor.sendControlProgress(cfgEnv, "app@", "UUFI:ps-prog",
         Category.SYSTEM_CONFIG_RECEIVE, "Applying step 1/2");
 
@@ -803,17 +850,21 @@ public class UufiProcessorTest extends ProcessorTestBase {
       assertNull(env.gatewayId, "PubSub replies must not carry gatewayId=uufi");
     }
 
-    assertTrue(replyByTxn.get("UUFI:ps-q1") instanceof SentinelPayload);
-    assertEquals("missing", ((SentinelPayload) replyByTxn.get("UUFI:ps-q1")).value);
+    UufiControl missingCtrl = convertTo(UufiControl.class, replyByTxn.get("UUFI:ps-q1"));
+    assertNotNull(missingCtrl.control);
+    assertEquals(Result.MISSING, missingCtrl.control.result);
+    assertNull(missingCtrl.control.status);
 
     Map<String, Object> cfgAck = toMap(replyByTxn.get("UUFI:ps-cfg1"));
     assertNull(cfgAck.get("payload"), "PubSub Ack payload must be unwrapped (no wrapper key)");
     assertNotNull(cfgAck.get("points"));
 
-    UufiControl errCtrl = convertTo(UufiControl.class, replyByTxn.get("UUFI:ps-bad-sentinel"));
+    UufiControl errCtrl = convertTo(UufiControl.class, replyByTxn.get("UUFI:ps-bad-action"));
+    assertEquals(Result.ERROR, errCtrl.control.result);
     assertEquals(Level.ERROR.value(), errCtrl.control.status.level);
 
     UufiControl progCtrl = convertTo(UufiControl.class, replyByTxn.get("UUFI:ps-prog"));
+    assertNull(progCtrl.control.result, "Interim progress must omit control.result");
     assertEquals(Level.INFO.value(), progCtrl.control.status.level);
     assertEquals("Applying step 1/2", progCtrl.control.status.message);
   }
@@ -1036,7 +1087,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     queryWrapper.put("deviceId", "dev-1");
     queryWrapper.put("principal", TEST_PRINCIPAL);
     queryWrapper.put("transactionId", "UUFI:q-cloud");
-    queryWrapper.put("payload", null);
+    queryWrapper.put("payload", queryControlPayload());
 
     activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, queryWrapper)));
 
@@ -1197,7 +1248,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
     delMissingDev.source = "pubsub+app";
     delMissingDev.principal = "app@";
     delMissingDev.transactionId = "UUFI:ps-del-missing-dev";
-    inPeer.publish(new Bundle(delMissingDev, MessageDispatcher.sentinelPayload("delete")));
+    inPeer.publish(new Bundle(delMissingDev, Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "delete"))));
 
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).awaitShutdown();
@@ -1206,10 +1260,11 @@ public class UufiProcessorTest extends ProcessorTestBase {
     psProcessor.shutdown();
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
-    assertEquals(2, sideMessages.size(), "expected two level 500 Control Acks on sidecar");
+    assertEquals(2, sideMessages.size(), "expected two error Control Acks on sidecar");
     for (Object sideMsg : sideMessages) {
       UufiControl ctrl = convertTo(UufiControl.class, sideMsg);
       assertNotNull(ctrl.control);
+      assertEquals(Result.ERROR, ctrl.control.result);
       assertEquals(Level.ERROR.value(), ctrl.control.status.level);
       assertTrue(ctrl.control.status.message.contains("Missing required deviceRegistryId/deviceId"),
           "Expected consistent missing-coords error, got: " + ctrl.control.status.message);
@@ -1217,12 +1272,12 @@ public class UufiProcessorTest extends ProcessorTestBase {
   }
 
   /**
-   * Test that an MQTT string sentinel that happens to be valid base64 JSON (e.g. "e30=")
+   * Test that an MQTT bare string payload that happens to be valid base64 JSON (e.g. "e30=")
    * is not speculatively base64-decoded and applied as a config object.
    */
   @Test
   @SuppressWarnings("unchecked")
-  public void inboundBase64LikeStringSentinelNotDecodedAsConfigObjectTest() {
+  public void inboundBase64LikeStringPayloadNotDecodedAsConfigObjectTest() {
     when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
       Function<Entry<Long, String>, String> munger = inv.getArgument(1);
       return munger.apply(new SimpleEntry<>(0L, "{}"));
@@ -1248,16 +1303,17 @@ public class UufiProcessorTest extends ProcessorTestBase {
     activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, wrapper)));
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
-    assertEquals(1, captured.size(), "expected level 500 Control Ack for unknown string sentinel");
+    assertEquals(1, captured.size(), "expected error Control Ack for bare string payload");
     UufiControl ctrl = convertTo(UufiControl.class, toMap(captured.get(0)).get("payload"));
-    assertNotNull(ctrl.control, "base64-like string sentinel must not be applied as JSON object");
+    assertNotNull(ctrl.control, "base64-like string payload must not be applied as JSON object");
+    assertEquals(Result.ERROR, ctrl.control.result);
     assertEquals(Level.ERROR.value(), ctrl.control.status.level);
   }
 
   /**
    * Test that malformed UUFI JSON producing a BundleException does not reflect to UDMI-REFLECT,
-   * and returns a level-500 Control Ack when MQTT routing properties (principal/subType/subFolder)
-   * are present.
+   * and returns a terminal error Control Ack when MQTT routing properties
+   * (principal/subType/subFolder) are present.
    */
   @Test
   public void inboundMalformedBundleExceptionReturnsControlAckWithoutReflectingTest() {
@@ -1283,6 +1339,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertEquals("UUFI:malformed-json", ackEnv.transactionId);
     UufiControl ctrl = convertTo(UufiControl.class, toMap(captured.get(0)).get("payload"));
     assertNotNull(ctrl.control, "Expected UufiControl error reply");
+    assertEquals(Result.ERROR, ctrl.control.result);
     assertEquals(Level.ERROR.value(), ctrl.control.status.level);
   }
 
@@ -1342,14 +1399,16 @@ public class UufiProcessorTest extends ProcessorTestBase {
         "transactionId", "UUFI:ps-bad-json"));
     inPeer.publish(malformedBundle);
 
-    // 2. PubSub null-payload Layer 1 handshake with principal
-    Envelope nullHandshake = new Envelope();
-    nullHandshake.subType = SubType.STATE;
-    nullHandshake.subFolder = SubFolder.UDMI;
-    nullHandshake.source = "pubsub+app";
-    nullHandshake.principal = "app@";
-    nullHandshake.transactionId = "UUFI:ps-null-hs";
-    inPeer.publish(new Bundle(nullHandshake, MessageDispatcher.nullMessage()));
+    // 2. PubSub non-object ("null") Layer 1 handshake BundleException with principal
+    Bundle nullHandshakeBundle = new Bundle();
+    nullHandshakeBundle.message = "UUFI payload must be a JSON object";
+    nullHandshakeBundle.payload = "null";
+    nullHandshakeBundle.attributesMap = new HashMap<>(Map.of(
+        "subType", "state",
+        "subFolder", "udmi",
+        "principal", "app@",
+        "transactionId", "UUFI:ps-null-hs"));
+    inPeer.publish(nullHandshakeBundle);
 
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).awaitShutdown();
@@ -1368,11 +1427,13 @@ public class UufiProcessorTest extends ProcessorTestBase {
     UufiControl badJsonCtrl =
         convertTo(UufiControl.class, byTxn.get("UUFI:ps-bad-json").getValue());
     assertNotNull(badJsonCtrl.control);
+    assertEquals(Result.ERROR, badJsonCtrl.control.result);
     assertEquals(Level.ERROR.value(), badJsonCtrl.control.status.level);
 
     UufiControl nullHsCtrl =
         convertTo(UufiControl.class, byTxn.get("UUFI:ps-null-hs").getValue());
     assertNotNull(nullHsCtrl.control);
+    assertEquals(Result.ERROR, nullHsCtrl.control.result);
     assertEquals(Level.ERROR.value(), nullHsCtrl.control.status.level);
   }
 
@@ -1782,8 +1843,9 @@ public class UufiProcessorTest extends ProcessorTestBase {
   }
 
   /**
-   * Test "delete" sentinel on present key returns "deleted" and mutates config, while second
-   * "delete" on absent key skips config write/reflect/bus and returns "missing".
+   * Test UufiControl delete action on present key returns control.result='deleted' and mutates
+   * config, while second delete on absent key skips config write/reflect/bus and returns
+   * control.result='missing'.
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -1817,6 +1879,11 @@ public class UufiProcessorTest extends ProcessorTestBase {
     transport.subFolder = SubFolder.POINTSET;
     transport.subSetKey = "drop_pt";
 
+    Map<String, Object> deletePayload = Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "delete"));
+
     Map<String, Object> del1 = new HashMap<>();
     del1.put("subType", "config");
     del1.put("subFolder", "pointset");
@@ -1825,7 +1892,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     del1.put("subSetKey", "drop_pt");
     del1.put("principal", TEST_PRINCIPAL);
     del1.put("transactionId", "UUFI:del-1");
-    del1.put("payload", "delete");
+    del1.put("payload", deletePayload);
 
     Map<String, Object> del2 = new HashMap<>(del1);
     del2.put("transactionId", "UUFI:del-2");
@@ -1863,16 +1930,25 @@ public class UufiProcessorTest extends ProcessorTestBase {
       }
     }
     assertEquals(1, busCount, "Only the mutating delete should publish to internal bus");
-    assertEquals("deleted", uufiReplies.get("UUFI:del-1").get("payload"));
+    UufiControl del1Ctrl =
+        convertTo(UufiControl.class, uufiReplies.get("UUFI:del-1").get("payload"));
+    assertNotNull(del1Ctrl.control);
+    assertEquals(Result.DELETED, del1Ctrl.control.result);
+    assertNull(del1Ctrl.control.status);
     assertEquals("drop_pt", uufiReplies.get("UUFI:del-1").get("subSetKey"));
-    assertEquals("missing", uufiReplies.get("UUFI:del-2").get("payload"));
+
+    UufiControl del2Ctrl =
+        convertTo(UufiControl.class, uufiReplies.get("UUFI:del-2").get("payload"));
+    assertNotNull(del2Ctrl.control);
+    assertEquals(Result.MISSING, del2Ctrl.control.result);
+    assertNull(del2Ctrl.control.status);
     assertEquals("drop_pt", uufiReplies.get("UUFI:del-2").get("subSetKey"));
     verify(provider, times(1)).sendCommand(any(Envelope.class), eq(SubFolder.UDMI), any());
   }
 
   /**
-   * Test single-entry subSetKey Query returns value-only entry when present, "missing" when absent,
-   * and rejects non-CONFIG subSetKey queries.
+   * Test single-entry subSetKey Query returns value-only entry when present, UufiControl
+   * result='missing' when absent, and rejects non-CONFIG subSetKey queries.
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -1901,7 +1977,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     queryPresent.put("subSetKey", "zone_temp");
     queryPresent.put("principal", TEST_PRINCIPAL);
     queryPresent.put("transactionId", "UUFI:q-present");
-    queryPresent.put("payload", null);
+    queryPresent.put("payload", queryControlPayload());
 
     Envelope ptAbsentT = new Envelope();
     ptAbsentT.source = "app-1";
@@ -1963,18 +2039,23 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertFalse(presentPayload.containsKey("version"));
     assertFalse(presentPayload.containsKey("timestamp"));
 
-    assertEquals("missing", byTxn.get("UUFI:q-absent").get("payload"));
+    UufiControl absentCtrl =
+        convertTo(UufiControl.class, byTxn.get("UUFI:q-absent").get("payload"));
+    assertNotNull(absentCtrl.control);
+    assertEquals(Result.MISSING, absentCtrl.control.result);
+    assertNull(absentCtrl.control.status);
     assertEquals(Map.of("phase", "final"), byTxn.get("UUFI:q-blob").get("payload"));
 
     UufiControl stateErrCtrl =
         convertTo(UufiControl.class, byTxn.get("UUFI:q-state-err").get("payload"));
     assertNotNull(stateErrCtrl.control);
+    assertEquals(Result.ERROR, stateErrCtrl.control.result);
     assertEquals(Level.ERROR.value(), stateErrCtrl.control.status.level);
   }
 
   /**
    * Test fail-fast rejection for unsupported subFolders, invalid subSetKey patterns,
-   * invalid client string sentinels, and topic/wrapper subSetKey mismatches.
+   * bare strings, invalid control payloads, and topic/wrapper subSetKey mismatches.
    */
   @Test
   public void subSetKeyValidationAndMismatchRejectionTest() {
@@ -2012,7 +2093,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     leadReq.put("transactionId", "UUFI:err-lead");
     leadReq.put("payload", Map.of("set_value", 1));
 
-    // 3. Invalid client string sentinel ("deleted")
+    // 3. Bare string payload ("delete") rejected now that string sentinels are removed
     Envelope sentT = new Envelope();
     sentT.source = "app-1";
     sentT.gatewayId = "uufi";
@@ -2021,18 +2102,26 @@ public class UufiProcessorTest extends ProcessorTestBase {
     sentT.subType = SubType.CONFIG;
     sentT.subFolder = SubFolder.POINTSET;
     sentT.subSetKey = "zone_temp";
-    Map<String, Object> sentReq = new HashMap<>(leadReq);
-    sentReq.put("subSetKey", "zone_temp");
-    sentReq.put("transactionId", "UUFI:err-sentinel");
-    sentReq.put("payload", "deleted");
+    Map<String, Object> bareStrReq = new HashMap<>(leadReq);
+    bareStrReq.put("subSetKey", "zone_temp");
+    bareStrReq.put("transactionId", "UUFI:err-bare-str");
+    bareStrReq.put("payload", "delete");
 
-    // 4. Topic has subSetKey, wrapper omits subSetKey
-    Map<String, Object> omitReq = new HashMap<>(sentReq);
+    // 4. Conflicting control block combining action + result
+    Map<String, Object> conflictCtrlReq = new HashMap<>(bareStrReq);
+    conflictCtrlReq.put("transactionId", "UUFI:err-conflict-ctrl");
+    conflictCtrlReq.put("payload", Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "delete", "result", "deleted")));
+
+    // 5. Topic has subSetKey, wrapper omits subSetKey
+    Map<String, Object> omitReq = new HashMap<>(bareStrReq);
     omitReq.remove("subSetKey");
     omitReq.put("transactionId", "UUFI:err-omit");
     omitReq.put("payload", Map.of("set_value", 1));
 
-    // 5. Topic has no subSetKey, wrapper includes subSetKey
+    // 6. Topic has no subSetKey, wrapper includes subSetKey
     Envelope noKeyT = new Envelope();
     noKeyT.source = "app-1";
     noKeyT.gatewayId = "uufi";
@@ -2040,12 +2129,12 @@ public class UufiProcessorTest extends ProcessorTestBase {
     noKeyT.deviceId = "dev-1";
     noKeyT.subType = SubType.CONFIG;
     noKeyT.subFolder = SubFolder.POINTSET;
-    Map<String, Object> extraKeyReq = new HashMap<>(sentReq);
+    Map<String, Object> extraKeyReq = new HashMap<>(bareStrReq);
     extraKeyReq.put("transactionId", "UUFI:err-extra");
     extraKeyReq.put("payload", Map.of("set_value", 1));
 
-    // 6. Topic subSetKey != wrapper subSetKey
-    Map<String, Object> mismatchReq = new HashMap<>(sentReq);
+    // 7. Topic subSetKey != wrapper subSetKey
+    Map<String, Object> mismatchReq = new HashMap<>(bareStrReq);
     mismatchReq.put("subSetKey", "other_key");
     mismatchReq.put("transactionId", "UUFI:err-mismatch");
     mismatchReq.put("payload", Map.of("set_value", 1));
@@ -2053,24 +2142,27 @@ public class UufiProcessorTest extends ProcessorTestBase {
     activeTestInstance(() -> {
       getReverseDispatcher().publish(new Bundle(sysT, sysReq));
       getReverseDispatcher().publish(new Bundle(leadT, leadReq));
-      getReverseDispatcher().publish(new Bundle(sentT, sentReq));
+      getReverseDispatcher().publish(new Bundle(sentT, bareStrReq));
+      getReverseDispatcher().publish(new Bundle(sentT, conflictCtrlReq));
       getReverseDispatcher().publish(new Bundle(sentT, omitReq));
       getReverseDispatcher().publish(new Bundle(noKeyT, extraKeyReq));
       getReverseDispatcher().publish(new Bundle(sentT, mismatchReq));
     });
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any());
-    assertEquals(6, captured.size(), "Expected 6 Control Error replies");
+    assertEquals(7, captured.size(), "Expected 7 Control Error replies");
     for (Object item : captured) {
       Map<String, Object> wrapper = toMap(item);
       UufiControl ctrl = convertTo(UufiControl.class, wrapper.get("payload"));
       assertNotNull(ctrl.control, "Expected UufiControl reply for " + wrapper.get("transactionId"));
+      assertEquals(Result.ERROR, ctrl.control.result);
       assertEquals(Level.ERROR.value(), ctrl.control.status.level);
     }
   }
 
   /**
-   * Test PubSub subSetKey delete (present -> "deleted", absent -> "missing") and invalid key error.
+   * Test PubSub subSetKey delete via UufiControl (present -> result='deleted',
+   * absent -> result='missing') and invalid key error.
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -2161,8 +2253,13 @@ public class UufiProcessorTest extends ProcessorTestBase {
     badKey.principal = "app@";
     badKey.transactionId = "UUFI:ps-bad-key";
 
-    inPeer.publish(new Bundle(delPresent, MessageDispatcher.sentinelPayload("delete")));
-    inPeer.publish(new Bundle(delAbsent, MessageDispatcher.sentinelPayload("delete")));
+    Map<String, Object> deleteControl = Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "2026-11-24T19:00:01Z",
+        "control", Map.of("action", "delete"));
+
+    inPeer.publish(new Bundle(delPresent, deleteControl));
+    inPeer.publish(new Bundle(delAbsent, deleteControl));
     inPeer.publish(new Bundle(badKey, Map.of("set_value", 1)));
 
     ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
@@ -2177,16 +2274,21 @@ public class UufiProcessorTest extends ProcessorTestBase {
       byTxn.put(entry.getKey().transactionId, entry);
     }
 
-    assertTrue(byTxn.get("UUFI:ps-del-1").getValue() instanceof SentinelPayload);
-    assertEquals("deleted", ((SentinelPayload) byTxn.get("UUFI:ps-del-1").getValue()).value);
+    UufiControl del1Ctrl = convertTo(UufiControl.class, byTxn.get("UUFI:ps-del-1").getValue());
+    assertNotNull(del1Ctrl.control);
+    assertEquals(Result.DELETED, del1Ctrl.control.result);
+    assertNull(del1Ctrl.control.status);
     assertEquals("zone_temp", byTxn.get("UUFI:ps-del-1").getKey().subSetKey);
 
-    assertTrue(byTxn.get("UUFI:ps-del-2").getValue() instanceof SentinelPayload);
-    assertEquals("missing", ((SentinelPayload) byTxn.get("UUFI:ps-del-2").getValue()).value);
+    UufiControl del2Ctrl = convertTo(UufiControl.class, byTxn.get("UUFI:ps-del-2").getValue());
+    assertNotNull(del2Ctrl.control);
+    assertEquals(Result.MISSING, del2Ctrl.control.result);
+    assertNull(del2Ctrl.control.status);
     assertEquals("no_such_pt", byTxn.get("UUFI:ps-del-2").getKey().subSetKey);
 
     UufiControl badKeyCtrl = convertTo(UufiControl.class, byTxn.get("UUFI:ps-bad-key").getValue());
     assertNotNull(badKeyCtrl.control);
+    assertEquals(Result.ERROR, badKeyCtrl.control.result);
     assertEquals(Level.ERROR.value(), badKeyCtrl.control.status.level);
   }
 

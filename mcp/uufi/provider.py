@@ -13,7 +13,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple, Union
+from typing import Any, Deque, Dict, List, Optional, Tuple
 import urllib.parse
 import uuid
 
@@ -175,32 +175,28 @@ class UUFIProvider:
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
         transaction_id: Optional[str] = None,
-        inner_payload: Optional[Union[Dict[str, Any], str]] = None,
+        inner_payload: Optional[Dict[str, Any]] = None,
         sub_set_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Creates a standard UUFI message envelope with mandatory headers and payload.
+        """Creates a standard UUFI message envelope with mandatory headers and JSON object payload.
 
-        - inner_payload=None produces a canonical single-channel Query (`"payload": None`).
-        - inner_payload=<str> preserves the string sentinel without injecting object metadata.
-        - inner_payload=<dict> copies the dict; injects `version` and `timestamp` for whole-block
-          payloads, but preserves value-only entry dicts untouched when `sub_set_key` is set on
-          `config` messages.
+        - inner_payload MUST be a dict (non-dict/None fails fast with TypeError).
+        - Copies the dict and injects `version` and `timestamp` for whole-block payloads and
+          `UufiControl` payloads (containing `"control"`), while preserving value-only entry dicts
+          untouched when `sub_set_key` is set on `config` messages.
         """
+        if not isinstance(inner_payload, dict):
+            raise TypeError("UUFI payload must be a dict")
+
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         tx_id = transaction_id or f"UUFI:{uuid.uuid4().hex[:12]}"
 
-        payload: Optional[Union[Dict[str, Any], str]]
-        if inner_payload is None:
-            payload = None
-        elif isinstance(inner_payload, str):
-            payload = inner_payload
-        else:
-            payload = dict(inner_payload)
-            if not (sub_set_key and sub_type == "config"):
-                if "version" not in payload:
-                    payload["version"] = DEFAULT_UDMI_VERSION
-                if "timestamp" not in payload:
-                    payload["timestamp"] = now_iso
+        payload: Dict[str, Any] = dict(inner_payload)
+        if "control" in payload or not (sub_set_key and sub_type == "config"):
+            if "version" not in payload:
+                payload["version"] = DEFAULT_UDMI_VERSION
+            if "timestamp" not in payload:
+                payload["timestamp"] = now_iso
 
         envelope: Dict[str, Any] = {
             "subType": sub_type,
@@ -500,7 +496,7 @@ class UUFIProvider:
         envelope: Dict[str, Any],
         inner_payload: Any,
     ) -> None:
-        if inner_payload is None:
+        if not isinstance(inner_payload, dict):
             return
 
         sub_type = envelope.get("subType")
@@ -539,21 +535,22 @@ class UUFIProvider:
                     not slot.get("require_system_source") or self._is_system_source(source)
                 ):
                     if isinstance(inner_payload, dict) and "control" in inner_payload:
-                        control_block = inner_payload.get("control") or {}
+                        control_block = inner_payload.get("control")
+                        result_val = (
+                            control_block.get("result")
+                            if isinstance(control_block, dict)
+                            else None
+                        )
                         status = (
                             control_block.get("status")
                             if isinstance(control_block, dict)
-                            else {}
-                        ) or {}
-                        raw_level = status.get("level") if isinstance(status, dict) else None
-                        try:
-                            level = int(raw_level) if raw_level is not None else 500
-                        except (TypeError, ValueError):
-                            level = 500
-                        if level < 500:
+                            else None
+                        )
+                        if result_val is None:
                             slot.setdefault("progress", []).append(inner_payload)
                         else:
-                            slot["error"] = status
+                            if result_val == "error":
+                                slot["error"] = status if isinstance(status, dict) else {}
                             slot["response"] = {
                                 "envelope": envelope,
                                 "payload": inner_payload,
@@ -664,7 +661,7 @@ class UUFIProvider:
 
             with self._lock:
                 slot = self._pending_responses.pop(tx_id, None)
-                if slot and slot.get("error"):
+                if slot and slot.get("error") is not None:
                     self._raise_control_error("handshake", slot["error"])
                 if slot and slot.get("response"):
                     resp_data = slot["response"]
@@ -703,12 +700,12 @@ class UUFIProvider:
         registry_id: str,
         device_id: str,
         sub_folder: str,
-        payload: Union[Dict[str, Any], str],
+        payload: Dict[str, Any],
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
         sub_set_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Publishes a configuration update (dict or string sentinel) and optionally waits for Ack."""
+        """Publishes a configuration update (or UufiControl action) and optionally waits for Ack."""
         topic = self.get_topic(
             "config",
             sub_folder,
@@ -758,7 +755,7 @@ class UUFIProvider:
             if response_event.wait(timeout=timeout_sec):
                 with self._lock:
                     slot = self._pending_responses.pop(tx_id, None)
-                    if slot and slot.get("error"):
+                    if slot and slot.get("error") is not None:
                         channel_label = (
                             f"config/{sub_folder}/{sub_set_key}"
                             if sub_set_key
@@ -820,7 +817,7 @@ class UUFIProvider:
             registry_id=registry_id,
             device_id=device_id,
             transaction_id=tx_id,
-            inner_payload=None,
+            inner_payload={"control": {"action": "query"}},
             sub_set_key=sub_set_key,
         )
 
@@ -846,7 +843,7 @@ class UUFIProvider:
             if response_event.wait(timeout=timeout_sec):
                 with self._lock:
                     slot = self._pending_responses.pop(tx_id, None)
-                    if slot and slot.get("error"):
+                    if slot and slot.get("error") is not None:
                         self._raise_control_error(f"{channel_label} query", slot["error"])
                     if slot and slot.get("response"):
                         return slot["response"]["payload"]
@@ -867,7 +864,7 @@ class UUFIProvider:
         sub_set_key: Optional[str] = None,
         timeout_sec: float = 15.0,
     ) -> Any:
-        """Queries device config via single-channel null-payload request on config/<subFolder>[/<subSetKey>]."""
+        """Queries device config via UufiControl action='query' on config/<subFolder>[/<subSetKey>]."""
         return self._execute_query(
             sub_type="config",
             sub_folder=sub_folder,
@@ -884,7 +881,7 @@ class UUFIProvider:
         device_id: str,
         timeout_sec: float = 15.0,
     ) -> Any:
-        """Queries device system model via single-channel null-payload request on model/system."""
+        """Queries device system model via UufiControl action='query' on model/system."""
         return self._execute_query(
             sub_type="model",
             sub_folder="system",
@@ -929,7 +926,7 @@ class UUFIProvider:
         sub_folder: str = "blobset",
         timeout_sec: float = 15.0,
     ) -> Any:
-        """Queries cached device state via single-channel null-payload request on state/<subFolder>."""
+        """Queries cached device state via UufiControl action='query' on state/<subFolder>."""
         return self._execute_query(
             sub_type="state",
             sub_folder=sub_folder,

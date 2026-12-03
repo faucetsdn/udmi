@@ -1,7 +1,7 @@
 {
   "$udmi_version": "1.5.7",
   "title": "Uufi Control",
-  "description": "Control-plane payload for UUFI status, progress, and error replies",
+  "description": "Control-plane payload for UUFI actions, terminal results, progress, and error status",
   "$section": "Messages",
   "type": "object",
   "$schema": "http://json-schema.org/draft-07/schema#",
@@ -26,10 +26,48 @@
       "description": "UUFI control-plane payload block",
       "type": "object",
       "additionalProperties": false,
+      "minProperties": 1,
       "properties": {
+        "action": {
+          "description": "Client-originated control action requested on the target resource channel",
+          "type": "string",
+          "enum": [
+            "query",
+            "delete"
+          ]
+        },
+        "result": {
+          "description": "System-originated terminal outcome closing the transaction; absence indicates a non-terminal message",
+          "type": "string",
+          "enum": [
+            "ok",
+            "deleted",
+            "missing",
+            "error"
+          ]
+        },
         "status": {
           "$ref": "file:entry.json"
         }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "action",
+              "result"
+            ]
+          },
+          {
+            "required": [
+              "action",
+              "status"
+            ]
+          }
+        ]
+      },
+      "message": {
+        "not": "action cannot be combined with result or status"
       }
     }
   }

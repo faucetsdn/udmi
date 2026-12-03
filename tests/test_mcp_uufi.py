@@ -89,7 +89,7 @@ class TestUUFIProvider(unittest.TestCase):
             UUFIProvider(project_spec="pubsub://user@my-gcp-project:8085/udmi_uufi", auto_connect=False)
 
     def test_envelope_creation(self):
-        """Verifies mandatory envelope fields, null query payloads, and string sentinels."""
+        """Verifies mandatory envelope fields, null query payloads, and UufiControl payloads."""
         env = self.provider.create_envelope(
             sub_type="config",
             sub_folder="system",
@@ -110,27 +110,52 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertTrue(env["payload"]["timestamp"].endswith("Z"))
         self.assertEqual(env["payload"]["software"]["system"], "2.0.0")
 
-        # Null query payload must remain None
+        # UufiControl query payload must inject version/timestamp
         q_env = self.provider.create_envelope(
             sub_type="state",
             sub_folder="pointset",
             registry_id="ZZ-TRI-FECTA",
             device_id="AHU-1",
-            inner_payload=None,
+            inner_payload={"control": {"action": "query"}},
         )
-        self.assertIsNone(q_env["payload"])
+        self.assertEqual(q_env["payload"]["control"], {"action": "query"})
+        self.assertEqual(q_env["payload"]["version"], "1.5.7")
+        self.assertTrue(q_env["payload"]["timestamp"].endswith("Z"))
 
-        # String sentinel must not have version/timestamp injected
-        s_env = self.provider.create_envelope(
+        # None and bare string payloads must be rejected fail-fast
+        with self.assertRaises(TypeError):
+            self.provider.create_envelope(
+                sub_type="state",
+                sub_folder="pointset",
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-1",
+                inner_payload=None,
+            )
+
+        # UufiControl payload on sub_set_key config channel MUST inject version/timestamp
+        c_env = self.provider.create_envelope(
             sub_type="config",
             sub_folder="pointset",
             registry_id="ZZ-TRI-FECTA",
             device_id="AHU-1",
-            inner_payload="delete",
+            inner_payload={"control": {"action": "delete"}},
             sub_set_key="zone_temp",
         )
-        self.assertEqual(s_env["payload"], "delete")
-        self.assertEqual(s_env["subSetKey"], "zone_temp")
+        self.assertEqual(c_env["subSetKey"], "zone_temp")
+        self.assertEqual(c_env["payload"]["control"], {"action": "delete"})
+        self.assertEqual(c_env["payload"]["version"], "1.5.7")
+        self.assertTrue(c_env["payload"]["timestamp"].endswith("Z"))
+
+        # Bare string payload must be rejected fail-fast
+        with self.assertRaises(TypeError):
+            self.provider.create_envelope(
+                sub_type="config",
+                sub_folder="pointset",
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-1",
+                inner_payload="delete",
+                sub_set_key="zone_temp",
+            )
 
         # Value-only config entry dict with sub_set_key must NOT inject version/timestamp
         v_env = self.provider.create_envelope(
@@ -163,7 +188,7 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(msgs[0]["envelope"]["payload"]["version"], "1.5.7")
 
     def test_publish_config_wait_for_ack_progress_and_success(self):
-        """Verifies wait_for_ack ignores self-echo, records level<500 progress, resolves on Ack."""
+        """Verifies wait_for_ack ignores self-echo, keeps open on status without result, resolves on Ack."""
         def _simulate_ack_sequence():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -174,7 +199,7 @@ class TestUUFIProvider(unittest.TestCase):
             # 1. Self-echo (non-udmis source) must be ignored
             self.provider.inject_inbound_message(topic, req_env)
 
-            # 2. Interim progress (level 200) must keep waiter open
+            # 2. Interim progress (no control.result, level 200) must keep waiter open
             self.provider.inject_inbound_message(
                 topic,
                 {
@@ -193,6 +218,31 @@ class TestUUFIProvider(unittest.TestCase):
                                 "message": "Applying config step 1/2",
                                 "category": "system.config.receive",
                                 "level": 200,
+                                "timestamp": "2026-11-24T19:00:01Z",
+                            }
+                        },
+                    },
+                },
+            )
+            # 2b. Interim status with level 500 but NO control.result must STILL keep waiter open
+            self.provider.inject_inbound_message(
+                topic,
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-22",
+                    "transactionId": tx_id,
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {
+                        "version": "1.5.7",
+                        "timestamp": "2026-11-24T19:00:01Z",
+                        "control": {
+                            "status": {
+                                "message": "Transient retryable backend error",
+                                "category": "system.config.receive",
+                                "level": 500,
                                 "timestamp": "2026-11-24T19:00:01Z",
                             }
                         },
@@ -234,12 +284,13 @@ class TestUUFIProvider(unittest.TestCase):
         worker.join()
 
         self.assertEqual(res["status"], "ACKNOWLEDGED")
-        self.assertEqual(len(res["progress"]), 1)
+        self.assertEqual(len(res["progress"]), 2)
         self.assertEqual(res["progress"][0]["control"]["status"]["level"], 200)
+        self.assertEqual(res["progress"][1]["control"]["status"]["level"], 500)
         self.assertEqual(res["ack"]["points"]["temp"]["set_value"], 22.0)
 
     def test_publish_config_wait_for_ack_control_error_raises(self):
-        """Verifies terminal control reply (level >= 500) raises RuntimeError."""
+        """Verifies terminal control reply (control.result='error') raises RuntimeError."""
         def _simulate_error():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -258,12 +309,13 @@ class TestUUFIProvider(unittest.TestCase):
                         "version": "1.5.7",
                         "timestamp": "2026-11-24T19:00:01Z",
                         "control": {
+                            "result": "error",
                             "status": {
-                                "message": "Unsupported string sentinel",
+                                "message": "Unsupported UUFI control action",
                                 "category": "system.config.parse",
                                 "level": 500,
                                 "timestamp": "2026-11-24T19:00:01Z",
-                            }
+                            },
                         },
                     },
                 },
@@ -277,23 +329,31 @@ class TestUUFIProvider(unittest.TestCase):
                 registry_id="ZZ-TRI-FECTA",
                 device_id="AHU-22",
                 sub_folder="pointset",
-                payload="unknown_sentinel",
+                payload={"control": {"action": "unknown_action"}},
                 wait_for_ack=True,
                 timeout_sec=2.0,
             )
         worker.join()
-        self.assertIn("Unsupported string sentinel", str(ctx.exception))
-        # Verify string sentinel was published verbatim without dict wrapping
-        self.assertEqual(self.provider.get_published_messages()[-1]["envelope"]["payload"], "unknown_sentinel")
+        self.assertIn("Unsupported UUFI control action", str(ctx.exception))
+        sent_payload = self.provider.get_published_messages()[-1]["envelope"]["payload"]
+        self.assertEqual(sent_payload["control"], {"action": "unknown_action"})
+        self.assertEqual(sent_payload["version"], "1.5.7")
 
-    def test_pubsub_unwrapped_query_and_sentinel_ack(self):
-        """Verifies PubSub unwrapped publish/receive, principal filtering, and string sentinel replies."""
+    def test_pubsub_unwrapped_query_and_control_result_ack(self):
+        """Verifies PubSub unwrapped publish/receive, principal filtering, and UufiControl result replies."""
         ps = UUFIProvider(project_spec="pubsub://tester@my-proj/udmi_uufi", auto_connect=False)
+        missing_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:01Z",
+            "control": {"result": "missing"},
+        }
 
         def _simulate_ps_reply():
             time.sleep(0.05)
             rec = ps.get_published_messages()[-1]
-            self.assertEqual(rec["data"], b"null")
+            req_data = json.loads(rec["data"].decode("utf-8"))
+            self.assertEqual(req_data["control"], {"action": "query"})
+            self.assertEqual(req_data["version"], "1.5.7")
             self.assertEqual(rec["attributes"]["subType"], "state")
             self.assertEqual(rec["attributes"]["subFolder"], "blobset")
             self.assertEqual(rec["attributes"]["principal"], "tester@")
@@ -313,7 +373,7 @@ class TestUUFIProvider(unittest.TestCase):
                 {"wrong": True},
             )
 
-            # Matching principal with string sentinel "missing"
+            # Matching principal with UufiControl result="missing"
             ps.inject_inbound_pubsub_message(
                 {
                     "subType": "state",
@@ -324,14 +384,14 @@ class TestUUFIProvider(unittest.TestCase):
                     "source": "pubsub+udmis",
                     "principal": "tester@",
                 },
-                "missing",
+                missing_reply,
             )
 
         worker = threading.Thread(target=_simulate_ps_reply)
         worker.start()
         reply = ps.query_state("ZZ-TRI-FECTA", "AHU-99", sub_folder="blobset", timeout_sec=2.0)
         worker.join()
-        self.assertEqual(reply, "missing")
+        self.assertEqual(reply, missing_reply)
 
     def test_update_system_model(self):
         """Verifies update_system_model publishes on model/system."""
@@ -416,7 +476,7 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(self.provider.handshake_status, "ACTIVE")
 
     def test_query_state_correlated_response(self):
-        """Verifies query_state publishes single-channel null-payload query on state/<subFolder>."""
+        """Verifies query_state publishes UufiControl action='query' on state/<subFolder>."""
         def _simulate_state_response():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -428,7 +488,8 @@ class TestUUFIProvider(unittest.TestCase):
                 req_env = req_rec["envelope"]
                 self.assertEqual(req_env["subType"], "state")
                 self.assertEqual(req_env["subFolder"], "blobset")
-                self.assertIsNone(req_env["payload"])
+                self.assertEqual(req_env["payload"]["control"], {"action": "query"})
+                self.assertEqual(req_env["payload"]["version"], "1.5.7")
                 tx_id = req_env["transactionId"]
                 state_reply = {
                     "subType": "state",
@@ -461,7 +522,7 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(reply["blobs"]["system"]["phase"], "applied")
 
     def test_query_system_model_correlated_response(self):
-        """Verifies query_system_model publishes single-channel null-payload query on model/system."""
+        """Verifies query_system_model publishes UufiControl action='query' on model/system."""
         def _simulate_model_response():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -473,7 +534,8 @@ class TestUUFIProvider(unittest.TestCase):
                 req_env = req_rec["envelope"]
                 self.assertEqual(req_env["subType"], "model")
                 self.assertEqual(req_env["subFolder"], "system")
-                self.assertIsNone(req_env["payload"])
+                self.assertEqual(req_env["payload"]["control"], {"action": "query"})
+                self.assertEqual(req_env["payload"]["version"], "1.5.7")
                 tx_id = req_env["transactionId"]
                 model_reply = {
                     "subType": "model",
@@ -578,8 +640,8 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertNotIn("wrong_channel", res["ack"])
         self.assertEqual(res["ack"]["points"]["temp"]["set_value"], 24.0)
 
-    def test_control_reply_with_null_level_raises_runtime_error(self):
-        """Verifies control.status with level=None fails cleanly instead of crashing _on_message."""
+    def test_control_reply_with_null_level_or_missing_status_raises_runtime_error(self):
+        """Verifies control.result='error' with level=None or omitted status fails cleanly."""
         worker_exc = []
 
         def _simulate_null_level():
@@ -600,11 +662,12 @@ class TestUUFIProvider(unittest.TestCase):
                             "version": "1.5.7",
                             "timestamp": "2026-11-24T19:00:01Z",
                             "control": {
+                                "result": "error",
                                 "status": {
                                     "message": "Null level control reply",
                                     "category": "system.config.parse",
                                     "level": None,
-                                }
+                                },
                             },
                         },
                     },
@@ -624,6 +687,44 @@ class TestUUFIProvider(unittest.TestCase):
                 timeout_sec=0.5,
             )
         worker.join()
+        self.assertEqual(worker_exc, [], f"Inbound handler raised unexpected error: {worker_exc}")
+
+        def _simulate_statusless_error():
+            try:
+                time.sleep(0.05)
+                rec = self.provider.get_published_messages()[-1]
+                self.provider.inject_inbound_message(
+                    rec["topic"],
+                    {
+                        "subType": "config",
+                        "subFolder": "pointset",
+                        "deviceRegistryId": "ZZ-TRI-FECTA",
+                        "deviceId": "AHU-22",
+                        "transactionId": rec["envelope"]["transactionId"],
+                        "source": "udmis",
+                        "principal": self.provider.principal,
+                        "payload": {
+                            "version": "1.5.7",
+                            "timestamp": "2026-11-24T19:00:01Z",
+                            "control": {"result": "error"},
+                        },
+                    },
+                )
+            except Exception as ex:
+                worker_exc.append(ex)
+
+        worker2 = threading.Thread(target=_simulate_statusless_error)
+        worker2.start()
+        with self.assertRaises(RuntimeError):
+            self.provider.publish_config(
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-22",
+                sub_folder="pointset",
+                payload={"points": {}},
+                wait_for_ack=True,
+                timeout_sec=0.5,
+            )
+        worker2.join()
         self.assertEqual(worker_exc, [], f"Inbound handler raised unexpected error: {worker_exc}")
 
     def test_inbound_null_payload_not_buffered(self):
@@ -658,7 +759,7 @@ class TestUUFIProvider(unittest.TestCase):
         )
 
     def test_subset_key_publish_delete_query_and_event_filtering(self):
-        """Verifies value-only sub_set_key writes, delete/missing sentinels, query_config, and sub_set_keys filter."""
+        """Verifies value-only sub_set_key writes, UufiControl delete/missing, query_config, and sub_set_keys filter."""
         # 1. Value-only write with wait_for_ack
         def _sim_replace_ack():
             time.sleep(0.05)
@@ -701,12 +802,20 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(res_set["sub_set_key"], "zone_temp")
         self.assertEqual(res_set["ack"], {"set_value": 22.5})
 
-        # 2. Delete sentinel -> "deleted" Ack
+        # 2. UufiControl delete action -> control.result="deleted" Ack
+        deleted_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:01Z",
+            "control": {"result": "deleted"},
+        }
+
         def _sim_delete_ack():
             time.sleep(0.05)
             rec = self.provider.get_published_messages()[-1]
             env = rec["envelope"]
-            self.assertEqual(env["payload"], "delete")
+            self.assertEqual(env["payload"]["control"], {"action": "delete"})
+            self.assertEqual(env["payload"]["version"], "1.5.7")
+            self.assertTrue(env["payload"]["timestamp"].endswith("Z"))
             self.provider.inject_inbound_message(
                 rec["topic"],
                 {
@@ -718,7 +827,7 @@ class TestUUFIProvider(unittest.TestCase):
                     "transactionId": env["transactionId"],
                     "source": "udmis",
                     "principal": self.provider.principal,
-                    "payload": "deleted",
+                    "payload": deleted_reply,
                 },
             )
 
@@ -729,20 +838,27 @@ class TestUUFIProvider(unittest.TestCase):
             device_id="AHU-1",
             sub_folder="pointset",
             sub_set_key="zone_temp",
-            payload="delete",
+            payload={"control": {"action": "delete"}},
             wait_for_ack=True,
             timeout_sec=2.0,
         )
         w2.join()
-        self.assertEqual(res_del["ack"], "deleted")
+        self.assertEqual(res_del["ack"], deleted_reply)
 
-        # 3. query_config with sub_set_key -> "missing" sentinel (and PubSub attribute check)
+        # 3. query_config with sub_set_key -> control.result="missing" (and PubSub attribute check)
         ps = UUFIProvider(project_spec="pubsub://tester@my-proj/udmi_uufi", auto_connect=False)
+        missing_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:01Z",
+            "control": {"result": "missing"},
+        }
 
         def _sim_ps_query():
             time.sleep(0.05)
             rec = ps.get_published_messages()[-1]
-            self.assertEqual(rec["data"], b"null")
+            req_data = json.loads(rec["data"].decode("utf-8"))
+            self.assertEqual(req_data["control"], {"action": "query"})
+            self.assertEqual(req_data["version"], "1.5.7")
             self.assertEqual(rec["attributes"]["subType"], "config")
             self.assertEqual(rec["attributes"]["subFolder"], "pointset")
             self.assertEqual(rec["attributes"]["subSetKey"], "zone_temp")
@@ -757,7 +873,7 @@ class TestUUFIProvider(unittest.TestCase):
                     "source": "udmis",
                     "principal": "tester@",
                 },
-                "missing",
+                missing_reply,
             )
 
         w3 = threading.Thread(target=_sim_ps_query)
@@ -770,7 +886,46 @@ class TestUUFIProvider(unittest.TestCase):
             timeout_sec=2.0,
         )
         w3.join()
-        self.assertEqual(q_res, "missing")
+        self.assertEqual(q_res, missing_reply)
+
+        # 3b. Generic terminal control.result="ok" closes waiter cleanly without error
+        ok_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:02Z",
+            "control": {"result": "ok"},
+        }
+
+        def _sim_ok_ack():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            env = rec["envelope"]
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": ok_reply,
+                },
+            )
+
+        w_ok = threading.Thread(target=_sim_ok_ack)
+        w_ok.start()
+        res_ok = self.provider.publish_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            payload={"points": {}},
+            wait_for_ack=True,
+            timeout_sec=2.0,
+        )
+        w_ok.join()
+        self.assertEqual(res_ok["status"], "ACKNOWLEDGED")
+        self.assertEqual(res_ok["ack"], ok_reply)
 
         # 4. MQTT topic fallback extracts subSetKey and poll_events filters by sub_set_keys
         self.provider.inject_inbound_message(

@@ -13,7 +13,7 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from mcp.uufi.client import UUFIClient
@@ -186,7 +186,7 @@ class GummiUUFIClient:
         registry_id: str,
         device_id: str,
         sub_folder: str,
-        payload: Union[Dict[str, Any], str],
+        payload: Dict[str, Any],
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
         sub_set_key: Optional[str] = None,
