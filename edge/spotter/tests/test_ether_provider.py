@@ -59,10 +59,19 @@ def _make_fake_proc(stdout_bytes=b"", returncode=0, pid=42424):
 class TestEtherProviderParity(unittest.TestCase):
   """Tests for nmap tempfile XML, -O OS detection, killpg, CIDR, and depths."""
 
-  def test_canonical_depth_validation_rejects_legacy_and_unknown(self):
-    """Rejects non-canonical depths without emitting a start marker."""
+  def test_canonical_depth_validation_rejects_legacy_and_unsupported(self):
+    """Rejects legacy, unknown, and unsupported depths without start marker."""
     provider = EtherFamilyProvider()
-    for bad_depth in ("ping", "ports", "services", "invalid"):
+    for bad_depth in (
+        "ping",
+        "ports",
+        "services",
+        "buckets",
+        "refs",
+        Depth.buckets,
+        Depth.refs,
+        "invalid",
+    ):
       published = []
       cfg = FamilyDiscoveryConfig(
           generation="2026-12-03T00:00:00Z",
@@ -74,7 +83,7 @@ class TestEtherProviderParity(unittest.TestCase):
       self.assertEqual(published, [])
 
   def test_validate_and_iter_targets_handles_cidr_and_rejects_ipv6(self):
-    """Validates IPv4 CIDRs, rejects IPv6 and flags, and expands lazily."""
+    """Validates IPv4 CIDRs, rejects IPv6/flags/whitespace/non-str."""
     self.assertEqual(
         list(_iter_ping_targets(_validate_targets(["10.0.0.0/30"]))),
         ["10.0.0.1", "10.0.0.2"],
@@ -84,10 +93,22 @@ class TestEtherProviderParity(unittest.TestCase):
         ["10.0.0.5"],
     )
     self.assertEqual(
-        list(_iter_ping_targets(_validate_targets(["10.0.0.9"]))),
+        list(_iter_ping_targets(_validate_targets([" 10.0.0.9 "]))),
         ["10.0.0.9"],
     )
-    for bad in ("10.0.0.0/99", "-iL", "--script=evil", "2001:db8::/64", "::1"):
+    for bad in (
+        None,
+        123,
+        "",
+        "   ",
+        "10.0.0.1 10.0.0.2",
+        "10.0.0.1\t-iL",
+        "10.0.0.0/99",
+        "-iL",
+        "--script=evil",
+        "2001:db8::/64",
+        "::1",
+    ):
       with self.assertRaises(ValueError):
         _validate_targets([bad])
 
@@ -389,19 +410,20 @@ class TestEtherProviderParity(unittest.TestCase):
     self.assertIsNone(provider._active_proc)
 
   def test_signal_process_group_uses_killpg_and_falls_back(self):
-    """_signal_process_group calls os.killpg and falls back on OSError."""
+    """_signal_process_group calls os.killpg(proc.pid) and falls back."""
     fake_proc = MagicMock()
     fake_proc.pid = 12345
-    with patch("os.getpgid", return_value=12345) as mock_pgid, patch(
-        "os.killpg"
-    ) as mock_killpg:
+    with patch("os.killpg") as mock_killpg:
       _signal_process_group(fake_proc, signal.SIGTERM)
-      mock_pgid.assert_called_once_with(12345)
       mock_killpg.assert_called_once_with(12345, signal.SIGTERM)
 
-    with patch("os.getpgid", side_effect=ProcessLookupError):
+    with patch("os.killpg", side_effect=ProcessLookupError):
       _signal_process_group(fake_proc, signal.SIGKILL)
       fake_proc.kill.assert_called_once()
+
+    with patch("os.killpg", side_effect=OSError):
+      _signal_process_group(fake_proc, signal.SIGTERM)
+      fake_proc.terminate.assert_called_once()
 
   @patch("subprocess.run")
   def test_ping_scan_expands_cidr_lazily_with_bounded_concurrency(
@@ -415,7 +437,7 @@ class TestEtherProviderParity(unittest.TestCase):
     provider = EtherFamilyProvider(ping_concurrency=2)
     cfg = FamilyDiscoveryConfig(
         generation="2026-12-03T00:00:00Z",
-        depth=Depth.buckets,
+        depth=Depth.entries,
         addrs=["10.0.0.0/30"],
     )
     published = []
@@ -437,6 +459,32 @@ class TestEtherProviderParity(unittest.TestCase):
         _counting_gen(), "2026-12-03T00:00:00Z", MagicMock()
     )
     self.assertEqual(yielded, [])
+
+  @patch("concurrent.futures.wait")
+  def test_ping_scan_cancellation_during_submission_skips_wait(
+      self, mock_wait
+  ):
+    """Cancellation mid-submission calls shutdown(wait=True) without wait()."""
+    provider = EtherFamilyProvider(ping_concurrency=1)
+
+    def _targets():
+      yield "10.0.0.1"
+      provider._cancelled.set()
+      yield "10.0.0.2"
+
+    with patch.object(provider, "_ping_target", return_value=False) as mock_p:
+      with patch(
+          "concurrent.futures.ThreadPoolExecutor.shutdown", autospec=True
+      ) as mock_shutdown:
+        provider._run_ping_scan(
+            _targets(), "2026-12-03T00:00:00Z", MagicMock()
+        )
+    mock_wait.assert_not_called()
+    mock_p.assert_called_once()
+    self.assertIn(
+        ((), {"wait": True, "cancel_futures": True}),
+        [(c.args[1:], c.kwargs) for c in mock_shutdown.call_args_list],
+    )
 
 
 if __name__ == "__main__":

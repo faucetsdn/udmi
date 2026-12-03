@@ -26,7 +26,7 @@ from udmi.schema import (
 LOGGER = logging.getLogger(__name__)
 
 _CANONICAL_ETHER_DEPTHS = frozenset(
-    {"buckets", "entries", "parts", "system", "details"}
+    {"entries", "parts", "system", "details"}
 )
 _NMAP_SERVICE_DEPTHS = frozenset({"parts", "details"})
 
@@ -34,7 +34,7 @@ _NMAP_SERVICE_DEPTHS = frozenset({"parts", "details"})
 def _signal_process_group(proc: subprocess.Popen, sig: int) -> None:
   """Sends a signal to the subprocess process group with safe fallback."""
   try:
-    os.killpg(os.getpgid(proc.pid), sig)
+    os.killpg(proc.pid, sig)
   except (ProcessLookupError, PermissionError, OSError, TypeError):
     try:
       if sig == signal.SIGKILL:
@@ -49,9 +49,15 @@ def _validate_targets(addrs: List[str]) -> List[str]:
   """Validates IPv4 target addresses/CIDRs before starting ping or nmap."""
   validated: List[str] = []
   for raw in addrs:
-    target = str(raw).strip()
-    if not target or target.startswith("-"):
-      raise ValueError(f"Invalid ether discovery target: '{raw}'")
+    if not isinstance(raw, str):
+      raise ValueError(f"Invalid ether discovery target: {raw!r}")
+    target = raw.strip()
+    if (
+        not target
+        or target.startswith("-")
+        or any(ch.isspace() for ch in target)
+    ):
+      raise ValueError(f"Invalid ether discovery target: {raw!r}")
     if "/" in target:
       try:
         net = ipaddress.ip_network(target, strict=False)
@@ -316,7 +322,7 @@ class EtherFamilyProvider(FamilyProvider):
       )
       return
 
-    if depth in ("buckets", "entries"):
+    if depth == "entries":
       self._run_ping_scan(
           _iter_ping_targets(targets),
           generation,
@@ -362,6 +368,11 @@ class EtherFamilyProvider(FamilyProvider):
     if not os.path.exists(ping_bin):
       raise RuntimeError("Ping binary not found at /usr/bin/ping or /bin/ping")
 
+    def _should_stop() -> bool:
+      return self._cancelled.is_set() or bool(
+          deadline and time.time() >= deadline
+      )
+
     target_iter = iter(targets)
     max_in_flight = max(self.ping_concurrency * 2, 1)
     with concurrent.futures.ThreadPoolExecutor(
@@ -372,15 +383,8 @@ class EtherFamilyProvider(FamilyProvider):
       exhausted = False
 
       while not exhausted or in_flight:
-        if self._cancelled.is_set() or (deadline and time.time() >= deadline):
-          LOGGER.info(
-              "Ping scan interrupted by cancellation or duration timeout."
-          )
-          executor.shutdown(wait=False, cancel_futures=True)
-          break
-
         while not exhausted and len(in_flight) < max_in_flight:
-          if self._cancelled.is_set() or (deadline and time.time() >= deadline):
+          if _should_stop():
             break
           try:
             ip = next(target_iter)
@@ -390,6 +394,13 @@ class EtherFamilyProvider(FamilyProvider):
           fut = executor.submit(self._ping_target, ip, generation, publish_func)
           in_flight.add(fut)
           future_to_ip[fut] = ip
+
+        if _should_stop():
+          LOGGER.info(
+              "Ping scan interrupted by cancellation or duration timeout."
+          )
+          executor.shutdown(wait=True, cancel_futures=True)
+          break
 
         if not in_flight:
           break
