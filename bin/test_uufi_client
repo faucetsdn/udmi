@@ -2,7 +2,7 @@
 
 # UUFI Test Client Logic
 # Performs: Handshake -> Config Update (+ Same-Channel Ack & State Reply) ->
-#           Single-Channel Null Query -> Control Error Reply -> System Model Update
+#           Single-Channel UufiControl Query -> Control Error Reply -> System Model Write Rejection
 
 CLIENT_ID="uufi-test-client"
 source "$(dirname "$0")/test_uufi_setup" "$@"

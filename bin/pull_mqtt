@@ -48,13 +48,16 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
 
         readarray -d '/' -t array <<< "${topic}/"
 
-        # Dynamically scan the array to identify key specifiers (r, d, c) in standard or UUFI formats
+        # Dynamically scan the array to identify key specifiers (uufi, r, d, c) in standard or UUFI formats
+        uufi_idx=-1
         r_idx=-1
         d_idx=-1
         c_idx=-1
         for i in "${!array[@]}"; do
             part=$(echo "${array[i]}" | xargs)
-            if [[ $part == "r" ]]; then
+            if [[ $part == "uufi" && $uufi_idx -lt 0 ]]; then
+                uufi_idx=$i
+            elif [[ $part == "r" ]]; then
                 r_idx=$i
             elif [[ $part == "d" ]]; then
                 d_idx=$i
@@ -79,7 +82,9 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
         if [[ $c_idx -ge 0 ]]; then
             subType=${array[c_idx+1]:-}
             subFolder=${array[c_idx+2]:-}
-            subSetKey=${array[c_idx+3]:-}
+            if [[ $uufi_idx -ge 0 && ( $r_idx -lt 0 || $uufi_idx -lt $r_idx ) && $c_idx -gt $uufi_idx ]]; then
+                subSetKey=${array[c_idx+3]:-}
+            fi
         else
             if [[ $d_idx -ge 0 ]]; then
                 subType=${array[d_idx+2]:-}

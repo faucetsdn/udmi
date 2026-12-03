@@ -24,6 +24,9 @@ echo '{"topic": "/r/test-registry/d/null/events/update", "payload": "{\"foo\":\"
 
 # Case 4: UUFI topic with trailing subSetKey
 echo '{"topic": "/uufi/r/test-registry/d/test-device/c/config/pointset/zone_temp", "payload": "{\"set_value\":22.5}", "tst": "2026-07-16T12:00:00Z"}'
+
+# Case 5: Non-UUFI implicit topic containing /c/ must NOT populate subSetKey
+echo '{"topic": "/r/test-registry/d/test-device/c/control/config/update", "payload": "{\"foo\":\"bar\"}", "tst": "2026-07-16T12:00:00Z"}'
 EOF
 chmod +x "$TMP_BIN/mosquitto_sub"
 
@@ -40,11 +43,13 @@ line1=$(echo "$output" | sed -n '1p')
 line2=$(echo "$output" | sed -n '2p')
 line3=$(echo "$output" | sed -n '3p')
 line4=$(echo "$output" | sed -n '4p')
+line5=$(echo "$output" | sed -n '5p')
 
 echo "Line 1: $line1"
 echo "Line 2: $line2"
 echo "Line 3: $line3"
 echo "Line 4: $line4"
+echo "Line 5: $line5"
 
 # Verify deviceId in line 1 is "test-device"
 id1=$(echo "$line1" | jq -r '.envelope.deviceId')
@@ -73,13 +78,14 @@ else
     exit 1
 fi
 
-# Verify subSetKey in line 4 is "zone_temp" and omitted in line 1
+# Verify subSetKey in line 4 is "zone_temp" and omitted in line 1 and non-UUFI line 5
 sub1=$(echo "$line1" | jq -r '.envelope | has("subSetKey")')
 sub4=$(echo "$line4" | jq -r '.envelope.subSetKey')
-if [[ $sub1 == "false" && $sub4 == "zone_temp" ]]; then
-    echo "PASS: Line 4 subSetKey is 'zone_temp' and omitted when absent"
+sub5=$(echo "$line5" | jq -r '.envelope | has("subSetKey")')
+if [[ $sub1 == "false" && $sub4 == "zone_temp" && $sub5 == "false" ]]; then
+    echo "PASS: Line 4 subSetKey is 'zone_temp' and omitted on non-UUFI / absent topics"
 else
-    echo "FAIL: Unexpected subSetKey extraction (line1 has=$sub1, line4=$sub4)"
+    echo "FAIL: Unexpected subSetKey extraction (line1 has=$sub1, line4=$sub4, line5 has=$sub5)"
     exit 1
 fi
 

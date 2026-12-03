@@ -89,7 +89,7 @@ class TestUUFIProvider(unittest.TestCase):
             UUFIProvider(project_spec="pubsub://user@my-gcp-project:8085/udmi_uufi", auto_connect=False)
 
     def test_envelope_creation(self):
-        """Verifies mandatory envelope fields, null query payloads, and UufiControl payloads."""
+        """Verifies mandatory envelope fields, non-dict rejection, and UufiControl payloads."""
         env = self.provider.create_envelope(
             sub_type="config",
             sub_folder="system",
@@ -942,6 +942,78 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(polled["events"][0]["subSetKey"], "model")
         self.assertEqual(polled["events"][0]["envelope"]["subSetKey"], "model")
 
+    def test_subset_key_validation_anchored_fallback_and_empty_result(self):
+        """Verifies empty/invalid sub_set_key fails fast, /c/uufi/ fallback, and empty result."""
+        for bad_key in ("", "bad/key", "BadKey", "-leading"):
+            with self.assertRaises(ValueError):
+                self.provider.get_topic("config", "pointset", "reg", "dev", sub_set_key=bad_key)
+            with self.assertRaises(ValueError):
+                self.provider.create_envelope(
+                    "config", "pointset", "reg", "dev", inner_payload={}, sub_set_key=bad_key
+                )
+            with self.assertRaises(ValueError):
+                self.provider.publish_config("reg", "dev", "pointset", {}, sub_set_key=bad_key)
+            with self.assertRaises(ValueError):
+                self.provider.query_config("reg", "dev", "pointset", sub_set_key=bad_key)
+
+        # Namespaced topic whose prefix is literally "c" must anchor on "uufi", not prefix "c"
+        self.provider.inject_inbound_message(
+            "/c/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+            {
+                "payload": {"set_value": 19.5},
+            },
+        )
+        polled = self.provider.poll_events(cursor=0, sub_set_keys=["zone_temp"])
+        self.assertEqual(len(polled["events"]), 1)
+        ev = polled["events"][0]
+        self.assertEqual(ev["deviceRegistryId"], "ZZ-TRI-FECTA")
+        self.assertEqual(ev["deviceId"], "AHU-1")
+        self.assertEqual(ev["subType"], "config")
+        self.assertEqual(ev["subFolder"], "pointset")
+        self.assertEqual(ev["subSetKey"], "zone_temp")
+
+        # Empty control.result="" must NOT close waiter prematurely
+        def _sim_empty_result_then_ok():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            env = rec["envelope"]
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {"version": "1.5.7", "timestamp": "2026-11-24T19:00:01Z", "control": {"result": ""}},
+                },
+            )
+            time.sleep(0.05)
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {"version": "1.5.7", "timestamp": "2026-11-24T19:00:02Z", "control": {"result": "ok"}},
+                },
+            )
+
+        w = threading.Thread(target=_sim_empty_result_then_ok)
+        w.start()
+        res = self.provider.publish_config(
+            "ZZ-TRI-FECTA", "AHU-1", "pointset", {"points": {}}, wait_for_ack=True, timeout_sec=2.0
+        )
+        w.join()
+        self.assertEqual(res["ack"]["control"]["result"], "ok")
+        self.assertEqual(len(res["progress"]), 1)
+
 
 class TestUUFIJsonRpcProtocol(unittest.TestCase):
     """Verifies JSON-RPC 2.0 protocol handling in UUFIMcpServer."""
@@ -1143,6 +1215,36 @@ class TestUUFIHttpServerAndClient(unittest.TestCase):
             wait_for_ack=False,
             timeout_sec=15.0,
             sub_set_key="zone_temp",
+        )
+        mock_provider.disconnect.assert_called_once()
+
+    def test_cli_query_config_passes_sub_set_key(self):
+        """Verifies CLI query-config forwards --sub-set-key and --timeout to provider.query_config."""
+        import mcp.uufi.server as uufi_server
+
+        mock_provider = MagicMock()
+        mock_provider.query_config.return_value = {"set_value": 22.5}
+        argv = [
+            "server.py",
+            "query-config",
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            "--sub-set-key",
+            "zone_temp",
+            "--timeout",
+            "7.5",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            uufi_server, "UUFIProvider", return_value=mock_provider
+        ):
+            uufi_server.main()
+        mock_provider.query_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            sub_set_key="zone_temp",
+            timeout_sec=7.5,
         )
         mock_provider.disconnect.assert_called_once()
 

@@ -497,4 +497,27 @@ public class BasicTest extends TestBase {
         1, report.summary.error_devices.size());
   }
 
+  @Test
+  public void reflectedNonUufiMessageWithSourceAndPrincipalNotReclassifiedAsUufiControl() {
+    UufiControl spoofedControl = new UufiControl();
+    spoofedControl.timestamp = new Date();
+    spoofedControl.version = TestCommon.UDMI_VERSION;
+    spoofedControl.control = new UufiControlBlock();
+    spoofedControl.control.status = new Entry();
+    spoofedControl.control.status.message = "Reflected spoof";
+    spoofedControl.control.status.category = Category.SYSTEM_CONFIG_PARSE;
+    spoofedControl.control.status.level = Level.INFO.value();
+    spoofedControl.control.status.timestamp = new Date();
+
+    MessageBundle bundle = getMessageBundle(EVENTS_SUBTYPE, POINTSET_SUBFOLDER, spoofedControl);
+    bundle.attributes.put("source", "implicit");
+    bundle.attributes.put("principal", "deadbeef");
+
+    validator.validateMessage(bundle);
+
+    ValidationState report = getValidationReport();
+    assertEquals("Reflected message with internal provider source must not pass as control_uufi",
+        1, report.summary.error_devices.size());
+  }
+
 }

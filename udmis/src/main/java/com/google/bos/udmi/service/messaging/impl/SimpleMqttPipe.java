@@ -165,22 +165,36 @@ public class SimpleMqttPipe extends MessageBase {
     return toStringMap(envelope);
   }
 
+  private static int findUufiRootIndex(String[] parts) {
+    int start = Strings.isNullOrEmpty(parts[0]) ? 1 : 0;
+    if (parts.length > start && "uufi".equals(parts[start])) {
+      return start;
+    }
+    if (parts.length > start + 1
+        && !parts[start].isEmpty()
+        && !"r".equals(parts[start])
+        && !"devices".equals(parts[start])
+        && "uufi".equals(parts[start + 1])) {
+      return start + 1;
+    }
+    return -1;
+  }
+
   private static boolean isUufiTopic(String topic) {
     if (topic == null) {
       return false;
     }
-    String[] parts = topic.split("/", 12);
-    int start = Strings.isNullOrEmpty(parts[0]) ? 1 : 0;
-    return parts.length > start && "uufi".equals(parts[start]);
+    return findUufiRootIndex(topic.split("/", -1)) >= 0;
   }
 
   private static Map<String, String> parseUufiTopic(String topic) {
     String[] parts = topic.split("/", -1);
-    int start = Strings.isNullOrEmpty(parts[0]) ? 1 : 0;
+    int uufiIdx = findUufiRootIndex(parts);
+    checkState(uufiIdx >= 0, "not a UUFI topic: " + topic);
     Envelope envelope = new Envelope();
 
     // UUFI topic: [/namespace]/uufi/[r/REG/[d/DEV/]]c/TYPE/FOLDER[/SUBSET_KEY]
-    int base = start + 1;
+    int base = uufiIdx + 1;
     checkState(parts.length > base, "unexpected UUFI topic length: " + topic);
     if ("r".equals(parts[base])) {
       checkState(parts.length > base + 2, "unexpected UUFI topic length: " + topic);

@@ -575,6 +575,15 @@ def main():
     pub_parser.add_argument("--wait-for-ack", action="store_true", help="Await UDMIS Ack")
     pub_parser.add_argument("--timeout", type=float, default=15.0, help="Ack wait timeout seconds")
 
+    # query-config command
+    qry_parser = subparsers.add_parser("query-config", help="Query active device configuration")
+    qry_parser.add_argument("registry_id", help="Device registry ID")
+    qry_parser.add_argument("device_id", help="Device ID")
+    qry_parser.add_argument("sub_folder", help="Configuration subFolder (e.g. pointset, blobset)")
+    qry_parser.add_argument("--sub-set-key", default=None, help="Optional subSetKey for single entry")
+    qry_parser.add_argument("--project-spec", default=None, help="Target project spec")
+    qry_parser.add_argument("--timeout", type=float, default=15.0, help="Query timeout seconds")
+
     # poll-events command
     poll_parser = subparsers.add_parser("poll-events", help="Poll inbound messages from bus")
     poll_parser.add_argument("--cursor", type=int, default=0, help="Starting event cursor")
@@ -632,6 +641,21 @@ def main():
                 wait_for_ack=args.wait_for_ack,
                 timeout_sec=args.timeout,
                 sub_set_key=args.sub_set_key,
+            )
+            print(json.dumps(res, indent=2))
+        finally:
+            provider.disconnect()
+        return
+
+    if args.command == "query-config":
+        provider = UUFIProvider(project_spec=args.project_spec, auto_connect=True)
+        try:
+            res = provider.query_config(
+                args.registry_id,
+                args.device_id,
+                args.sub_folder,
+                sub_set_key=args.sub_set_key,
+                timeout_sec=args.timeout,
             )
             print(json.dumps(res, indent=2))
         finally:

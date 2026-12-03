@@ -7,6 +7,7 @@ import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.GeneralUtils.deepCopy;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
+import static com.google.udmi.util.GeneralUtils.isNotEmpty;
 import static com.google.udmi.util.GeneralUtils.requireNull;
 import static com.google.udmi.util.JsonUtil.convertToStrict;
 import static com.google.udmi.util.JsonUtil.stringify;
@@ -222,9 +223,15 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
     }
     boolean isException = message instanceof Exception;
     boolean isRawString = message instanceof RawString;
+    boolean isPartialDeviceConfig = envelope.subType == SubType.CONFIG
+        && isNotEmpty(envelope.deviceId) && isNotEmpty(envelope.subSetKey);
+    boolean isUufiControl = message instanceof UufiControl
+        || (message instanceof Map<?, ?> map && map.containsKey("control"));
+    boolean preserveRawMap = isPartialDeviceConfig || isUufiControl;
     Class<?> handlerType = isException ? EXCEPTION_CLASS
         : isRawString ? RawString.class
-            : getMessageClassFor(envelope, true);
+            : preserveRawMap ? DEFAULT_CLASS
+                : getMessageClassFor(envelope, true);
     try {
       handlers.computeIfAbsent(handlerType, key -> {
         notice("Defaulting messages of type/folder " + key.getName());
@@ -232,7 +239,8 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
       });
       Object messageObject = isException ? message :
           isRawString ? ((RawString) message).rawString
-              : convertStrictOrObject(handlerType, message);
+              : preserveRawMap ? toMap(message)
+                  : convertStrictOrObject(handlerType, message);
       if (messageObject instanceof Map) {
         handlerType = Object.class;
       }

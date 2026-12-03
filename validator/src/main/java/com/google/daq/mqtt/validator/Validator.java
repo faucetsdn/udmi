@@ -155,6 +155,11 @@ public class Validator {
   private static final Set<SubType> LAST_SEEN_SUBTYPES = ImmutableSet.of(
       SubType.EVENTS,
       SubType.STATE);
+  private static final Set<String> NON_UUFI_SOURCES = ImmutableSet.<String>builder()
+      .addAll(Arrays.stream(IotProvider.values()).map(IotProvider::value).toList())
+      .add("control")
+      .add("reflect")
+      .build();
 
   private static final long DEFAULT_INTERVAL_SEC = 60;
   private static final long REPORTS_PER_SEC = 10;
@@ -943,7 +948,9 @@ public class Validator {
     return "uufi".equals(attributes.get("gatewayId"))
         || "udmis".equals(source)
         || "pubsub+udmis".equals(source)
-        || (!Strings.isNullOrEmpty(source) && !Strings.isNullOrEmpty(attributes.get("principal")));
+        || (!Strings.isNullOrEmpty(source)
+            && !NON_UUFI_SOURCES.contains(source)
+            && !Strings.isNullOrEmpty(attributes.get("principal")));
   }
 
   private boolean shouldProcessMessage(Map<String, String> attributes, Object msgObject) {

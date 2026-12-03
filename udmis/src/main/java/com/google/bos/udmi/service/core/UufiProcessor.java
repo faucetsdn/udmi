@@ -7,6 +7,7 @@ import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
 import static com.google.udmi.util.GeneralUtils.getSubMapNull;
 import static com.google.udmi.util.GeneralUtils.isNotEmpty;
 import static com.google.udmi.util.JsonUtil.convertTo;
+import static com.google.udmi.util.JsonUtil.convertToStrict;
 import static com.google.udmi.util.JsonUtil.fromString;
 import static com.google.udmi.util.JsonUtil.isoConvert;
 import static com.google.udmi.util.JsonUtil.toMap;
@@ -56,6 +57,10 @@ public class UufiProcessor extends ProcessorBase {
   private static final String UDMIS_SOURCE = "udmis";
   private static final String PUBSUB_UDMIS_SOURCE =
       PubSubPipe.PUBSUB_SOURCE + Common.SOURCE_SEPARATOR + UDMIS_SOURCE;
+  private static final String CONTROL_KEY = "control";
+  private static final String CONTROL_ACTION_KEY = "action";
+  private static final String CONTROL_RESULT_KEY = "result";
+  private static final String CONTROL_STATUS_KEY = "status";
 
   private boolean pubSubProtocol;
 
@@ -97,6 +102,42 @@ public class UufiProcessor extends ProcessorBase {
     return !controlMap.containsKey(CONTROL_ACTION_KEY)
         && (controlMap.containsKey(CONTROL_STATUS_KEY)
             || controlMap.containsKey(CONTROL_RESULT_KEY));
+  }
+
+  private static Action extractControlAction(Map<?, ?> payloadMap) {
+    if (!(payloadMap.get(Common.VERSION_KEY) instanceof String versionStr)
+        || versionStr.isEmpty()
+        || !(payloadMap.get(Common.TIMESTAMP_KEY) instanceof String timestampStr)
+        || timestampStr.isEmpty()) {
+      throw new IllegalArgumentException(
+          "UUFI control payload requires string version and RFC 3339 timestamp");
+    }
+    final UufiControl parsed;
+    try {
+      parsed = convertToStrict(UufiControl.class, payloadMap);
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Invalid UUFI control payload: " + Common.getExceptionMessage(e), e);
+    }
+    if (parsed == null || parsed.timestamp == null) {
+      throw new IllegalArgumentException("UUFI control payload requires valid timestamp");
+    }
+    if (parsed.control == null || parsed.control.action == null) {
+      throw new IllegalArgumentException("UUFI control action request requires control.action");
+    }
+    if (parsed.control.result != null || parsed.control.status != null) {
+      throw new IllegalArgumentException(
+          "UUFI control action cannot be combined with result or status");
+    }
+    return parsed.control.action;
+  }
+
+  private static void requireDeviceCoordinates(Envelope envelope, String operation) {
+    if (Strings.isNullOrEmpty(envelope.deviceRegistryId)
+        || Strings.isNullOrEmpty(envelope.deviceId)) {
+      throw new IllegalArgumentException(
+          "Missing required deviceRegistryId/deviceId for UUFI " + operation);
+    }
   }
 
   private static void validateEnvelopeSubSetKey(String subSetKey) {
@@ -160,12 +201,23 @@ public class UufiProcessor extends ProcessorBase {
           Common.getExceptionMessage(bundleException));
       return;
     }
+    String source = attrs.get(Common.SOURCE_KEY);
+    if (isSystemSource(source)) {
+      debug("Dropping UUFI BundleException from system source %s", source);
+      return;
+    }
     final String principal = attrs.get("principal");
     final String transactionId = attrs.get(Common.TRANSACTION_KEY);
     Envelope reqEnv = new Envelope();
     reqEnv.subType = catchToNull(() -> SubType.fromValue(attrs.get(Common.SUBTYPE_PROPERTY_KEY)));
     reqEnv.subFolder = catchToNull(
         () -> SubFolder.fromValue(attrs.get(Common.SUBFOLDER_PROPERTY_KEY)));
+    if (isExcludedErrorChannel(reqEnv)
+        || (reqEnv.subType == SubType.CONFIG && reqEnv.subFolder == SubFolder.UDMI)) {
+      debug("Dropping UUFI BundleException on excluded/handshake channel %s/%s",
+          reqEnv.subType, reqEnv.subFolder);
+      return;
+    }
     reqEnv.deviceRegistryId = attrs.get(Common.REGISTRY_ID_PROPERTY_KEY);
     reqEnv.deviceId = attrs.get(Common.DEVICE_ID_KEY);
     reqEnv.deviceGuid = attrs.get(Common.DEVICE_GUID_KEY);
@@ -467,22 +519,17 @@ public class UufiProcessor extends ProcessorBase {
           "UUFI model writes are not supported; use registrar/reflector for model updates");
     }
 
+    if (innerEnvelope.subType == SubType.STATE) {
+      throw new IllegalArgumentException("UUFI state writes are not supported");
+    }
+
     if (innerEnvelope.subType == SubType.CONFIG) {
-      if (Strings.isNullOrEmpty(innerEnvelope.deviceRegistryId)
-          || Strings.isNullOrEmpty(innerEnvelope.deviceId)) {
-        throw new IllegalArgumentException(
-            "Missing required deviceRegistryId/deviceId for UUFI config write");
-      }
+      requireDeviceCoordinates(innerEnvelope, "config write");
       String configUpdate = processConfigChange(innerEnvelope, payloadMap, null);
       if (configUpdate == null) {
         throw new IllegalStateException("UUFI config update failed or produced no result");
       }
-      Envelope busEnvelope = deepCopy(innerEnvelope);
-      busEnvelope.subFolder = null;
-      busEnvelope.subSetKey = null;
-      Map<String, Object> fullConfig = toMap(configUpdate);
-      publish(busEnvelope, fullConfig);
-
+      Map<String, Object> fullConfig = publishMergedConfig(innerEnvelope, configUpdate);
       Object ackPayload = isNotEmpty(innerEnvelope.subSetKey)
           ? extractSubSetEntryPayload(fullConfig, innerEnvelope.subFolder, innerEnvelope.subSetKey)
           : extractSubBlockPayload(fullConfig, innerEnvelope.subFolder);
@@ -490,7 +537,22 @@ public class UufiProcessor extends ProcessorBase {
       return;
     }
 
+    if (isNotEmpty(innerEnvelope.subSetKey)) {
+      throw new IllegalArgumentException(
+          "subSetKey writes are only supported for subType 'config', got: "
+              + innerEnvelope.subType);
+    }
+
     publish(innerEnvelope, payloadMap);
+  }
+
+  private Map<String, Object> publishMergedConfig(Envelope innerEnvelope, String configUpdate) {
+    Envelope busEnvelope = deepCopy(innerEnvelope);
+    busEnvelope.subFolder = null;
+    busEnvelope.subSetKey = null;
+    Map<String, Object> fullConfig = toMap(configUpdate);
+    publish(busEnvelope, fullConfig);
+    return fullConfig;
   }
 
   private void handleControlRequest(Envelope innerEnvelope, Map<?, ?> payloadMap,
@@ -501,19 +563,11 @@ public class UufiProcessor extends ProcessorBase {
       return;
     }
     if (action == Action.DELETE
-        && innerEnvelope.subType == SubType.CONFIG && innerEnvelope.subSetKey != null) {
-      if (Strings.isNullOrEmpty(innerEnvelope.deviceRegistryId)
-          || Strings.isNullOrEmpty(innerEnvelope.deviceId)) {
-        throw new IllegalArgumentException(
-            "Missing required deviceRegistryId/deviceId for UUFI config write");
-      }
-      validateSubSetConfigRequest(innerEnvelope.subFolder, innerEnvelope.subSetKey);
-      String configUpdate = processConfigChange(innerEnvelope, payloadMap, null);
+        && innerEnvelope.subType == SubType.CONFIG && isNotEmpty(innerEnvelope.subSetKey)) {
+      requireDeviceCoordinates(innerEnvelope, "config write");
+      String configUpdate = deleteSubSetConfig(innerEnvelope);
       if (configUpdate != null) {
-        Envelope busEnvelope = deepCopy(innerEnvelope);
-        busEnvelope.subFolder = null;
-        busEnvelope.subSetKey = null;
-        publish(busEnvelope, toMap(configUpdate));
+        publishMergedConfig(innerEnvelope, configUpdate);
         sendUufiSuccessReply(innerEnvelope, reqPrincipal, reqTxnId,
             makeControlResult(Result.DELETED));
       } else {
@@ -530,12 +584,9 @@ public class UufiProcessor extends ProcessorBase {
   }
 
   private void handleUufiQuery(Envelope requestEnvelope, String reqPrincipal, String reqTxnId) {
+    requireDeviceCoordinates(requestEnvelope, "query");
     String registryId = requestEnvelope.deviceRegistryId;
     String deviceId = requestEnvelope.deviceId;
-    if (Strings.isNullOrEmpty(registryId) || Strings.isNullOrEmpty(deviceId)) {
-      throw new IllegalArgumentException(
-          "Missing required deviceRegistryId/deviceId for UUFI query");
-    }
     if (isNotEmpty(requestEnvelope.subSetKey) && requestEnvelope.subType != SubType.CONFIG) {
       throw new IllegalArgumentException(
           "subSetKey queries are only supported for subType 'config', got: "

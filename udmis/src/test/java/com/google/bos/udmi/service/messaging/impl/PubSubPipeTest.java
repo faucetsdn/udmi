@@ -162,6 +162,17 @@ public class PubSubPipeTest extends MessagePipeTestBase {
           "UUFI error bundle must preserve originating subFolder for control error reply");
       assertNull(pipe.poll(), "UUFI error path must not emit a duplicate RawString bundle");
 
+      // 3b. Null message string on UUFI pipe still sets non-null payload for BundleException
+      pipe.receiveMessage(new java.util.HashMap<>(java.util.Map.of(
+          "subType", "config",
+          "subFolder", "pointset",
+          "source", "client-a",
+          "principal", "client-a@")), (String) null);
+      Bundle polledNullStr = pipe.poll();
+      assertNotNull(polledNullStr.message, "Null messageString must produce an error bundle");
+      assertEquals("", polledNullStr.payload,
+          "receiveException must normalize null messageString to empty string");
+
       // 4. Non-UUFI pipe preserves raw empty JSON string as message
       EndpointConfiguration targetConfig = new EndpointConfiguration();
       targetConfig.name = "target";

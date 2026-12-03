@@ -339,7 +339,7 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
       Exception e, SubFolder forceFolder) {
     Bundle bundle = new Bundle();
     bundle.message = friendlyStackTrace(e);
-    bundle.payload = messageString;
+    bundle.payload = Strings.nullToEmpty(messageString);
     HashMap<String, String> mutableMap = new HashMap<>(attributesMap);
     bundle.attributesMap = mutableMap;
     ifNotNullThen(forceFolder, folder -> mutableMap.put(SUBFOLDER_PROPERTY_KEY, folder.value()));

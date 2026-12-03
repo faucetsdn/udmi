@@ -2292,6 +2292,199 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertEquals(Level.ERROR.value(), badKeyCtrl.control.status.level);
   }
 
+  /**
+   * Test that an empty value-only point entry ({}) on PubSub subSetKey config/pointset is not
+   * coerced into PointsetConfig (which would inject sample_rate_sec=300).
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void subSetKeyPubSubEmptyPointEntryPreservedWithoutSampleRateTest() {
+    terminateAndWait();
+    UdmiServicePod.resetForTest();
+    super.resetAfter();
+
+    final String psRecv = "ps_empty_pt_in";
+    final String psSend = "ps_empty_pt_target";
+    final String sideQueue = "ps_empty_pt_out";
+
+    EndpointConfiguration config = new EndpointConfiguration();
+    config.name = "uufi";
+    config.protocol = Protocol.LOCAL;
+    config.hostname = TEST_NAMESPACE;
+    config.recv_id = psRecv;
+    config.send_id = psSend;
+    config.side_id = sideQueue;
+
+    UufiProcessor psProcessor = new UufiProcessor(config);
+    psProcessor.setPubSubProtocolForTest(true);
+    UdmiServicePod.putComponent(ProcessorBase.IOT_ACCESS_COMPONENT, () -> provider);
+    psProcessor.activate();
+
+    EndpointConfiguration inPeerConfig = new EndpointConfiguration();
+    inPeerConfig.protocol = Protocol.LOCAL;
+    inPeerConfig.hostname = TEST_NAMESPACE;
+    inPeerConfig.send_id = psRecv;
+    final MessageDispatcherImpl inPeer = new MessageDispatcherImpl(inPeerConfig);
+
+    EndpointConfiguration sidePeerConfig = new EndpointConfiguration();
+    sidePeerConfig.protocol = Protocol.LOCAL;
+    sidePeerConfig.hostname = TEST_NAMESPACE;
+    sidePeerConfig.recv_id = sideQueue;
+    MessageDispatcherImpl sidePeer = new MessageDispatcherImpl(sidePeerConfig);
+    List<Entry<Envelope, Object>> sideMessages =
+        Collections.synchronizedList(new ArrayList<>());
+    sidePeer.registerHandler(Object.class, msg -> {
+      Envelope env = sidePeer.getContinuation(msg).getEnvelope();
+      sideMessages.add(new SimpleEntry<>(env, msg));
+    });
+    sidePeer.activate();
+
+    final String[] storedConfig = {
+        stringify(Map.of("version", TEST_VERSION, "pointset", Map.of("points", Map.of())))
+    };
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      synchronized (storedConfig) {
+        Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+        String updated = munger.apply(new SimpleEntry<>(1L, storedConfig[0]));
+        if (updated != null) {
+          storedConfig[0] = updated;
+        }
+        return updated;
+      }
+    });
+
+    Envelope emptyPtEnv = new Envelope();
+    emptyPtEnv.subType = SubType.CONFIG;
+    emptyPtEnv.subFolder = SubFolder.POINTSET;
+    emptyPtEnv.deviceRegistryId = "reg-1";
+    emptyPtEnv.deviceId = "dev-1";
+    emptyPtEnv.subSetKey = "zone_temp";
+    emptyPtEnv.source = "pubsub+app";
+    emptyPtEnv.principal = "app@";
+    emptyPtEnv.transactionId = "UUFI:ps-empty-pt";
+    inPeer.publish(new Bundle(emptyPtEnv, Map.of()));
+
+    ((MessageDispatcherImpl) psProcessor.getDispatcher()).terminate();
+    ((MessageDispatcherImpl) psProcessor.getDispatcher()).awaitShutdown();
+    sidePeer.terminate();
+    sidePeer.awaitShutdown();
+    psProcessor.shutdown();
+
+    Map<String, Object> persistedPoints = (Map<String, Object>)
+        ((Map<String, Object>) toMap(storedConfig[0]).get("pointset")).get("points");
+    assertEquals(Map.of(), persistedPoints.get("zone_temp"),
+        "Empty point entry on PubSub must not gain PointsetConfig defaults like sample_rate_sec");
+
+    assertEquals(1, sideMessages.size(), "Expected 1 PubSub Ack");
+    assertEquals(Map.of(), toMap(sideMessages.get(0).getValue()),
+        "PubSub Ack for empty point entry must be empty object {}");
+  }
+
+  /**
+   * Test that BundleExceptions from system sources or excluded channels are dropped without reply,
+   * that UufiControl requests missing required version/timestamp fail fast, and that client writes
+   * to STATE or non-CONFIG subSetKey channels are rejected with control.result='error'.
+   */
+  @Test
+  public void controlSchemaRequiredFieldsStateWritesAndBundleExceptionLoopbackGuardTest() {
+    Envelope transport = new Envelope();
+    transport.source = "app-1";
+    transport.gatewayId = "uufi";
+    transport.deviceRegistryId = "reg-1";
+    transport.deviceId = "dev-1";
+    transport.subType = SubType.CONFIG;
+    transport.subFolder = SubFolder.POINTSET;
+
+    // 1. UufiControl missing version/timestamp
+    Map<String, Object> missingMeta = new HashMap<>();
+    missingMeta.put("subType", "config");
+    missingMeta.put("subFolder", "pointset");
+    missingMeta.put("deviceRegistryId", "reg-1");
+    missingMeta.put("deviceId", "dev-1");
+    missingMeta.put("principal", TEST_PRINCIPAL);
+    missingMeta.put("transactionId", "UUFI:missing-meta");
+    missingMeta.put("payload", Map.of("control", Map.of("action", "query")));
+
+    // 2. UufiControl with malformed timestamp
+    Map<String, Object> badTimestamp = new HashMap<>(missingMeta);
+    badTimestamp.put("transactionId", "UUFI:bad-ts");
+    badTimestamp.put("payload", Map.of(
+        "version", TEST_VERSION,
+        "timestamp", "not-a-date",
+        "control", Map.of("action", "query")));
+
+    // 3. Client STATE write rejected
+    Envelope stateTransport = new Envelope();
+    stateTransport.source = "app-1";
+    stateTransport.gatewayId = "uufi";
+    stateTransport.deviceRegistryId = "reg-1";
+    stateTransport.deviceId = "dev-1";
+    stateTransport.subType = SubType.STATE;
+    stateTransport.subFolder = SubFolder.POINTSET;
+
+    Map<String, Object> stateWrite = new HashMap<>(missingMeta);
+    stateWrite.put("subType", "state");
+    stateWrite.put("transactionId", "UUFI:state-write");
+    stateWrite.put("payload", Map.of("version", TEST_VERSION, "points", Map.of()));
+
+    // 4. Client EVENTS write with subSetKey rejected
+    Envelope eventSubTransport = new Envelope();
+    eventSubTransport.source = "app-1";
+    eventSubTransport.gatewayId = "uufi";
+    eventSubTransport.deviceRegistryId = "reg-1";
+    eventSubTransport.deviceId = "dev-1";
+    eventSubTransport.subType = SubType.EVENTS;
+    eventSubTransport.subFolder = SubFolder.POINTSET;
+    eventSubTransport.subSetKey = "zone_temp";
+
+    Map<String, Object> eventSubWrite = new HashMap<>(missingMeta);
+    eventSubWrite.put("subType", "events");
+    eventSubWrite.put("subSetKey", "zone_temp");
+    eventSubWrite.put("transactionId", "UUFI:event-sub-write");
+    eventSubWrite.put("payload", Map.of("set_value", 1));
+
+    // 5. System-source BundleException must drop silently (no loopback error reply)
+    Bundle sysLoopbackErr = new Bundle();
+    sysLoopbackErr.message = "UUFI payload must be a JSON object";
+    sysLoopbackErr.payload = "null";
+    sysLoopbackErr.attributesMap = new HashMap<>(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "source", "pubsub+udmis",
+        "principal", TEST_PRINCIPAL,
+        "transactionId", "UUFI:sys-loop-err"));
+
+    // 6. Excluded error-channel BundleException must drop silently
+    Bundle errChanBundle = new Bundle();
+    errChanBundle.message = "UUFI payload must be a JSON object";
+    errChanBundle.payload = "null";
+    errChanBundle.attributesMap = new HashMap<>(Map.of(
+        "subType", "events",
+        "subFolder", "error",
+        "source", "app-1",
+        "principal", TEST_PRINCIPAL,
+        "transactionId", "UUFI:err-chan-bundle"));
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(new Bundle(transport, missingMeta));
+      getReverseDispatcher().publish(new Bundle(transport, badTimestamp));
+      getReverseDispatcher().publish(new Bundle(stateTransport, stateWrite));
+      getReverseDispatcher().publish(new Bundle(eventSubTransport, eventSubWrite));
+      getReverseDispatcher().publish(sysLoopbackErr);
+      getReverseDispatcher().publish(errChanBundle);
+    });
+
+    assertEquals(4, captured.size(),
+        "Expected exactly 4 control error replies (loopback & error-channel bundles dropped)");
+    for (Object item : captured) {
+      Map<String, Object> wrapper = toMap(item);
+      UufiControl ctrl = convertTo(UufiControl.class, wrapper.get("payload"));
+      assertNotNull(ctrl.control);
+      assertEquals(Result.ERROR, ctrl.control.result);
+      assertEquals(Level.ERROR.value(), ctrl.control.status.level);
+    }
+  }
+
   private UufiProcessor getProcessor() {
     return (UufiProcessor) UdmiServicePod.getComponent(UufiProcessor.class);
   }

@@ -9,6 +9,7 @@ from collections import deque
 from datetime import datetime, timezone
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -30,6 +31,7 @@ from udmi.common.site_model import find_ca_file, find_cert_file
 SYSTEM_SOURCES = ("udmis", "pubsub+udmis")
 DEFAULT_PUBSUB_TOPIC = "udmi_uufi"
 DEFAULT_UDMI_VERSION = "1.5.7"
+SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 
 
 class UUFIProvider:
@@ -151,6 +153,43 @@ class UUFIProvider:
     # Topic & Envelope Helpers (uufi.md §2.2, §4, §8.4)
     # --------------------------------------------------------------------------
 
+    @staticmethod
+    def _validate_sub_set_key(sub_set_key: Optional[str]) -> Optional[str]:
+        """Validates optional subSetKey against schema/envelope.json pattern, failing fast."""
+        if sub_set_key is None:
+            return None
+        if not isinstance(sub_set_key, str) or not SUBSET_KEY_PATTERN.match(sub_set_key):
+            raise ValueError(f"Invalid sub_set_key: {sub_set_key!r}")
+        return sub_set_key
+
+    @staticmethod
+    def _parse_uufi_topic_segments(
+        topic: str,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Structurally extracts (reg_id, dev_id, sub_type, sub_folder, sub_set_key) after 'uufi'."""
+        parts = [p for p in topic.strip("/").split("/") if p]
+        if len(parts) >= 1 and parts[0] == "uufi":
+            base = 1
+        elif len(parts) >= 2 and parts[0] not in ("r", "devices") and parts[1] == "uufi":
+            base = 2
+        else:
+            return None, None, None, None, None
+
+        reg_id: Optional[str] = None
+        dev_id: Optional[str] = None
+        if base + 1 < len(parts) and parts[base] == "r":
+            reg_id = parts[base + 1]
+            base += 2
+            if base + 1 < len(parts) and parts[base] == "d":
+                dev_id = parts[base + 1]
+                base += 2
+        if base + 2 < len(parts) and parts[base] == "c":
+            sub_type = parts[base + 1]
+            sub_folder = parts[base + 2]
+            sub_set_key = parts[base + 3] if base + 3 < len(parts) else None
+            return reg_id, dev_id, sub_type, sub_folder, sub_set_key
+        return reg_id, dev_id, None, None, None
+
     def get_topic(
         self,
         sub_type: str,
@@ -160,6 +199,7 @@ class UUFIProvider:
         sub_set_key: Optional[str] = None,
     ) -> str:
         """Constructs a rigidly structured, leading-slash UUFI topic path."""
+        sub_set_key = self._validate_sub_set_key(sub_set_key)
         prefix_seg = f"/{self.prefix}" if self.prefix else ""
         suffix = f"/{sub_set_key}" if sub_set_key else ""
         if registry_id and device_id:
@@ -187,6 +227,7 @@ class UUFIProvider:
         """
         if not isinstance(inner_payload, dict):
             raise TypeError("UUFI payload must be a dict")
+        sub_set_key = self._validate_sub_set_key(sub_set_key)
 
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         tx_id = transaction_id or f"UUFI:{uuid.uuid4().hex[:12]}"
@@ -466,17 +507,13 @@ class UUFIProvider:
         sub_set_key = envelope.get("subSetKey")
 
         if not sub_type or not sub_folder or sub_set_key is None:
-            parts = [p for p in topic.strip("/").split("/") if p]
-            for i, p in enumerate(parts):
-                if p == "r" and i + 1 < len(parts):
-                    reg_id = reg_id or parts[i + 1]
-                elif p == "d" and i + 1 < len(parts):
-                    dev_id = dev_id or parts[i + 1]
-                elif p == "c" and i + 2 < len(parts):
-                    sub_type = sub_type or parts[i + 1]
-                    sub_folder = sub_folder or parts[i + 2]
-                    if sub_set_key is None and i + 3 < len(parts):
-                        sub_set_key = parts[i + 3]
+            t_reg, t_dev, t_type, t_folder, t_subset = self._parse_uufi_topic_segments(topic)
+            reg_id = reg_id or t_reg
+            dev_id = dev_id or t_dev
+            sub_type = sub_type or t_type
+            sub_folder = sub_folder or t_folder
+            if sub_set_key is None and t_subset is not None:
+                sub_set_key = t_subset
             if sub_type and "subType" not in envelope:
                 envelope["subType"] = sub_type
             if sub_folder and "subFolder" not in envelope:
@@ -510,10 +547,9 @@ class UUFIProvider:
         # 1. Check pending response waiters (correlated via transactionId and channel)
         with self._lock:
             reply_tx = None
-            if isinstance(inner_payload, dict):
-                reply_block = inner_payload.get("reply", {})
-                if isinstance(reply_block, dict):
-                    reply_tx = reply_block.get("transaction_id")
+            reply_block = inner_payload.get("reply", {})
+            if isinstance(reply_block, dict):
+                reply_tx = reply_block.get("transaction_id")
 
             target_tx = tx_id or reply_tx
             if target_tx and target_tx in self._pending_responses:
@@ -534,7 +570,7 @@ class UUFIProvider:
                 if channel_matches and (
                     not slot.get("require_system_source") or self._is_system_source(source)
                 ):
-                    if isinstance(inner_payload, dict) and "control" in inner_payload:
+                    if "control" in inner_payload:
                         control_block = inner_payload.get("control")
                         result_val = (
                             control_block.get("result")
@@ -546,7 +582,8 @@ class UUFIProvider:
                             if isinstance(control_block, dict)
                             else None
                         )
-                        if result_val is None:
+                        has_terminal_result = isinstance(result_val, str) and bool(result_val)
+                        if not has_terminal_result:
                             slot.setdefault("progress", []).append(inner_payload)
                         else:
                             if result_val == "error":

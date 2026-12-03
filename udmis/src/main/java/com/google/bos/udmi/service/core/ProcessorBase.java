@@ -59,12 +59,12 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
-import udmi.schema.UufiControlBlock.Action;
 
 /**
  * Base class for UDMIS components.
@@ -77,10 +77,6 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
       Pattern.compile("^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$");
   static final Pattern SUBSET_KEY_STRICT_PATTERN =
       Pattern.compile("^[a-z][a-z0-9]*(_[a-z0-9]+)*$");
-  static final String CONTROL_KEY = "control";
-  static final String CONTROL_ACTION_KEY = "action";
-  static final String CONTROL_RESULT_KEY = "result";
-  static final String CONTROL_STATUS_KEY = "status";
   private static final Map<SubFolder, SubSetConfigSpec> SUBSET_CONFIG_SPECS = Map.of(
       SubFolder.POINTSET, new SubSetConfigSpec("points", SUBSET_KEY_STRICT_PATTERN),
       SubFolder.DISCOVERY, new SubSetConfigSpec("scans", SUBSET_KEY_STRICT_PATTERN),
@@ -177,95 +173,75 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return spec;
   }
 
-  static Action extractControlAction(Map<?, ?> payloadMap) {
-    for (Object key : payloadMap.keySet()) {
-      if (!CONTROL_KEY.equals(key) && !VERSION_KEY.equals(key) && !TIMESTAMP_KEY.equals(key)) {
-        throw new IllegalArgumentException(
-            "Unexpected root property in UUFI control payload: " + key);
-      }
-    }
-    Object controlObj = payloadMap.get(CONTROL_KEY);
-    if (!(controlObj instanceof Map<?, ?> controlMap)) {
-      throw new IllegalArgumentException("UUFI control block must be a JSON object");
-    }
-    if (controlMap.isEmpty()) {
-      throw new IllegalArgumentException("UUFI control block cannot be empty");
-    }
-    for (Object key : controlMap.keySet()) {
-      if (!CONTROL_ACTION_KEY.equals(key)) {
-        throw new IllegalArgumentException(
-            "Invalid property in UUFI control action request: " + key);
-      }
-    }
-    Object actionObj = controlMap.get(CONTROL_ACTION_KEY);
-    if (!(actionObj instanceof String actionStr)) {
-      throw new IllegalArgumentException("UUFI control action must be a string");
-    }
-    try {
-      return Action.fromValue(actionStr);
-    } catch (IllegalArgumentException e) {
-      throw new IllegalArgumentException("Unsupported UUFI control action: " + actionStr);
-    }
-  }
-
-  private static boolean isDeleteControl(Object rawPayload) {
-    return rawPayload instanceof Map<?, ?> payloadMap
-        && payloadMap.containsKey(CONTROL_KEY)
-        && extractControlAction(payloadMap) == Action.DELETE;
-  }
-
-  private static void validateSubSetPayload(Object rawPayload) {
+  private static void validateSubSetEntryPayload(Object rawPayload) {
     if (!(rawPayload instanceof Map<?, ?> payloadMap)) {
       throw new IllegalArgumentException(
           "Partial config update payload must be a JSON object");
     }
-    if (payloadMap.containsKey(CONTROL_KEY)) {
-      Action action = extractControlAction(payloadMap);
-      if (action != Action.DELETE) {
-        throw new IllegalArgumentException(
-            "Unsupported UUFI control action '" + action.value()
-                + "' for partial config update");
-      }
+    if (payloadMap.containsKey("control")) {
+      throw new IllegalArgumentException(
+          "Control payloads are not valid partial config entry values");
     }
   }
 
-  protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
-    // TODO: This should really be pushed down to ReflectProcessor, not sure why it's here.
+  private static void requireConfigDeviceId(Envelope envelope) {
     checkState(envelope != null && isNotEmpty(envelope.deviceId),
         "Config change requires deviceId (subFolder=%s, subSetKey=%s)",
         envelope != null ? envelope.subFolder : null,
         envelope != null ? envelope.subSetKey : null);
-    SubFolder subFolder = envelope.subFolder;
-    boolean partialSubSet = newLastStart == null && envelope.subSetKey != null;
-    SubSetConfigSpec subSetSpec = null;
-    if (partialSubSet) {
-      subSetSpec = validateSubSetConfigRequest(subFolder, envelope.subSetKey);
-      validateSubSetPayload(payload);
-    }
+  }
 
+  protected String deleteSubSetConfig(Envelope envelope) {
+    requireConfigDeviceId(envelope);
+    SubSetConfigSpec subSetSpec =
+        validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
+    return applySubSetConfigChange(envelope, null, subSetSpec);
+  }
+
+  private String applySubSetConfigChange(Envelope envelope,
+      @Nullable Map<String, Object> entryMap, SubSetConfigSpec spec) {
+    SubFolder subFolder = envelope.subFolder;
     debug(format("Modifying device config %s/%s/%s %s", envelope.deviceRegistryId,
         envelope.deviceId, subFolder, envelope.transactionId));
-
-    final SubSetConfigSpec activeSpec = subSetSpec;
     String configUpdate = iotAccess.modifyConfig(
-        envelope, previous -> partialSubSet
-            ? updateSubSetConfig(previous, envelope, payload, activeSpec)
-            : updateConfig(previous, envelope, payload, newLastStart));
+        envelope, previous -> updateSubSetConfig(previous, envelope, entryMap, spec));
+    return reflectConfigUpdate(envelope, configUpdate, null, true);
+  }
 
+  private String reflectConfigUpdate(Envelope envelope, String configUpdate, Date newLastStart,
+      boolean clearSubSetKey) {
     if (configUpdate == null) {
       return null;
     }
     Envelope useAttributes = deepCopy(envelope);
     ifNotNullThen(newLastStart, start -> useAttributes.subType = SubType.CONFIG);
     useAttributes.subFolder = UPDATE;
-    if (partialSubSet) {
+    if (clearSubSetKey) {
       useAttributes.subSetKey = null;
     }
     checkState(useAttributes.subType == SubType.CONFIG);
-    debug("Acknowledging config/%s %s %s", subFolder, useAttributes.transactionId,
+    debug("Acknowledging config/%s %s %s", envelope.subFolder, useAttributes.transactionId,
         isoConvert(newLastStart));
     reflectMessage(useAttributes, configUpdate);
     return configUpdate;
+  }
+
+  protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
+    // TODO: This should really be pushed down to ReflectProcessor, not sure why it's here.
+    requireConfigDeviceId(envelope);
+    SubFolder subFolder = envelope.subFolder;
+    if (newLastStart == null && envelope.subSetKey != null) {
+      SubSetConfigSpec subSetSpec = validateSubSetConfigRequest(subFolder, envelope.subSetKey);
+      validateSubSetEntryPayload(payload);
+      return applySubSetConfigChange(envelope, mapCast(payload), subSetSpec);
+    }
+
+    debug(format("Modifying device config %s/%s/%s %s", envelope.deviceRegistryId,
+        envelope.deviceId, subFolder, envelope.transactionId));
+
+    String configUpdate = iotAccess.modifyConfig(
+        envelope, previous -> updateConfig(previous, envelope, payload, newLastStart));
+    return reflectConfigUpdate(envelope, configUpdate, newLastStart, false);
   }
 
   protected void reflectError(SubType subType, BundleException bundleException) {
@@ -394,7 +370,7 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
   }
 
   private String updateSubSetConfig(Entry<Long, String> previous, Envelope attributes,
-      Object rawPayload, SubSetConfigSpec spec) {
+      @Nullable Map<String, Object> entryMap, SubSetConfigSpec spec) {
     final Map<String, Object> fullConfig;
     try {
       String prevVal = previous != null ? previous.getValue() : null;
@@ -406,7 +382,7 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     String subFolderKey = attributes.subFolder.value();
     String subSetKey = attributes.subSetKey;
     final String reason;
-    if (isDeleteControl(rawPayload)) {
+    if (entryMap == null) {
       Map<String, Object> subFolderMap = getSubMapNull(fullConfig, subFolderKey);
       Map<String, Object> entriesMap = getSubMapNull(subFolderMap, spec.containerField());
       if (entriesMap == null || !entriesMap.containsKey(subSetKey)) {
@@ -415,10 +391,10 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
       entriesMap.remove(subSetKey);
       reason = subFolderKey + "/" + subSetKey + ":delete";
     } else {
-      Map<String, Object> entryMap = new HashMap<>(mapCast(rawPayload));
+      Map<String, Object> entryCopy = new HashMap<>(entryMap);
       Map<String, Object> subFolderMap = getSubMapDefault(fullConfig, subFolderKey);
       Map<String, Object> entriesMap = getSubMapDefault(subFolderMap, spec.containerField());
-      entriesMap.put(subSetKey, entryMap);
+      entriesMap.put(subSetKey, entryCopy);
       reason = subFolderKey + "/" + subSetKey;
     }
 
