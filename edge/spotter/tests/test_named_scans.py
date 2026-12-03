@@ -342,7 +342,10 @@ class TestSpotterNamedScans(unittest.TestCase):
 
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-      if mgr._discovery_state.scans["b1"].phase == DiscoveryPhase.stopped:
+      if (
+          mgr._discovery_state.scans["b1"].phase == DiscoveryPhase.stopped
+          and not mgr._get_family_lock("bacnet").locked()
+      ):
         break
       time.sleep(0.05)
 
@@ -443,8 +446,9 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertEqual(len(stream_events), 1)
     self.assertIn("trace-ether-pcap_a-", stream_events[0].session_id)
     f_state = mgr._discovery_state.scans["pcap_a"]
-    self.assertEqual(f_state.status.category, "discovery.scan")
+    self.assertEqual(f_state.status.category, "discovery.family.scan")
     self.assertEqual(f_state.status.level, 200)
+    self.assertIsNotNone(f_state.status.timestamp)
 
   def test_overlapping_bacnet_trigger_never_marks_active_or_stops_active(self):
     """Overlapping bacnet trigger never flips active=True or stops scan_a."""
@@ -623,6 +627,163 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertIs(mgr._create_provider("bacnet"), prov)
     mgr.stop()
     close_mock.assert_called_once()
+
+  def test_trigger_scan_key_skips_already_active_scan(self):
+    """Re-triggering an active scan_key does not overwrite state or dup."""
+    started = threading.Event()
+    release = threading.Event()
+    bacnet_prov = _BlockingProvider("bacnet", started, release)
+    ether_created = []
+
+    def _ether_factory():
+      p = _BlockingProvider("ether", threading.Event(), release)
+      ether_created.append(p)
+      return p
+
+    mgr = self._make_manager(
+        provider_factories={
+            "bacnet": lambda: bacnet_prov,
+            "ether": _ether_factory,
+        }
+    )
+    now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cfg_b = FamilyDiscoveryConfig(
+        family="bacnet", generation=now_gen, depth=Depth.entries
+    )
+    cfg_e = FamilyDiscoveryConfig(
+        family="ether", generation=now_gen, depth=Depth.entries
+    )
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(
+                families={"bacnet": cfg_b, "ether": cfg_e}
+            )
+        )
+    )
+
+    mgr._trigger_scan("bacnet")
+    self.assertTrue(started.wait(timeout=2.0))
+
+    # Re-triggering same bacnet scan while active must be a no-op
+    mgr._trigger_scan("bacnet")
+    self.assertTrue(mgr._discovery_state.families["bacnet"].active)
+    self.assertEqual(
+        mgr._discovery_state.families["bacnet"].phase, DiscoveryPhase.active
+    )
+    self.assertIsNone(mgr._discovery_state.families["bacnet"].status)
+
+    # Re-triggering same ether scan while active must not spawn a 2nd provider
+    mgr._trigger_scan("ether")
+    self.assertTrue(ether_created[0].started_event.wait(timeout=2.0))
+    mgr._trigger_scan("ether")
+    self.assertEqual(len(ether_created), 1)
+
+    release.set()
+
+  def test_recurring_unregistered_scan_does_not_hot_loop(self):
+    """Recurring scan failing on unregistered family waits for interval."""
+    mgr = self._make_manager(provider_factories={})
+    past_gen = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    scan_cfg = FamilyDiscoveryConfig(
+        family="modbus",
+        generation=past_gen,
+        scan_interval_sec=300,
+        depth=Depth.entries,
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"rec_modbus": scan_cfg}))
+    )
+    mgr._check_scheduled_scans()
+
+    f_state = mgr._discovery_state.scans["rec_modbus"]
+    self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+    self.assertEqual(f_state.status.level, 500)
+    self.assertEqual(f_state.status.category, "discovery.family.scan")
+    self.assertIsNotNone(f_state.status.timestamp)
+    # Next tick must NOT immediately re-trigger
+    self.assertFalse(mgr._should_scan_key(("scans", "rec_modbus"), scan_cfg))
+
+  def test_inplace_family_change_stops_old_and_reconciles_new(self):
+    """Changing family with same generation stops old scan and re-schedules."""
+    started = threading.Event()
+    release = threading.Event()
+    prov = _BlockingProvider("ether", started, release)
+
+    mgr = self._make_manager(provider_factories={"ether": lambda: prov})
+    gen = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(
+                scans={
+                    "flex": FamilyDiscoveryConfig(
+                        family="ether", generation=gen, depth=Depth.entries
+                    )
+                }
+            )
+        )
+    )
+    mgr._check_scheduled_scans()
+    self.assertTrue(started.wait(timeout=2.0))
+
+    # Change family in-place to unregistered 'invalid_family' with SAME gen
+    mgr.handle_config(
+        Config(
+            discovery=DiscoveryConfig(
+                scans={
+                    "flex": FamilyDiscoveryConfig(
+                        family="invalid_family",
+                        generation=gen,
+                        depth=Depth.entries,
+                    )
+                }
+            )
+        )
+    )
+    self.assertTrue(prov.stopped)
+    self.assertEqual(
+        mgr._discovery_state.scans["flex"].phase, DiscoveryPhase.pending
+    )
+    mgr._check_scheduled_scans()
+    f_state = mgr._discovery_state.scans["flex"]
+    self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+    self.assertIsNone(f_state.active_count)
+    self.assertEqual(f_state.status.level, 500)
+    self.assertEqual(f_state.status.category, "discovery.family.scan")
+
+  def test_stale_worker_drops_late_events_and_cannot_resurrect(self):
+    """Stale worker drops late publish_event calls and cannot self-register."""
+    mgr = self._make_manager()
+    future_gen = (
+        datetime.now(timezone.utc) + timedelta(minutes=5)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cfg = FamilyDiscoveryConfig(
+        family="ether", generation=future_gen, depth=Depth.entries
+    )
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={"s1": cfg})))
+
+    # Simulate a stale worker calling _handle_scan_result_for_key after eviction
+    stale_token = object()
+    mgr._handle_scan_result_for_key(
+        ("scans", "s1"),
+        "dev-stale",
+        DiscoveryEvents(family="ether", addr="10.0.0.9", event_no=-2),
+        run_token=stale_token,
+    )
+    self.assertEqual(self.published_events, [])
+
+    # Simulate a cancelled worker entering _run_scan_key with stale run_token
+    stale_prov = MagicMock()
+    mgr._run_scan_key(
+        ("scans", "s1"), "ether", stale_prov, cfg, run_token=stale_token
+    )
+    stale_prov.start_scan.assert_not_called()
+    self.assertEqual(
+        mgr._discovery_state.scans["s1"].phase, DiscoveryPhase.pending
+    )
 
 
 if __name__ == "__main__":
