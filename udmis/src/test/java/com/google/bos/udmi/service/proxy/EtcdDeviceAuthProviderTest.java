@@ -122,6 +122,42 @@ class EtcdDeviceAuthProviderTest {
         () -> provider.loadDeviceAuth(REGISTRY, "NO-PASS"));
   }
 
+  @Test
+  void queriesOnlyTargetedAuthKeysAndMarksBackendFailuresTransient() throws Exception {
+    KeyPair rsaKp = generateRsaKeyPair();
+    putDevice("AHU-1", "RS256", toPem(rsaKp.getPublic()), "secret-1", "false");
+    store.ref().registry(REGISTRY).device("AHU-1").put("last_config", "HUGE_BLOB");
+    store.ref().registry(REGISTRY).device("AHU-1").put("last_state", "HUGE_BLOB");
+    store.ref().registry(REGISTRY).device("AHU-1").put("metadata_str", "HUGE_BLOB");
+
+    store.forbidFullEntriesScan = true;
+    DeviceAuthRecord record = provider.loadDeviceAuth(REGISTRY, "AHU-1");
+    assertEquals("secret-1", record.brokerPassword());
+    assertEquals(rsaKp.getPublic(), record.publicKeys().get(0));
+
+    // Unregistered device is a non-transient lookup failure.
+    AuthLookupException notFound = assertThrows(AuthLookupException.class,
+        () -> provider.loadDeviceAuth(REGISTRY, "MISSING-1"));
+    assertFalse(notFound.isTransientError());
+
+    // Backend etcd runtime exception is marked transient (maps to SERVER_UNAVAILABLE).
+    store.failReads = true;
+    AuthLookupException backendErr = assertThrows(AuthLookupException.class,
+        () -> provider.loadDeviceAuth(REGISTRY, "AHU-1"));
+    assertTrue(backendErr.isTransientError());
+  }
+
+  @Test
+  void connectFailsFastWhenDisabledAndAppendsDefaultQueryTimeout() {
+    assertThrows(IllegalArgumentException.class,
+        () -> EtcdDeviceAuthProvider.connect("http://127.0.0.1:2379", "enabled=false"));
+    assertEquals("query_timeout_sec=8", EtcdDeviceAuthProvider.appendDefaultQueryTimeout(null));
+    assertEquals("ca_file=/ca.crt,query_timeout_sec=8",
+        EtcdDeviceAuthProvider.appendDefaultQueryTimeout("ca_file=/ca.crt"));
+    assertEquals("ca_file=/ca.crt,query_timeout_sec=5",
+        EtcdDeviceAuthProvider.appendDefaultQueryTimeout("ca_file=/ca.crt,query_timeout_sec=5"));
+  }
+
   private void putDevice(
       String deviceId, String authType, String authKeyPem, String authPass, String blocked) {
     store.putDeviceProps(REGISTRY, deviceId, Map.of(
@@ -133,6 +169,8 @@ class EtcdDeviceAuthProviderTest {
 
   private static final class InMemoryDataProvider extends ContainerBase implements IotDataProvider {
     private final Map<String, Map<String, String>> data = new ConcurrentHashMap<>();
+    private boolean forbidFullEntriesScan;
+    private boolean failReads;
 
     void putDeviceProps(String registryId, String deviceId, Map<String, String> props) {
       data.put(registryId + "/" + deviceId, new HashMap<>(props));
@@ -143,6 +181,9 @@ class EtcdDeviceAuthProviderTest {
       return new DataRef() {
         @Override
         public String get(String key) {
+          if (failReads) {
+            throw new RuntimeException("Simulated etcd timeout");
+          }
           Map<String, String> map = data.get(registryId + "/" + deviceId);
           return map == null ? null : map.get(key);
         }
@@ -162,6 +203,9 @@ class EtcdDeviceAuthProviderTest {
 
         @Override
         public Map<String, String> entries() {
+          if (forbidFullEntriesScan) {
+            throw new AssertionError("Full prefix entries() scan must not be used for auth");
+          }
           Map<String, String> map = data.get(registryId + "/" + deviceId);
           return map == null ? Map.of() : Map.copyOf(map);
         }

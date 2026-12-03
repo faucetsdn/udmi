@@ -72,9 +72,12 @@ If you prefer to configure `.env` or build and run containers manually:
    1. AUTH_USER & AUTH_PASS: This client is configured to allow you to administer the dynamic security plugin only. It does not have access to publish messages to normal topics.
    2. SERV_USER & SERV_PASS: Service User.
    3. HOST_IP: This is required in order to allow connections to the broker externally from the docker compose environment. You can get your host ip address using: `hostname -I`.
-   4. INFLUXDB_TOKEN: You can generate a random token using: `openssl rand -hex 32`.
-   5. INFLUX_USER & INFLUX_PASSWORD: Credentials for accessing InfluxDB.
-   6. GRAFANA_USER & GRAFANA_PASSWORD: Credentials for accessing Grafana.
+   4. SITE_MODEL_PATH: Absolute or relative path to your cloned site model directory (e.g., `./udmi_site_model`).
+   5. PROJECT_ID & CLOUD_REGION: Match your site model's `cloud_iot_config.json` (`project_id` defaults to `bridgehead` if unset; `cloud_region` is required, e.g. `us-central1`).
+   6. PROXY_PASS: Shared internal password for UDMIS `use_password` / Mosquitto `dynsec` provisioning. Generate a random token using: `openssl rand -hex 16`.
+   7. INFLUXDB_TOKEN: You can generate a random token using: `openssl rand -hex 32`.
+   8. INFLUX_USER & INFLUX_PASSWORD: Credentials for accessing InfluxDB.
+   9. GRAFANA_USER & GRAFANA_PASSWORD: Credentials for accessing Grafana.
    
 5. **Deploy the service:** Execute the following command to build the custom images (if needed) and start the containers in detached mode.
     * **First time/after changes:** Run `docker compose up -d --build`

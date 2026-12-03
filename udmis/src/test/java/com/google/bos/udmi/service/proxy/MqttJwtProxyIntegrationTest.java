@@ -577,6 +577,59 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
+  void transientAuthBackendErrorReturnsServerUnavailable() throws Exception {
+    DeviceAuthProvider failingProvider = (reg, dev) -> {
+      throw new AuthLookupException("Simulated etcd RPC timeout", new RuntimeException("boom"),
+          true);
+    };
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    ProxyConfig failConfig = new ProxyConfig(
+        "127.0.0.1", 0, certPath, keyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", "", PROJECT, REGION, null, 5, 1800, 4);
+    try (MqttJwtProxy transientProxy = new MqttJwtProxy(
+        failConfig, new JwtAuthenticator(failingProvider, PROJECT, REGION), Clock.systemUTC())) {
+      InetSocketAddress addr = transientProxy.start();
+      BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+      SslContext clientSsl = SslContextBuilder.forClient().trustManager(serverCert).build();
+      Bootstrap b = new Bootstrap()
+          .group(testGroup)
+          .channel(NioSocketChannel.class)
+          .handler(new ChannelInitializer<SocketChannel>() {
+            @Override
+            protected void initChannel(SocketChannel ch) {
+              ch.pipeline().addLast(clientSsl.newHandler(
+                  ch.alloc(), addr.getHostString(), addr.getPort()));
+              ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
+              ch.pipeline().addLast(MqttEncoder.INSTANCE);
+              ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
+                @Override
+                protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
+                  clientInbox.add(msg);
+                }
+              });
+            }
+          });
+      Channel client = b.connect(addr).sync().channel();
+      try {
+        String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+            Instant.now(), Instant.now().plusSeconds(3600));
+        client.writeAndFlush(buildConnect(
+            MqttVersion.MQTT_3_1_1,
+            "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                + REGISTRY + "/devices/AHU-1",
+            jwt,
+            true));
+        MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+        assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE,
+            connAck.variableHeader().connectReturnCode());
+      } finally {
+        client.close().sync();
+      }
+    }
+  }
+
+  @Test
   void configParsingFailsFastOnUnknownOrMissingFlags() {
     assertThrows(IllegalArgumentException.class,
         () -> ProxyConfig.fromArgs(new String[] {"--unknown_flag=1"}));

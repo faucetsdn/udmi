@@ -350,25 +350,15 @@ public class MosquittoBroker extends ContainerBase implements ConnectionBroker {
   private CompletableFuture<Void> ensureClientHasRole(String clientUser, String roleName) {
     return getClient(clientUser).thenCompose(resp -> {
       boolean hasRole = false;
-      boolean hasStaleServiceRole = false;
       if (resp != null && resp.data != null && resp.data.client != null
           && resp.data.client.roles != null) {
         hasRole = resp.data.client.roles.stream().anyMatch(r -> roleName.equals(r.rolename));
-        hasStaleServiceRole = !isReflectRegistry(clientUser)
-            && resp.data.client.roles.stream().anyMatch(r -> "service".equals(r.rolename));
       }
-      CompletableFuture<Void> roleFuture;
       if (hasRole) {
         info("Client %s already has role %s, skipping addClientRole.", clientUser, roleName);
-        roleFuture = CompletableFuture.completedFuture(null);
-      } else {
-        roleFuture = addClientRole(clientUser, roleName);
+        return CompletableFuture.completedFuture(null);
       }
-      if (hasStaleServiceRole) {
-        info("Removing overly permissive service role from device client %s.", clientUser);
-        return CompletableFuture.allOf(roleFuture, removeClientRole(clientUser, "service"));
-      }
-      return roleFuture;
+      return addClientRole(clientUser, roleName);
     }).exceptionallyCompose(ex -> {
       // If getClient fails, fallback to simply adding the role.
       return addClientRole(clientUser, roleName);
@@ -381,14 +371,6 @@ public class MosquittoBroker extends ContainerBase implements ConnectionBroker {
     cmd.put("username", clientUser);
     cmd.put("rolename", roleName);
     return enqueueCommand("addClientRole", cmd);
-  }
-
-  private CompletableFuture<Void> removeClientRole(String clientUser, String roleName) {
-    Map<String, Object> cmd = new HashMap<>();
-    cmd.put("command", "removeClientRole");
-    cmd.put("username", clientUser);
-    cmd.put("rolename", roleName);
-    return enqueueCommand("removeClientRole", cmd);
   }
 
   private void mosquctlLog(String clientPrefix, Consumer<BrokerEvent> eventConsumer) {

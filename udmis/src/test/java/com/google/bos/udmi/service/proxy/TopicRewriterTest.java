@@ -37,6 +37,35 @@ class TopicRewriterTest {
   }
 
   @Test
+  void acceptsDottedUdmiDeviceAndRegistryIdsWhileRejectingTraversalAndWildcards() {
+    String clientId = "projects/udmi-test/locations/us-central1/registries/dev~SITE.01"
+        + "/devices/AHU.1";
+    ClientIdentity parsed = TopicRewriter.parseClientId(clientId);
+    assertEquals("dev~SITE.01", parsed.registryId());
+    assertEquals("AHU.1", parsed.deviceId());
+
+    assertEquals(
+        Optional.of("/r/dev~SITE.01/d/AHU.1/events/pointset"),
+        TopicRewriter.rewriteClientToBroker("/devices/AHU.1/events/pointset", "dev~SITE.01"));
+    assertEquals(
+        Optional.of("/devices/AHU.1/config"),
+        TopicRewriter.rewriteBrokerToClient("/r/dev~SITE.01/d/AHU.1/config", "dev~SITE.01"));
+
+    // Dot traversal and MQTT wildcards must remain rejected.
+    assertThrows(IllegalArgumentException.class,
+        () -> TopicRewriter.parseClientId(
+            "projects/p/locations/l/registries/r/devices/."));
+    assertThrows(IllegalArgumentException.class,
+        () -> TopicRewriter.parseClientId(
+            "projects/p/locations/l/registries/r/devices/.."));
+    assertThrows(IllegalArgumentException.class,
+        () -> TopicRewriter.parseClientId(
+            "projects/p/locations/l/registries/BAD+REG/devices/AHU-1"));
+    assertTrue(TopicRewriter.rewriteClientToBroker("/devices/../config", "ZZ-TRI-FECTA").isEmpty());
+    assertTrue(TopicRewriter.rewriteClientToBroker("/devices/./config", "ZZ-TRI-FECTA").isEmpty());
+  }
+
+  @Test
   void parseClientIdRejectsMalformedAndTraversal() {
     assertThrows(IllegalArgumentException.class, () -> TopicRewriter.parseClientId(null));
     assertThrows(IllegalArgumentException.class, () -> TopicRewriter.parseClientId(""));

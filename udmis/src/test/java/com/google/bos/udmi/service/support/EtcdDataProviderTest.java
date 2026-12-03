@@ -17,15 +17,19 @@ import io.etcd.jetcd.KV;
 import io.etcd.jetcd.KeyValue;
 import io.etcd.jetcd.Lease;
 import io.etcd.jetcd.Lock;
+import io.etcd.jetcd.Txn;
 import io.etcd.jetcd.kv.GetResponse;
+import io.etcd.jetcd.kv.TxnResponse;
 import io.etcd.jetcd.lease.LeaseGrantResponse;
 import io.etcd.jetcd.lease.LeaseRevokeResponse;
 import io.etcd.jetcd.lock.LockResponse;
 import io.etcd.jetcd.lock.UnlockResponse;
+import io.etcd.jetcd.op.Op;
 import io.etcd.jetcd.options.GetOption;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
@@ -290,5 +294,49 @@ class EtcdDataProviderTest {
     EtcdDataProvider provider = new EtcdDataProvider(iotAccess, mockKv);
 
     assertThrows(RuntimeException.class, provider::listRegistries);
+  }
+
+  @Test
+  void testTargetedGetEntriesUsesSingleTxnAndCustomQueryTimeout() throws Exception {
+    KV mockKv = mock(KV.class);
+    Txn mockTxn = mock(Txn.class);
+    when(mockKv.txn()).thenReturn(mockTxn);
+    when(mockTxn.Then(any(Op[].class))).thenReturn(mockTxn);
+
+    GetResponse authKeyResp = mock(GetResponse.class);
+    KeyValue authKeyKv = mock(KeyValue.class);
+    when(authKeyKv.getValue()).thenReturn(
+        ByteSequence.from("PEM-KEY".getBytes(StandardCharsets.UTF_8)));
+    when(authKeyResp.getCount()).thenReturn(1L);
+    when(authKeyResp.getKvs()).thenReturn(List.of(authKeyKv));
+
+    GetResponse missingResp = mock(GetResponse.class);
+    when(missingResp.getCount()).thenReturn(0L);
+    when(missingResp.getKvs()).thenReturn(List.of());
+
+    TxnResponse txnResp = mock(TxnResponse.class);
+    when(txnResp.getGetResponses()).thenReturn(List.of(authKeyResp, missingResp));
+
+    long[] observedTimeoutSec = new long[1];
+    CompletableFuture<TxnResponse> future = new CompletableFuture<>() {
+      @Override
+      public TxnResponse get(long timeout, TimeUnit unit) {
+        observedTimeoutSec[0] = unit.toSeconds(timeout);
+        return txnResp;
+      }
+    };
+    when(mockTxn.commit()).thenReturn(future);
+
+    IotAccess iotAccess = new IotAccess();
+    iotAccess.provider = IotProvider.ETCD;
+    iotAccess.options = "enabled=false,query_timeout_sec=8";
+    EtcdDataProvider provider = new EtcdDataProvider(iotAccess, mockKv);
+
+    assertEquals(8L, provider.getQueryTimeoutSec());
+    Map<String, String> entries = provider.ref().registry("REG-1").device("DEV-1")
+        .getEntries(List.of("auth_key", "blocked"));
+    assertEquals(Map.of("auth_key", "PEM-KEY"), entries);
+    assertEquals(8L, observedTimeoutSec[0]);
+    verify(mockKv, times(1)).txn();
   }
 }

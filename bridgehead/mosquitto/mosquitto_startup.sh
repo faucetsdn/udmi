@@ -34,7 +34,10 @@ $MOSQUITTO_CTRL addClientRole $SERV_USER service 2>/dev/null || true
 $MOSQUITTO_CTRL addClientRole $SERV_USER uufi 2>/dev/null || true
 
 echo "Starting initializing site $site_model" | tee -a $UDMIS_LOG
-bin/mosquctl_site $site_model
+bin/mosquctl_site --reflector-only $site_model
+for client in $($MOSQUITTO_CTRL listClients 2>/dev/null | grep -E '^/r/[^/]+/d/' | grep -v '^/r/UDMI-REFLECT/' || true); do
+    $MOSQUITTO_CTRL removeClientRole "$client" service 2>/dev/null || true
+done
 $MOSQUITTO_CTRL addClientRole $AUTH_USER service
 
 sleep infinity

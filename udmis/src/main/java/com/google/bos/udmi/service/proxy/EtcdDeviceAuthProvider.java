@@ -1,11 +1,18 @@
 package com.google.bos.udmi.service.proxy;
 
+import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.AUTH_KEY_PROPERTY;
+import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.AUTH_PASSWORD_PROPERTY;
+import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.AUTH_TYPE_PROPERTY;
+import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.BLOCKED_PROPERTY;
+import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.RESOURCE_TYPE_PROPERTY;
+
 import com.google.bos.udmi.service.proxy.PemKeyParser.PemParseException;
 import com.google.bos.udmi.service.support.EtcdDataProvider;
 import com.google.bos.udmi.service.support.IotDataProvider;
 import java.security.PublicKey;
 import java.util.List;
 import java.util.Map;
+import udmi.schema.CloudModel.Resource_type;
 import udmi.schema.IotAccess;
 import udmi.schema.IotAccess.IotProvider;
 
@@ -15,12 +22,15 @@ import udmi.schema.IotAccess.IotProvider;
  */
 public final class EtcdDeviceAuthProvider implements DeviceAuthProvider {
 
-  static final String AUTH_KEY_PROPERTY = "auth_key";
-  static final String AUTH_TYPE_PROPERTY = "auth_type";
-  static final String AUTH_PASSWORD_PROPERTY = "auth_pass";
-  static final String BLOCKED_PROPERTY = "blocked";
-  static final String RESOURCE_TYPE_PROPERTY = "resource_type";
-  static final String GATEWAY_RESOURCE_TYPE = "GATEWAY";
+  static final long DEFAULT_AUTH_QUERY_TIMEOUT_SEC = 8;
+  static final List<String> AUTH_PROPERTIES = List.of(
+      AUTH_KEY_PROPERTY,
+      AUTH_TYPE_PROPERTY,
+      AUTH_PASSWORD_PROPERTY,
+      BLOCKED_PROPERTY,
+      RESOURCE_TYPE_PROPERTY);
+
+  private static final String GATEWAY_RESOURCE_TYPE = Resource_type.GATEWAY.toString();
 
   private final IotDataProvider dataProvider;
   private final boolean ownsProvider;
@@ -41,9 +51,29 @@ public final class EtcdDeviceAuthProvider implements DeviceAuthProvider {
     IotAccess iotAccess = new IotAccess();
     iotAccess.provider = IotProvider.ETCD;
     iotAccess.project_id = etcdTarget;
-    iotAccess.options = etcdOptions;
+    iotAccess.options = appendDefaultQueryTimeout(etcdOptions);
     EtcdDataProvider provider = new EtcdDataProvider(iotAccess);
+    if (!provider.isEnabled()) {
+      throw new IllegalArgumentException(
+          "etcd auth provider cannot start with enabled=false in --etcd_options");
+    }
+    provider.activate();
     return new EtcdDeviceAuthProvider(provider, true);
+  }
+
+  static String appendDefaultQueryTimeout(String etcdOptions) {
+    String timeoutOpt =
+        EtcdDataProvider.QUERY_TIMEOUT_SEC_KEY + "=" + DEFAULT_AUTH_QUERY_TIMEOUT_SEC;
+    if (etcdOptions == null || etcdOptions.isBlank()) {
+      return timeoutOpt;
+    }
+    for (String entry : etcdOptions.split(",")) {
+      String trimmed = entry.trim();
+      if (trimmed.startsWith(EtcdDataProvider.QUERY_TIMEOUT_SEC_KEY + "=")) {
+        return etcdOptions;
+      }
+    }
+    return etcdOptions + "," + timeoutOpt;
   }
 
   @Override
@@ -55,11 +85,12 @@ public final class EtcdDeviceAuthProvider implements DeviceAuthProvider {
 
     Map<String, String> properties;
     try {
-      properties = dataProvider.ref().registry(registryId).device(deviceId).entries();
+      properties = dataProvider.ref().registry(registryId).device(deviceId)
+          .getEntries(AUTH_PROPERTIES);
     } catch (RuntimeException e) {
       throw new AuthLookupException(
           "Failed to query etcd for device " + registryId + "/" + deviceId + ": "
-              + e.getMessage(), e);
+              + e.getMessage(), e, true);
     }
 
     if (properties == null || properties.isEmpty()) {

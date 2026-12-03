@@ -32,6 +32,8 @@ import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -55,6 +57,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   private static final String KEY_FILE_KEY = "key_file";
   private static final String RESULTING_PREFIX = "ip:///";
   private static final long QUERY_TIMEOUT_SEC = 30;
+  public static final String QUERY_TIMEOUT_SEC_KEY = "query_timeout_sec";
   private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(QUERY_TIMEOUT_SEC);
   private static final String CLIENTS = "/clients/";
   private static final String REGISTRY_PREFIX = "/r/";
@@ -72,6 +75,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   private final Lock lockClient;
   private final Map<String, String> options;
   private final boolean enabled;
+  private final long queryTimeoutSec;
   private ScheduledExecutorService scheduledExecutorService;
 
   /**
@@ -80,6 +84,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   public EtcdDataProvider(IotAccess iotConfig) {
     options = parseOptions(iotConfig);
     enabled = isNullOrTruthy(options.get(ENABLED_KEY));
+    queryTimeoutSec = parseQueryTimeoutSec();
     config = iotConfig;
     client = enabled ? initializeClient() : null;
     kvClient = ifNotNullGet(client, Client::getKVClient);
@@ -90,10 +95,37 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   EtcdDataProvider(IotAccess iotConfig, KV kvClient) {
     options = parseOptions(iotConfig);
     enabled = false;
+    queryTimeoutSec = parseQueryTimeoutSec();
     config = iotConfig;
     client = null;
     this.kvClient = kvClient;
     lockClient = null;
+  }
+
+  public boolean isEnabled() {
+    return enabled;
+  }
+
+  long getQueryTimeoutSec() {
+    return queryTimeoutSec;
+  }
+
+  private long parseQueryTimeoutSec() {
+    String timeoutStr = cleanOption(options.get(QUERY_TIMEOUT_SEC_KEY));
+    if (timeoutStr != null) {
+      try {
+        long parsed = Long.parseLong(timeoutStr);
+        if (parsed > 0) {
+          return parsed;
+        }
+        warn("Invalid query_timeout_sec option: %s, using default %d",
+            timeoutStr, QUERY_TIMEOUT_SEC);
+      } catch (NumberFormatException e) {
+        warn("Invalid query_timeout_sec option: %s, using default %d",
+            timeoutStr, QUERY_TIMEOUT_SEC);
+      }
+    }
+    return QUERY_TIMEOUT_SEC;
   }
 
   private static String asString(ByteSequence input) {
@@ -459,11 +491,40 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
     }
 
     public Map<String, String> entries() {
-      return getEntries(getKeyPath(""));
+      return EtcdDataProvider.this.getEntries(getKeyPath(""));
     }
 
     public String get(String key) {
       return getKey(getKeyPath(key));
+    }
+
+    @Override
+    public Map<String, String> getEntries(Collection<String> keys) {
+      if (keys == null || keys.isEmpty()) {
+        return Map.of();
+      }
+      List<String> keyList = new ArrayList<>(keys);
+      Op[] ops = keyList.stream()
+          .map(key -> Op.get(bytes(getKeyPath(key)), GetOption.DEFAULT))
+          .toArray(Op[]::new);
+      try {
+        TxnResponse response = kvClient.txn().Then(ops).commit()
+            .get(queryTimeoutSec, TimeUnit.SECONDS);
+        Map<String, String> result = new HashMap<>();
+        List<GetResponse> responses = response.getGetResponses();
+        for (int i = 0; i < responses.size(); i++) {
+          GetResponse getResp = responses.get(i);
+          if (getResp.getCount() > 0 && !getResp.getKvs().isEmpty()) {
+            result.put(keyList.get(i), asString(getResp.getKvs().get(0).getValue()));
+          }
+        }
+        return result;
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new RuntimeException("While fetching db entries for " + getKeyPath(""), e);
+      } catch (Exception e) {
+        throw new RuntimeException("While fetching db entries for " + getKeyPath(""), e);
+      }
     }
 
     @Override

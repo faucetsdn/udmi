@@ -164,7 +164,17 @@ fi
 
 mkdir -p "$SITE_MODEL_PATH/out"
 
-# 3. Setup .env if missing (and ensure required proxy settings exist on upgrades)
+# 3. Setup .env if missing (and persist required proxy settings for direct docker compose runs)
+upsert_env_var() {
+    local key="$1"
+    local val="$2"
+    if grep -q "^${key}=" .env; then
+        awk -v k="$key" -v v="$val" 'index($0, k "=") == 1 { print k "=" v; next } { print }' .env | sponge .env
+    else
+        echo "${key}=${val}" >> .env
+    fi
+}
+
 if [[ ! -f .env ]]; then
     echo "Generating .env file..."
     HOST_IP=$(hostname -I | awk '{print $1}')
@@ -173,6 +183,7 @@ if [[ ! -f .env ]]; then
 HOST_IP=${HOST_IP:-127.0.0.1}
 SITE_MODEL_PATH=${SITE_MODEL_PATH}
 PROJECT_ID=${RESOLVED_PROJECT_ID}
+CLOUD_REGION=${CLOUD_REGION}
 AUTH_USER=scrumptious
 AUTH_PASS=aardvark
 SERV_USER=rocket
@@ -186,14 +197,18 @@ GRAFANA_PASSWORD=password
 EOF
     echo ".env created successfully."
 else
-    if ! grep -q '^PROXY_PASS=' .env; then
-        echo "PROXY_PASS=$(openssl rand -hex 16)" >> .env
+    ENV_PROXY_PASS=$(grep -E '^PROXY_PASS=' .env | tail -n 1 | cut -d= -f2- || true)
+    if [[ -z "$ENV_PROXY_PASS" ]]; then
+        upsert_env_var PROXY_PASS "$(openssl rand -hex 16)"
     fi
 fi
 
 ENV_PROJECT_ID=$(grep -E '^PROJECT_ID=' .env | tail -n 1 | cut -d= -f2- || true)
 PROJECT_ID="${PROJECT_ID:-${SITE_PROJECT_ID:-${ENV_PROJECT_ID:-bridgehead}}}"
 export PROJECT_ID
+upsert_env_var SITE_MODEL_PATH "$SITE_MODEL_PATH"
+upsert_env_var PROJECT_ID "$PROJECT_ID"
+upsert_env_var CLOUD_REGION "$CLOUD_REGION"
 
 # 4. Prepare images and bring up Docker compose
 echo "Preparing bridgehead container images..."

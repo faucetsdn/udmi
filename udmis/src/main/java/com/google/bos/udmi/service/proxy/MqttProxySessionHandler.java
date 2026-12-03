@@ -66,6 +66,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
   static final String PRE_AUTH_TIMEOUT_HANDLER = "preAuthTimeout";
   static final int MAX_MQTT_PACKET_BYTES = 10 * 1024 * 1024;
   static final int MAX_PENDING_PRE_CONNACK_PACKETS = 16;
+  private static final int AUTH_CONNECT_TIMEOUT_SECONDS = 10;
   private static final int BACKEND_CONNECT_TIMEOUT_MS = 10_000;
   private static final int MIN_IDLE_TIMEOUT_SECONDS = 15;
   private static final Logger LOG = LoggerFactory.getLogger(MqttProxySessionHandler.class);
@@ -88,6 +89,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
   private ClientIdentity identity;
   private AuthResult sessionAuthResult;
   private Channel backendChannel;
+  private ScheduledFuture<?> authTimeoutFuture;
   private ScheduledFuture<?> expiryFuture;
 
   MqttProxySessionHandler(
@@ -222,8 +224,18 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
     }
 
     this.state = SessionState.AUTHENTICATING;
+    if (ctx.pipeline().get(PRE_AUTH_TIMEOUT_HANDLER) != null) {
+      ctx.pipeline().remove(PRE_AUTH_TIMEOUT_HANDLER);
+    }
     // Pause further socket reads until CONNACK; packets already in this read loop are buffered.
     ctx.channel().config().setAutoRead(false);
+    authTimeoutFuture = ctx.channel().eventLoop().schedule(() -> {
+      if (!closing && state == SessionState.AUTHENTICATING && ctx.channel().isActive()) {
+        LOG.warn("{}: authentication/broker connect timed out after {}s",
+            parsedId.rawClientId(), AUTH_CONNECT_TIMEOUT_SECONDS);
+        rejectConnect(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+      }
+    }, AUTH_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
     try {
       authExecutor.execute(() -> runAuthentication(ctx, parsedId, jwtToken, cleanSession,
@@ -249,7 +261,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
       failure = e;
     } catch (RuntimeException e) {
       result = null;
-      failure = new AuthenticationException("Unexpected auth error: " + e.getMessage(), e);
+      failure = new AuthenticationException("Unexpected auth error: " + e.getMessage(), e, true);
     }
 
     final AuthResult finalResult = result;
@@ -260,9 +272,12 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
         return;
       }
       if (finalFailure != null) {
-        LOG.warn("{}: authentication rejected: {}",
-            parsedId.rawClientId(), finalFailure.getMessage());
-        rejectConnect(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD);
+        MqttConnectReturnCode returnCode = finalFailure.isTransientError()
+            ? MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE
+            : MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD;
+        LOG.warn("{}: authentication rejected: {} ({})",
+            parsedId.rawClientId(), finalFailure.getMessage(), returnCode);
+        rejectConnect(ctx, returnCode);
         return;
       }
 
@@ -271,9 +286,6 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
       LOG.info("{}: JWT authentication succeeded (expiresAt={})",
           identity.rawClientId(), finalResult.expiresAt());
 
-      if (ctx.pipeline().get(PRE_AUTH_TIMEOUT_HANDLER) != null) {
-        ctx.pipeline().remove(PRE_AUTH_TIMEOUT_HANDLER);
-      }
       if (keepAlive > 0) {
         int idleSeconds = Math.max(MIN_IDLE_TIMEOUT_SECONDS, (int) Math.ceil(keepAlive * 1.5));
         ctx.pipeline().addFirst("clientIdle", new IdleStateHandler(idleSeconds, 0, 0));
@@ -522,9 +534,20 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
   }
 
   private void cancelExpiry() {
+    if (authTimeoutFuture != null) {
+      authTimeoutFuture.cancel(false);
+      authTimeoutFuture = null;
+    }
     if (expiryFuture != null) {
       expiryFuture.cancel(false);
       expiryFuture = null;
+    }
+  }
+
+  private void cancelAuthTimeout() {
+    if (authTimeoutFuture != null) {
+      authTimeoutFuture.cancel(false);
+      authTimeoutFuture = null;
     }
   }
 
@@ -553,6 +576,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
 
       MqttMessageType type = msg.fixedHeader().messageType();
       if (type == MqttMessageType.CONNACK) {
+        cancelAuthTimeout();
         MqttConnAckMessage connAck = (MqttConnAckMessage) msg;
         MqttConnectReturnCode returnCode = connAck.variableHeader().connectReturnCode();
         if (returnCode == MqttConnectReturnCode.CONNECTION_ACCEPTED) {

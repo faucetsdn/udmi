@@ -226,6 +226,8 @@ public final class MqttJwtProxy implements AutoCloseable {
     while (true) {
       try {
         return EtcdDeviceAuthProvider.connect(config.etcdTarget(), config.etcdOptions());
+      } catch (IllegalArgumentException e) {
+        throw e;
       } catch (RuntimeException e) {
         if (!Instant.now().isBefore(deadline)) {
           throw new IllegalStateException(

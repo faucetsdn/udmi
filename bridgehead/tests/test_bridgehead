@@ -161,6 +161,32 @@ echo "Launching bridgehead services with local workspace build..."
 [ -z "$(docker port mosquitto)" ] || { echo "ERROR: mosquitto should not expose host ports"; docker port mosquitto; exit 1; }
 docker port proxy 8883 | grep -q ":8883" || { echo "ERROR: proxy is not bound to host port 8883"; exit 1; }
 
+# Verify .env persists PROJECT_ID, CLOUD_REGION, and PROXY_PASS for standalone docker compose runs.
+grep -Eq '^PROJECT_ID=.+' "$BRIDGEHEAD_DIR/.env" || { echo "ERROR: PROJECT_ID missing from bridgehead/.env"; exit 1; }
+grep -Eq '^CLOUD_REGION=.+' "$BRIDGEHEAD_DIR/.env" || { echo "ERROR: CLOUD_REGION missing from bridgehead/.env"; exit 1; }
+grep -Eq '^PROXY_PASS=.+' "$BRIDGEHEAD_DIR/.env" || { echo "ERROR: PROXY_PASS missing from bridgehead/.env"; exit 1; }
+(cd "$BRIDGEHEAD_DIR" && env -u CLOUD_REGION -u PROJECT_ID -u PROXY_PASS UDMIS_BASE_IMAGE=udmis:latest docker compose up -d --force-recreate --no-deps proxy)
+PROXY_RECREATED=false
+for _ in $(seq 1 30); do
+    if docker exec proxy bash -c 'exec 3<>/dev/tcp/127.0.0.1/8883' 2>/dev/null; then
+        PROXY_RECREATED=true
+        break
+    fi
+    sleep 1
+done
+[ "$PROXY_RECREATED" = "true" ] || { echo "ERROR: proxy failed to recreate from bridgehead/.env alone"; docker logs proxy || true; exit 1; }
+
+# Verify Mosquitto bootstrap did not grant wildcard 'service' role to any device client.
+docker exec mosquitto sh -e -c '
+    source /root/udmi/etc/mosquitto_ctrl.sh
+    for client in $($MOSQUITTO_CTRL listClients 2>/dev/null | grep -E "^/r/[^/]+/d/" | grep -v "^/r/UDMI-REFLECT/"); do
+        if $MOSQUITTO_CTRL getClient "$client" 2>/dev/null | grep -Eq "Roles:.*\bservice\b|^[[:space:]]*service([[:space:]]|$)"; then
+            echo "ERROR: device client $client unexpectedly holds wildcard service role"
+            exit 1
+        fi
+    done
+'
+
 # Generate valid keys/certs for AHU-1 inside validator container to avoid validation errors
 docker exec validator bin/keygen CERT site_model/devices/AHU-1
 
@@ -284,7 +310,7 @@ docker run -d --rm --name pubber_jwt --network udminet -v "$SITE_MODEL_PATH":/ro
 docker exec -d pubber_jwt /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852651"
 sleep 8
 docker stop pubber_jwt 2>/dev/null || true
-docker logs --since "$RESET_TS" proxy 2>&1 | grep -q "devices/GAT-123: authentication rejected:.*not registered" || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; failed=1; }
+docker logs --since "$RESET_TS" proxy 2>&1 | grep -q "devices/GAT-123: authentication rejected:.*not registered" || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; docker logs --since "$RESET_TS" proxy 2>&1 || true; failed=1; }
 
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"
