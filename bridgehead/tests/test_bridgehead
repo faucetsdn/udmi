@@ -62,16 +62,19 @@ cleanup() {
     docker cp udmis:/tmp/udmis.log "$UDMI_ROOT/out/bridgehead_udmis.log" 2>/dev/null || true
     docker cp udmis:/tmp/tomcat.log "$UDMI_ROOT/out/bridgehead_tomcat.log" 2>/dev/null || true
     docker logs validator > "$UDMI_ROOT/out/bridgehead_validator.log" 2>&1 || true
+    docker logs proxy > "$UDMI_ROOT/out/bridgehead_proxy.log" 2>&1 || true
     docker logs pubber > "$UDMI_ROOT/out/bridgehead_pubber.log" 2>&1 || true
+    docker logs pubber_jwt > "$UDMI_ROOT/out/bridgehead_pubber_jwt.log" 2>&1 || true
     cp out/registrar_output.txt "$UDMI_ROOT/out/bridgehead_registrar.log" 2>/dev/null || true
     cp out/sequencer_output.txt "$UDMI_ROOT/out/bridgehead_sequencer.log" 2>/dev/null || true
+    cp out/sequencer_jwt_output.txt "$UDMI_ROOT/out/bridgehead_sequencer_jwt.log" 2>/dev/null || true
     
     if [ -f "$SITE_MODEL_PATH/devices/AHU-1/out/exceptions.txt" ]; then
         cp "$SITE_MODEL_PATH/devices/AHU-1/out/exceptions.txt" "$UDMI_ROOT/out/bridgehead_ahu1_exceptions.txt" 2>/dev/null || true
     fi
     
-    echo "Stopping Pubber container..."
-    docker stop pubber || true
+    echo "Stopping Pubber containers..."
+    docker stop pubber pubber_jwt 2>/dev/null || true
     
     echo "Fixing permissions..."
     docker exec validator chown -RH $(id -u):$(id -g) /root/site_model/ 2>/dev/null || true
@@ -97,10 +100,11 @@ docker network rm $(docker network ls -q) 2>/dev/null || true
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || { echo "ERROR: bridgehead/var still exists after stop_bridgehead --clean"; exit 1; }
 rm -rf "$SITE_MODEL_PATH" 2>/dev/null || true
 
-# Verify CLI fail-fast validation for version pinning and warm reset
+# Verify CLI fail-fast validation for version pinning, warm reset, and setup_device
 ! "$UDMI_ROOT/bin/start_bridgehead" --local --version latest "$SITE_MODEL_PATH" >/dev/null 2>&1 || { echo "ERROR: --local --version should fail"; exit 1; }
 ! "$UDMI_ROOT/bin/start_bridgehead" --version >/dev/null 2>&1 || { echo "ERROR: missing --version arg should fail"; exit 1; }
 ! "$UDMI_ROOT/bridgehead/bin/reset" unexpected_arg >/dev/null 2>&1 || { echo "ERROR: reset with extra arg should fail"; exit 1; }
+! "$UDMI_ROOT/bridgehead/bin/setup_device" --auth basic GAT-123 >/dev/null 2>&1 || { echo "ERROR: non-canonical --auth flag should fail"; exit 1; }
 
 mkdir -p out
 
@@ -153,13 +157,17 @@ chmod a+rwx "$SITE_MODEL_PATH/out" 2>/dev/null || true
 echo "Launching bridgehead services with local workspace build..."
 "$UDMI_ROOT/bin/start_bridgehead" --local "$SITE_MODEL_PATH"
 
+# Verify single canonical host ingress: proxy exposes :8883 and mosquitto exposes no host port.
+[ -z "$(docker port mosquitto)" ] || { echo "ERROR: mosquitto should not expose host ports"; docker port mosquitto; exit 1; }
+docker port proxy 8883 | grep -q ":8883" || { echo "ERROR: proxy is not bound to host port 8883"; exit 1; }
+
 # Generate valid keys/certs for AHU-1 inside validator container to avoid validation errors
 docker exec validator bin/keygen CERT site_model/devices/AHU-1
 
 echo "Executing discovery sequence..."
 sleep 5
 
-# 1. Warm clean-state reset and device setup
+# 1. Warm clean-state reset and canonical JWT device setup
 touch "$SITE_MODEL_PATH/out/stale_marker.txt"
 "$UDMI_ROOT/bridgehead/bin/reset"
 [ ! -e "$SITE_MODEL_PATH/out/stale_marker.txt" ] || { echo "ERROR: bridgehead/bin/reset did not clear stale out/ file"; exit 1; }
@@ -168,16 +176,19 @@ touch "$SITE_MODEL_PATH/out/stale_marker.txt"
 echo "Warm reset (bridgehead/bin/reset) completed."
 sleep 15
 "$UDMI_ROOT/bridgehead/bin/setup_device" GAT-123
-echo "Step 1: Device setup (bridgehead/bin/setup_device) completed."
+echo "Step 1: Device setup (bridgehead/bin/setup_device GAT-123) completed."
+
+JWT_PROJECT=$(jq -r '.auth_provider.jwt.audience' "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json")
+[ -n "$JWT_PROJECT" ] && [ "$JWT_PROJECT" != "null" ] || { echo "ERROR: missing JWT audience in GAT-123 endpoint.json"; exit 1; }
 
 # 2. Start Pubber container
 docker rm -f pubber 2>/dev/null || true
 docker run -d --rm --name pubber --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
 echo "Step 2: Pubber container started."
 
-# 3. Run Pubber inside container (using mosquitto service name)
-docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //mqtt/mosquitto GAT-123 852649"
-echo "Step 3: Pubber command executed inside container."
+# 3. Run Pubber over 1-way TLS + ES256 JWT through proxy:8883 -> mosquitto:8883 (dynsec)
+docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852649"
+echo "Step 3: Pubber (ES256 JWT via proxy:8883) executed inside container."
 
 # Wait a bit for pubber to send messages
 sleep 15
@@ -224,13 +235,77 @@ grep -q "RESULT pass system system_last_update" out/sequencer_output.txt || fail
 grep -q "Found 0 test failures, exit code 0" out/sequencer_output.txt || failed=1
 [ -s "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" ] || failed=1
-[ -s "$SITE_MODEL_PATH/devices/GAT-123/ec_private.crt" ] || failed=1
-[ -O "$SITE_MODEL_PATH/devices/GAT-123/ec_private.crt" ] || failed=1
-jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and .client_id == "/r/ZZ-TRI-FECTA/d/GAT-123" and .topic_prefix == "/r/ZZ-TRI-FECTA/d/GAT-123" and (.auth_provider.basic.password | length == 8)' "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" >/dev/null || failed=1
+jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and (.client_id | test("^projects/.+/locations/.+/registries/ZZ-TRI-FECTA/devices/GAT-123$")) and (.auth_provider.jwt.audience | length > 0)' "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" >/dev/null || failed=1
+docker logs proxy 2>&1 | grep -q "devices/GAT-123: JWT authentication succeeded" || failed=1
 [ -s "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
 [ -s "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
+
+# 7. End-to-end 1-way TLS + RS256 JWT verification via Bridgehead proxy (:8883 -> mosquitto:8883)
+echo "Step 7: Verifying RS256 JWT onboarding and E2E Pubber/Sequencer via proxy:8883..."
+"$UDMI_ROOT/bridgehead/bin/setup_device" AHU-1 || failed=1
+[ -s "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" ] || failed=1
+[ -O "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" ] || failed=1
+jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and (.client_id | test("^projects/.+/locations/.+/registries/ZZ-TRI-FECTA/devices/AHU-1$")) and (.auth_provider.jwt.audience | length > 0)' "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" >/dev/null || failed=1
+
+docker rm -f pubber_jwt 2>/dev/null || true
+docker run -d --rm --name pubber_jwt --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
+docker exec -d pubber_jwt /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy AHU-1 852650"
+sleep 15
+
+"$UDMI_ROOT/bridgehead/bin/sequencer" AHU-1 system_last_update > out/sequencer_jwt_output.txt 2>&1 || failed=1
+echo "Verifying JWT sequencer output..."
+cat out/sequencer_jwt_output.txt
+grep -q "RESULT pass system system_last_update" out/sequencer_jwt_output.txt || failed=1
+grep -q "Found 0 test failures, exit code 0" out/sequencer_jwt_output.txt || failed=1
+docker logs proxy 2>&1 | grep -q "devices/AHU-1: JWT authentication succeeded" || failed=1
+docker stop pubber_jwt 2>/dev/null || true
+
+# 8. Verify setup_device on public-key-only hardware DUT provisions use_password in etcd without overwriting rsa_public.pem
+echo "Step 8: Verifying setup_device on public-key-only device and etcd use_password provisioning..."
+AHU_PUB_SHA=$(sha256sum "$SITE_MODEL_PATH/devices/AHU-1/rsa_public.pem" | awk '{print $1}')
+rm -f "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pkcs8" "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pem" "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.crt"
+"$UDMI_ROOT/bridgehead/bin/setup_device" AHU-1 || failed=1
+[ "$(sha256sum "$SITE_MODEL_PATH/devices/AHU-1/rsa_public.pem" | awk '{print $1}')" = "$AHU_PUB_SHA" ] || failed=1
+[ ! -e "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.pkcs8" ] || failed=1
+[ ! -e "$SITE_MODEL_PATH/devices/AHU-1/rsa_private.crt" ] || failed=1
+EXPECTED_PROXY_PASS=$(grep -E '^PROXY_PASS=' "$BRIDGEHEAD_DIR/.env" | tail -n 1 | cut -d= -f2-)
+ACTUAL_ETCD_PASS=$(docker exec udmis etcdctl --endpoints=http://etcd:2379 get --print-value-only "/r/ZZ-TRI-FECTA/d/AHU-1:auth_pass")
+[ "$ACTUAL_ETCD_PASS" = "$EXPECTED_PROXY_PASS" ] || { echo "ERROR: expected AHU-1 etcd auth_pass to match PROXY_PASS"; failed=1; }
+
+# 9. Verify etcd revocation after warm reset rejects devices whose key files remain on disk
+echo "Step 9: Verifying post-reset revocation rejects unregistered devices in etcd..."
+docker stop pubber 2>/dev/null || true
+"$UDMI_ROOT/bridgehead/bin/reset" || failed=1
+RESET_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker rm -f pubber_jwt 2>/dev/null || true
+docker run -d --rm --name pubber_jwt --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
+docker exec -d pubber_jwt /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852651"
+sleep 8
+docker stop pubber_jwt 2>/dev/null || true
+docker logs --since "$RESET_TS" proxy 2>&1 | grep -q "devices/GAT-123: authentication rejected:.*not registered" || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; failed=1; }
+
+# 10. Verify reflector/ca.crt, rsa_private.crt, and Mosquitto dynsec roles persist across restarts
+echo "Step 10: Verifying persistent CA and dynsec across Mosquitto restart..."
+CA_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')
+SRV_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')
+RESTART_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker exec mosquitto rm -f /etc/mosquitto/mosquitto.ready || failed=1
+docker restart mosquitto >/dev/null || failed=1
+MOSQ_READY_AFTER=false
+for _ in $(seq 1 30); do
+    if docker exec mosquitto test -f /etc/mosquitto/mosquitto.ready 2>/dev/null && \
+       docker logs --since "$RESTART_TS" mosquitto 2>&1 | grep -q "Preserving existing Mosquitto dynamic security"; then
+        MOSQ_READY_AFTER=true
+        break
+    fi
+    sleep 1
+done
+[ "$MOSQ_READY_AFTER" = "true" ] || { echo "ERROR: mosquitto did not become ready with preserved dynsec after restart"; failed=1; }
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] || { echo "ERROR: reflector/ca.crt was regenerated on mosquitto restart"; failed=1; }
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')" = "$SRV_SHA_BEFORE" ] || { echo "ERROR: reflector/rsa_private.crt was regenerated on mosquitto restart"; failed=1; }
+[ "$(docker exec mosquitto grep -o 'DNS:proxy' /root/udmi/bin/keygen | wc -l)" -le 2 ] || { echo "ERROR: bin/keygen accumulated duplicate DNS:proxy entries on restart"; failed=1; }
 
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"

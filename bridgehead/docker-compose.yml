@@ -10,8 +10,6 @@ services:
       - ./var/mosquitto:/etc/mosquitto
       - ./var/mosquitto/data:/mosquitto/data
       - ./var/mosquitto/log:/var/log/mosquitto/
-    ports:
-      - "8883:8883"
     restart: always
     networks:
       - udminet
@@ -21,6 +19,47 @@ services:
       - AUTH_PASS=${AUTH_PASS}
       - SERV_USER=${SERV_USER}
       - SERV_PASS=${SERV_PASS}
+
+  proxy:
+    image: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}
+    container_name: proxy
+    volumes:
+      - ./var/mosquitto:/etc/mosquitto:ro
+    ports:
+      - "8883:8883"
+    depends_on:
+      etcd:
+        condition: service_started
+      mosquitto:
+        condition: service_started
+    restart: always
+    networks:
+      - udminet
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qiE ':22B3 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
+    entrypoint:
+      - "java"
+      - "-cp"
+      - "/root/build/libs/udmis-1.0-SNAPSHOT-all.jar"
+      - "com.google.bos.udmi.service.proxy.MqttJwtProxy"
+    command:
+      - "--listen_host=0.0.0.0"
+      - "--tls_port=8883"
+      - "--tls_cert_path=/etc/mosquitto/certs/rsa_private.crt"
+      - "--tls_key_path=/etc/mosquitto/certs/rsa_private.pem"
+      - "--broker_host=mosquitto"
+      - "--broker_port=8883"
+      - "--broker_tls=true"
+      - "--broker_ca_path=/etc/mosquitto/certs/ca.crt"
+      - "--broker_cert_path=/etc/mosquitto/certs/rsa_private.crt"
+      - "--broker_key_path=/etc/mosquitto/certs/rsa_private.pem"
+      - "--etcd_target=http://etcd:2379"
+      - "--project_id=${PROJECT_ID:-}"
+      - "--cloud_region=${CLOUD_REGION:-}"
+      - "--ready_file_path=/etc/mosquitto/mosquitto.ready"
 
   etcd:
     image: quay.io/coreos/etcd:v3.5.13
@@ -77,6 +116,7 @@ services:
       - AUTH_PASS=${AUTH_PASS}
       - SERV_USER=${SERV_USER}
       - SERV_PASS=${SERV_PASS}
+      - PROXY_PASS=${PROXY_PASS:-}
       - ETCD_CLUSTER=etcd
       - MQTT_HOST=mosquitto
       - MQTT_PORT=8883
