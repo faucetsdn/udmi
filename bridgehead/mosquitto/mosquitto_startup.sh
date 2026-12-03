@@ -85,14 +85,6 @@ reflector_dir="$site_model/reflector"
 source "$UDMI_ROOT/etc/mosquitto_ctrl.sh"
 mkdir -p "$CERT_DIR"
 
-# Patch bin/keygen idempotently so restarts do not duplicate SAN entries.
-if [[ -n "${HOST_IP:-}" ]] && ! grep -Fq 'IP:${HOST_IP}' bin/keygen; then
-    sed -i -e 's|IP:127.0.0.1,|IP:127.0.0.1, IP:${HOST_IP},|' bin/keygen
-fi
-if ! grep -Fq "DNS:proxy" bin/keygen; then
-    sed -i -e "s|DNS:udmis|DNS:udmis, DNS:proxy|" bin/keygen
-fi
-
 # Preserve an existing valid CA certificate across restarts so enrolled hardware
 # devices do not have to re-import reflector/ca.crt.
 if is_valid_persistent_ca "$reflector_dir"; then
@@ -116,8 +108,13 @@ $MOSQUITTO_CTRL createClient $SERV_USER -p $SERV_PASS 2>/dev/null || true
 $MOSQUITTO_CTRL addClientRole $SERV_USER service 2>/dev/null || true
 $MOSQUITTO_CTRL addClientRole $SERV_USER uufi 2>/dev/null || true
 
-echo "Starting initializing site $site_model" | tee -a $UDMIS_LOG
-bin/mosquctl_site "$site_model"
+REFLECT_USER="/r/UDMI-REFLECT/d/${registry_id}"
+if $MOSQUITTO_CTRL listClients 2>/dev/null | grep -Fxq "$REFLECT_USER"; then
+    echo "Preserving existing Mosquitto dynamic security clients and roles across restart"
+else
+    echo "Starting initializing site $site_model" | tee -a $UDMIS_LOG
+    bin/mosquctl_site "$site_model"
+fi
 $MOSQUITTO_CTRL addClientRole $AUTH_USER service
 
 sleep infinity

@@ -15,6 +15,10 @@ require_bridgehead_ready() {
     if ! docker logs ${started_at:+--since "$started_at"} udmis 2>&1 | grep "udmis running in the background" >/dev/null; then
         fail "UDMIS container is running but not yet ready. Wait for startup to complete or check 'docker logs udmis'."
     fi
+
+    if ! docker exec proxy bash -c 'exec 3<>/dev/tcp/127.0.0.1/8883' 2>/dev/null; then
+        fail "Proxy container is running but not yet listening on port 8883. Wait for startup to complete or check 'docker logs proxy'."
+    fi
 }
 
 resolve_bridgehead_site_model() {

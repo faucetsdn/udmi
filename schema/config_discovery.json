@@ -6,6 +6,16 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
+    "timestamp": {
+      "description": "RFC 3339 UTC timestamp the configuration was generated",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2019-01-17T14:02:29.364Z"]
+    },
+    "version": {
+      "description": "Version of the UDMI schema",
+      "type": "string"
+    },
     "generation": {
       "description": "Generational marker for controlling self-enumeration",
       "type": "string",
@@ -32,6 +42,17 @@
     },
     "families": {
       "description": "Address family configs for discovery scans.",
+      "existingJavaType": "java.util.Map<String, FamilyDiscoveryConfig>",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
+          "$ref": "file:config_discovery_family.json"
+        }
+      }
+    },
+    "scans": {
+      "description": "Named discovery scan configs, keyed by scan name. Each entry must specify its `family`.",
+      "type": "object",
       "existingJavaType": "java.util.Map<String, FamilyDiscoveryConfig>",
       "additionalProperties": false,
       "patternProperties": {
