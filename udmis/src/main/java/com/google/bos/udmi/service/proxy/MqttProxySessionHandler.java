@@ -64,6 +64,8 @@ import org.slf4j.LoggerFactory;
 final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMessage> {
 
   static final String PRE_AUTH_TIMEOUT_HANDLER = "preAuthTimeout";
+  static final String FRONTEND_DECODER_HANDLER = "frontendDecoder";
+  static final int PRE_AUTH_MAX_MQTT_PACKET_BYTES = 64 * 1024;
   static final int MAX_MQTT_PACKET_BYTES = 10 * 1024 * 1024;
   static final int MAX_PENDING_PRE_CONNACK_PACKETS = 16;
   private static final int AUTH_CONNECT_TIMEOUT_SECONDS = 10;
@@ -86,6 +88,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
   private final Deque<MqttMessage> pendingPreConnAck = new ArrayDeque<>();
   private SessionState state = SessionState.AWAITING_CONNECT;
   private boolean closing;
+  private boolean clientMqtt31;
   private ClientIdentity identity;
   private AuthResult sessionAuthResult;
   private Channel backendChannel;
@@ -180,8 +183,17 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
         backendChannel.writeAndFlush(msg).addListener(ChannelFutureListener.CLOSE);
         clientChannel.close();
         break;
-      default:
+      case PUBACK:
+      case PUBREC:
+      case PUBREL:
+      case PUBCOMP:
+      case PINGREQ:
         backendChannel.writeAndFlush(msg);
+        break;
+      default:
+        LOG.warn("{}: closing session due to unexpected client packet type {}",
+            identity.rawClientId(), type);
+        closeBoth(clientChannel);
         break;
     }
   }
@@ -223,6 +235,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
           parsedId.rawClientId());
     }
 
+    this.clientMqtt31 = MqttVersion.MQTT_3_1.protocolLevel() == vh.version();
     this.state = SessionState.AUTHENTICATING;
     if (ctx.pipeline().get(PRE_AUTH_TIMEOUT_HANDLER) != null) {
       ctx.pipeline().remove(PRE_AUTH_TIMEOUT_HANDLER);
@@ -575,15 +588,33 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
       }
 
       MqttMessageType type = msg.fixedHeader().messageType();
-      if (type == MqttMessageType.CONNACK) {
+      if (state != SessionState.ACTIVE) {
+        if (type != MqttMessageType.CONNACK) {
+          LOG.warn("{}: closing session due to unexpected broker packet type {} before CONNACK",
+              identity.rawClientId(), type);
+          closeBoth(clientChannel);
+          return;
+        }
         cancelAuthTimeout();
         MqttConnAckMessage connAck = (MqttConnAckMessage) msg;
         MqttConnectReturnCode returnCode = connAck.variableHeader().connectReturnCode();
         if (returnCode == MqttConnectReturnCode.CONNECTION_ACCEPTED) {
           state = SessionState.ACTIVE;
-          clientChannel.writeAndFlush(connAck);
+          MqttConnAckMessage outboundConnAck =
+              clientMqtt31 && connAck.variableHeader().isSessionPresent()
+                  ? new MqttConnAckMessage(
+                      connAck.fixedHeader(),
+                      new MqttConnAckVariableHeader(returnCode, false))
+                  : connAck;
+          clientChannel.writeAndFlush(outboundConnAck);
           drainPendingPreConnAck(clientChannel);
           if (!closing && clientChannel.isActive()) {
+            if (clientChannel.pipeline().get(FRONTEND_DECODER_HANDLER) != null) {
+              clientChannel.pipeline().replace(
+                  FRONTEND_DECODER_HANDLER,
+                  FRONTEND_DECODER_HANDLER,
+                  new MqttDecoder(MAX_MQTT_PACKET_BYTES, TopicRewriter.MAX_CLIENT_ID_LENGTH));
+            }
             clientChannel.config().setAutoRead(true);
             scheduleTokenExpiry(clientChannel, sessionAuthResult);
           }
@@ -598,25 +629,38 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
         return;
       }
 
-      if (type == MqttMessageType.PUBLISH) {
-        MqttPublishMessage pub = (MqttPublishMessage) msg;
-        String brokerTopic = pub.variableHeader().topicName();
-        Optional<String> clientTopic =
-            TopicRewriter.rewriteBrokerToClient(brokerTopic, identity.registryId());
-        if (clientTopic.isEmpty()) {
-          LOG.warn("{}: dropping unexpected downstream broker topic '{}'",
-              identity.rawClientId(), brokerTopic);
+      switch (type) {
+        case PUBLISH:
+          MqttPublishMessage pub = (MqttPublishMessage) msg;
+          String brokerTopic = pub.variableHeader().topicName();
+          Optional<String> clientTopic =
+              TopicRewriter.rewriteBrokerToClient(brokerTopic, identity.registryId());
+          if (clientTopic.isEmpty()) {
+            LOG.warn("{}: dropping unexpected downstream broker topic '{}'",
+                identity.rawClientId(), brokerTopic);
+            return;
+          }
+          MqttPublishMessage rewritten = new MqttPublishMessage(
+              pub.fixedHeader(),
+              new MqttPublishVariableHeader(clientTopic.get(), pub.variableHeader().packetId()),
+              pub.payload().retainedDuplicate());
+          clientChannel.writeAndFlush(rewritten);
           return;
-        }
-        MqttPublishMessage rewritten = new MqttPublishMessage(
-            pub.fixedHeader(),
-            new MqttPublishVariableHeader(clientTopic.get(), pub.variableHeader().packetId()),
-            pub.payload().retainedDuplicate());
-        clientChannel.writeAndFlush(rewritten);
-        return;
+        case PUBACK:
+        case PUBREC:
+        case PUBREL:
+        case PUBCOMP:
+        case SUBACK:
+        case UNSUBACK:
+        case PINGRESP:
+          clientChannel.writeAndFlush(msg);
+          return;
+        default:
+          LOG.warn("{}: closing session due to unexpected broker packet type {}",
+              identity.rawClientId(), type);
+          closeBoth(clientChannel);
+          return;
       }
-
-      clientChannel.writeAndFlush(msg);
     }
 
     @Override

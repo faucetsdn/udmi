@@ -6,10 +6,12 @@ import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.AUTH_T
 import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.BLOCKED_PROPERTY;
 import static com.google.bos.udmi.service.access.ZanzaraIotAccessProvider.RESOURCE_TYPE_PROPERTY;
 
-import com.google.bos.udmi.service.proxy.PemKeyParser.PemParseException;
 import com.google.bos.udmi.service.support.EtcdDataProvider;
 import com.google.bos.udmi.service.support.IotDataProvider;
+import com.google.udmi.util.CertManager;
 import java.security.PublicKey;
+import java.security.interfaces.ECPublicKey;
+import java.security.interfaces.RSAPublicKey;
 import java.util.List;
 import java.util.Map;
 import udmi.schema.CloudModel.Resource_type;
@@ -30,6 +32,7 @@ public final class EtcdDeviceAuthProvider implements DeviceAuthProvider {
       BLOCKED_PROPERTY,
       RESOURCE_TYPE_PROPERTY);
 
+  private static final int P256_ORDER_BITS = 256;
   private static final String GATEWAY_RESOURCE_TYPE = Resource_type.GATEWAY.toString();
 
   private final IotDataProvider dataProvider;
@@ -51,29 +54,51 @@ public final class EtcdDeviceAuthProvider implements DeviceAuthProvider {
     IotAccess iotAccess = new IotAccess();
     iotAccess.provider = IotProvider.ETCD;
     iotAccess.project_id = etcdTarget;
-    iotAccess.options = appendDefaultQueryTimeout(etcdOptions);
+    iotAccess.options = buildReadOnlyAuthOptions(etcdOptions);
     EtcdDataProvider provider = new EtcdDataProvider(iotAccess);
     if (!provider.isEnabled()) {
       throw new IllegalArgumentException(
           "etcd auth provider cannot start with enabled=false in --etcd_options");
     }
+    if (!provider.isReadOnly()) {
+      throw new IllegalArgumentException(
+          "etcd auth provider requires read_only=true in --etcd_options");
+    }
     provider.activate();
     return new EtcdDeviceAuthProvider(provider, true);
   }
 
-  static String appendDefaultQueryTimeout(String etcdOptions) {
-    String timeoutOpt =
-        EtcdDataProvider.QUERY_TIMEOUT_SEC_KEY + "=" + DEFAULT_AUTH_QUERY_TIMEOUT_SEC;
-    if (etcdOptions == null || etcdOptions.isBlank()) {
-      return timeoutOpt;
-    }
-    for (String entry : etcdOptions.split(",")) {
-      String trimmed = entry.trim();
-      if (trimmed.startsWith(EtcdDataProvider.QUERY_TIMEOUT_SEC_KEY + "=")) {
-        return etcdOptions;
+  static String buildReadOnlyAuthOptions(String etcdOptions) {
+    if (etcdOptions != null && !etcdOptions.isBlank()) {
+      for (String entry : etcdOptions.split(",")) {
+        String trimmed = entry.trim();
+        if (trimmed.startsWith(EtcdDataProvider.READ_ONLY_KEY + "=")) {
+          String value = trimmed.substring((EtcdDataProvider.READ_ONLY_KEY + "=").length()).trim();
+          if (!"true".equalsIgnoreCase(value)) {
+            throw new IllegalArgumentException(
+                "etcd auth provider requires read_only=true in --etcd_options");
+          }
+        }
       }
     }
-    return etcdOptions + "," + timeoutOpt;
+    String withTimeout = appendOptionIfMissing(
+        etcdOptions,
+        EtcdDataProvider.QUERY_TIMEOUT_SEC_KEY,
+        Long.toString(DEFAULT_AUTH_QUERY_TIMEOUT_SEC));
+    return appendOptionIfMissing(withTimeout, EtcdDataProvider.READ_ONLY_KEY, "true");
+  }
+
+  private static String appendOptionIfMissing(String existingOptions, String key, String value) {
+    String option = key + "=" + value;
+    if (existingOptions == null || existingOptions.isBlank()) {
+      return option;
+    }
+    for (String entry : existingOptions.split(",")) {
+      if (entry.trim().startsWith(key + "=")) {
+        return existingOptions;
+      }
+    }
+    return existingOptions + "," + option;
   }
 
   @Override
@@ -124,16 +149,71 @@ public final class EtcdDeviceAuthProvider implements DeviceAuthProvider {
               + "' in etcd (ensure UDMIS use_password is configured)");
     }
 
-    PublicKey publicKey;
+    PublicKey publicKey = parsePublicKeyForAuthType(authKey, authType, registryId, deviceId);
+
+    boolean gateway = GATEWAY_RESOURCE_TYPE.equals(properties.get(RESOURCE_TYPE_PROPERTY));
+    return new DeviceAuthRecord(List.of(publicKey), false, authPass, gateway);
+  }
+
+  private static PublicKey parsePublicKeyForAuthType(
+      String pemText, String authType, String registryId, String deviceId)
+      throws AuthLookupException {
+    final boolean expectCert;
+    final boolean expectRsa;
+    switch (authType) {
+      case "RS256":
+        expectCert = false;
+        expectRsa = true;
+        break;
+      case "RS256_X509":
+        expectCert = true;
+        expectRsa = true;
+        break;
+      case "ES256":
+        expectCert = false;
+        expectRsa = false;
+        break;
+      case "ES256_X509":
+        expectCert = true;
+        expectRsa = false;
+        break;
+      default:
+        throw new AuthLookupException(
+            "Invalid credential for " + registryId + "/" + deviceId
+                + ": Unsupported auth_type: " + authType);
+    }
+
+    PublicKey key;
     try {
-      publicKey = PemKeyParser.parsePublicKeyForAuthType(authKey, authType);
-    } catch (PemParseException e) {
+      key = expectCert
+          ? CertManager.loadCertificate(pemText).getPublicKey()
+          : CertManager.loadPublicKey(pemText);
+    } catch (Exception e) {
       throw new AuthLookupException(
           "Invalid credential for " + registryId + "/" + deviceId + ": " + e.getMessage(), e);
     }
 
-    boolean gateway = GATEWAY_RESOURCE_TYPE.equals(properties.get(RESOURCE_TYPE_PROPERTY));
-    return new DeviceAuthRecord(List.of(publicKey), false, authPass, gateway);
+    if (expectRsa) {
+      if (!(key instanceof RSAPublicKey)) {
+        throw new AuthLookupException(
+            "Invalid credential for " + registryId + "/" + deviceId
+                + ": Expected RSA public key for " + authType + " but found " + key.getAlgorithm());
+      }
+      return key;
+    }
+    if (!(key instanceof ECPublicKey ecKey)) {
+      throw new AuthLookupException(
+          "Invalid credential for " + registryId + "/" + deviceId
+              + ": Expected EC public key for " + authType + " but found " + key.getAlgorithm());
+    }
+    int orderBits = ecKey.getParams().getOrder().bitLength();
+    if (orderBits != P256_ORDER_BITS) {
+      throw new AuthLookupException(
+          "Invalid credential for " + registryId + "/" + deviceId
+              + ": Unsupported EC curve order " + orderBits + " bits for " + authType
+              + " (expected P-256)");
+    }
+    return key;
   }
 
   @Override

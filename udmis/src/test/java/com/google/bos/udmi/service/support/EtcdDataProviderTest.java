@@ -339,4 +339,32 @@ class EtcdDataProviderTest {
     assertEquals(8L, observedTimeoutSec[0]);
     verify(mockKv, times(1)).txn();
   }
+
+  @Test
+  void testReadOnlyModeRejectsWritesAndSkipsHeartbeatScheduler() throws Exception {
+    KV mockKv = mock(KV.class);
+    IotAccess iotAccess = new IotAccess();
+    iotAccess.provider = IotProvider.ETCD;
+    iotAccess.options = "enabled=false,read_only=true,query_timeout_sec=8";
+    EtcdDataProvider provider = new EtcdDataProvider(iotAccess, mockKv);
+
+    assertTrue(provider.isReadOnly());
+    assertEquals(8L, provider.getQueryTimeoutSec());
+
+    DataRef ref = provider.ref().registry("REG-1").device("DEV-1");
+    assertThrows(UnsupportedOperationException.class, () -> ref.put("k", "v"));
+    assertThrows(UnsupportedOperationException.class, () -> ref.delete("k"));
+    assertThrows(UnsupportedOperationException.class, ref::lock);
+    assertThrows(UnsupportedOperationException.class, () -> ref.update(Map.of("k", "v"), Set.of()));
+    assertThrows(UnsupportedOperationException.class,
+        () -> ref.updateIfMatch("k", null, Map.of("k", "v"), Set.of()));
+
+    Field enabledField = EtcdDataProvider.class.getDeclaredField("enabled");
+    enabledField.setAccessible(true);
+    enabledField.setBoolean(provider, true);
+    provider.activate();
+    Field schedulerField = EtcdDataProvider.class.getDeclaredField("scheduledExecutorService");
+    schedulerField.setAccessible(true);
+    assertEquals(null, schedulerField.get(provider));
+  }
 }

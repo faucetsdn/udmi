@@ -1,6 +1,6 @@
 package com.google.bos.udmi.service.proxy;
 
-import com.google.bos.udmi.service.proxy.PemKeyParser.PemParseException;
+import com.google.udmi.util.CertManager;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
@@ -82,7 +82,7 @@ public final class MqttJwtProxy implements AutoCloseable {
    *
    * @return the bound socket address
    */
-  public InetSocketAddress start() throws InterruptedException, PemParseException, SSLException {
+  public InetSocketAddress start() throws InterruptedException, SSLException {
     Instant deadline = Instant.now().plus(Duration.ofSeconds(config.startupWaitSeconds()));
     waitForPrerequisites(deadline);
 
@@ -129,9 +129,9 @@ public final class MqttJwtProxy implements AutoCloseable {
                   MqttProxySessionHandler.PRE_AUTH_TIMEOUT_HANDLER,
                   new ReadTimeoutHandler(PRE_AUTH_CONNECT_TIMEOUT_SECONDS));
               ch.pipeline().addLast(
-                  "frontendDecoder",
+                  MqttProxySessionHandler.FRONTEND_DECODER_HANDLER,
                   new MqttDecoder(
-                      MqttProxySessionHandler.MAX_MQTT_PACKET_BYTES,
+                      MqttProxySessionHandler.PRE_AUTH_MAX_MQTT_PACKET_BYTES,
                       TopicRewriter.MAX_CLIENT_ID_LENGTH));
               ch.pipeline().addLast("frontendEncoder", MqttEncoder.INSTANCE);
               ch.pipeline().addLast(
@@ -241,24 +241,36 @@ public final class MqttJwtProxy implements AutoCloseable {
     }
   }
 
-  private SslContext buildServerSslContext() throws PemParseException, SSLException {
-    X509Certificate serverCert = PemKeyParser.loadCertificate(config.tlsCertPath());
-    PrivateKey serverKey = PemKeyParser.loadPrivateKey(config.tlsKeyPath());
-    return SslContextBuilder.forServer(serverKey, serverCert)
-        .protocols(TLS_PROTOCOLS)
-        .clientAuth(ClientAuth.NONE)
-        .build();
+  private SslContext buildServerSslContext() throws SSLException {
+    try {
+      X509Certificate serverCert = CertManager.loadCertificate(config.tlsCertPath().toFile());
+      PrivateKey serverKey = CertManager.loadPrivateKey(config.tlsKeyPath().toFile());
+      return SslContextBuilder.forServer(serverKey, serverCert)
+          .protocols(TLS_PROTOCOLS)
+          .clientAuth(ClientAuth.NONE)
+          .build();
+    } catch (SSLException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new SSLException("Failed to load server TLS credentials: " + e.getMessage(), e);
+    }
   }
 
-  private SslContext buildBackendSslContext() throws PemParseException, SSLException {
-    X509Certificate caCert = PemKeyParser.loadCertificate(config.brokerCaPath());
-    X509Certificate clientCert = PemKeyParser.loadCertificate(config.brokerCertPath());
-    PrivateKey clientKey = PemKeyParser.loadPrivateKey(config.brokerKeyPath());
-    return SslContextBuilder.forClient()
-        .protocols(TLS_PROTOCOLS)
-        .trustManager(caCert)
-        .keyManager(clientKey, clientCert)
-        .build();
+  private SslContext buildBackendSslContext() throws SSLException {
+    try {
+      X509Certificate caCert = CertManager.loadCertificate(config.brokerCaPath().toFile());
+      X509Certificate clientCert = CertManager.loadCertificate(config.brokerCertPath().toFile());
+      PrivateKey clientKey = CertManager.loadPrivateKey(config.brokerKeyPath().toFile());
+      return SslContextBuilder.forClient()
+          .protocols(TLS_PROTOCOLS)
+          .trustManager(caCert)
+          .keyManager(clientKey, clientCert)
+          .build();
+    } catch (SSLException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new SSLException("Failed to load backend mTLS credentials: " + e.getMessage(), e);
+    }
   }
 
   /**

@@ -630,6 +630,130 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
+  void enforcesPreAuthPacketCapAndUpgradesDecoderAfterConnAck() throws Exception {
+    // 1. Oversized pre-auth CONNECT (>64 KB) must be rejected and close the socket.
+    BlockingQueue<MqttMessage> oversizedInbox = new LinkedBlockingQueue<>();
+    Channel oversizedClient = connectOneWayTlsClient(oversizedInbox);
+    try {
+      String halfPayload = "x".repeat(34 * 1024);
+      MqttConnectMessage oversizedConnect = new MqttConnectMessage(
+          new MqttFixedHeader(MqttMessageType.CONNECT, false, MqttQoS.AT_MOST_ONCE, false, 0),
+          new MqttConnectVariableHeader(
+              MqttVersion.MQTT_3_1_1.protocolName(), MqttVersion.MQTT_3_1_1.protocolLevel(),
+              true, true, false, 0, false, true, 60),
+          new MqttConnectPayload(
+              "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                  + REGISTRY + "/devices/AHU-1",
+              null, null, halfPayload, halfPayload.getBytes(StandardCharsets.UTF_8)));
+      oversizedClient.writeAndFlush(oversizedConnect);
+      assertTrue(oversizedClient.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to close connection on oversized pre-auth CONNECT");
+      assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      oversizedClient.close().sync();
+    }
+
+    // 2. Post-CONNACK publish larger than 64 KB must succeed after decoder upgrades to 10 MB.
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      client.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          connAck.variableHeader().connectReturnCode());
+      poll(brokerReceived); // consume broker CONNECT
+
+      String largePayload = "a".repeat(
+          MqttProxySessionHandler.PRE_AUTH_MAX_MQTT_PACKET_BYTES + 16_384);
+      client.writeAndFlush(buildPublish(
+          "/devices/AHU-1/events/pointset", MqttQoS.AT_LEAST_ONCE, 42, largePayload));
+
+      MqttPublishMessage brokerPub = (MqttPublishMessage) poll(brokerReceived);
+      try {
+        assertEquals("/r/" + REGISTRY + "/d/AHU-1/events/pointset",
+            brokerPub.variableHeader().topicName());
+        assertEquals(largePayload.length(), brokerPub.payload().readableBytes());
+      } finally {
+        brokerPub.release();
+      }
+      MqttPubAckMessage pubAck = (MqttPubAckMessage) poll(clientInbox);
+      assertEquals(42, pubAck.variableHeader().messageId());
+    } finally {
+      client.close().sync();
+    }
+  }
+
+  @Test
+  void closesSessionOnUnexpectedClientOrBrokerPacketTypes() throws Exception {
+    // 1. Whitelisted PINGREQ works, but unexpected client-sent SUBACK closes the session.
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      client.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(clientInbox)).variableHeader().connectReturnCode());
+      poll(brokerReceived); // CONNECT
+
+      client.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+          MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0)));
+      assertEquals(MqttMessageType.PINGREQ, poll(brokerReceived).fixedHeader().messageType());
+      assertEquals(MqttMessageType.PINGRESP, poll(clientInbox).fixedHeader().messageType());
+
+      // Client sending SUBACK is disallowed client->broker; proxy must drop and close.
+      client.writeAndFlush(new MqttSubAckMessage(
+          new MqttFixedHeader(MqttMessageType.SUBACK, false, MqttQoS.AT_MOST_ONCE, false, 0),
+          MqttMessageIdVariableHeader.from(7),
+          new MqttSubAckPayload(0)));
+      assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to close session on unexpected client SUBACK");
+      assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      client.close().sync();
+    }
+
+    // 2. Unexpected broker-sent PINGREQ closes the session without reaching the client.
+    BlockingQueue<MqttMessage> clientInbox2 = new LinkedBlockingQueue<>();
+    Channel client2 = connectOneWayTlsClient(clientInbox2);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      client2.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(clientInbox2)).variableHeader().connectReturnCode());
+      poll(brokerReceived); // CONNECT
+
+      Channel brokerSide = brokerActiveClient.get();
+      assertNotNull(brokerSide);
+      brokerSide.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+          MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0)));
+      assertTrue(client2.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to close session on unexpected broker PINGREQ");
+      assertNull(clientInbox2.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      client2.close().sync();
+    }
+  }
+
+  @Test
   void configParsingFailsFastOnUnknownOrMissingFlags() {
     assertThrows(IllegalArgumentException.class,
         () -> ProxyConfig.fromArgs(new String[] {"--unknown_flag=1"}));

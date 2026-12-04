@@ -58,7 +58,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   private static final String RESULTING_PREFIX = "ip:///";
   private static final long QUERY_TIMEOUT_SEC = 30;
   public static final String QUERY_TIMEOUT_SEC_KEY = "query_timeout_sec";
-  private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(QUERY_TIMEOUT_SEC);
+  public static final String READ_ONLY_KEY = "read_only";
   private static final String CLIENTS = "/clients/";
   private static final String REGISTRY_PREFIX = "/r/";
   private static final String REGISTRY_RANGE_END = "/r0";
@@ -75,6 +75,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   private final Lock lockClient;
   private final Map<String, String> options;
   private final boolean enabled;
+  private final boolean readOnly;
   private final long queryTimeoutSec;
   private ScheduledExecutorService scheduledExecutorService;
 
@@ -84,6 +85,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   public EtcdDataProvider(IotAccess iotConfig) {
     options = parseOptions(iotConfig);
     enabled = isNullOrTruthy(options.get(ENABLED_KEY));
+    readOnly = "true".equalsIgnoreCase(cleanOption(options.get(READ_ONLY_KEY)));
     queryTimeoutSec = parseQueryTimeoutSec();
     config = iotConfig;
     client = enabled ? initializeClient() : null;
@@ -95,6 +97,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   EtcdDataProvider(IotAccess iotConfig, KV kvClient) {
     options = parseOptions(iotConfig);
     enabled = false;
+    readOnly = "true".equalsIgnoreCase(cleanOption(options.get(READ_ONLY_KEY)));
     queryTimeoutSec = parseQueryTimeoutSec();
     config = iotConfig;
     client = null;
@@ -104,6 +107,16 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
 
   public boolean isEnabled() {
     return enabled;
+  }
+
+  public boolean isReadOnly() {
+    return readOnly;
+  }
+
+  private void ensureWritable() {
+    if (readOnly) {
+      throw new UnsupportedOperationException("EtcdDataProvider is configured in read_only mode");
+    }
   }
 
   long getQueryTimeoutSec() {
@@ -143,6 +156,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   }
 
   private void deleteEntry(String key) {
+    ensureWritable();
     try {
       kvClient.delete(bytes(key)).get(QUERY_TIMEOUT_SEC, TimeUnit.SECONDS);
     } catch (Exception e) {
@@ -294,7 +308,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
     try (Client tmpClient = tmpClientBuilder.build()) {
       info("Connecting to etcd target %s to glean client list", target);
       List<Member> members =
-          tmpClient.getClusterClient().listMember().get(QUERY_TIMEOUT_SEC, TimeUnit.SECONDS)
+          tmpClient.getClusterClient().listMember().get(queryTimeoutSec, TimeUnit.SECONDS)
               .getMembers();
       Set<String> uris = members.stream().flatMap(member -> member.getClientURIs().stream())
           .map(URI::toString).collect(Collectors.toSet());
@@ -306,14 +320,16 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
       String targets = RESULTING_PREFIX + collected;
       info("Gleaned etcd client targets %s", targets);
       ClientBuilder clientBuilder = Client.builder().target(targets)
-          .connectTimeout(CONNECT_TIMEOUT)
+          .connectTimeout(Duration.ofSeconds(queryTimeoutSec))
           .maxInboundMessageSize(maxInboundMessageSize);
       if (sslContext != null) {
         clientBuilder.sslContext(sslContext);
       }
       Client client = clientBuilder.build();
-      updateConnectedKey(client);
-      reapConnectedKeys(client);
+      if (!readOnly) {
+        updateConnectedKey(client);
+        reapConnectedKeys(client);
+      }
       return client;
     } catch (Exception e) {
       error("Failed to connect to etcd at %s: %s", target, friendlyStackTrace(e));
@@ -332,6 +348,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   }
 
   private AutoCloseable lockRef(String lockName) {
+    ensureWritable();
     try {
       long leaseId = client.getLeaseClient().grant(QUERY_TIMEOUT_SEC)
           .get(QUERY_TIMEOUT_SEC, TimeUnit.SECONDS).getID();
@@ -345,6 +362,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   }
 
   private void putKey(String key, String value) {
+    ensureWritable();
     try {
       kvClient.put(bytes(key), bytes(value)).get(QUERY_TIMEOUT_SEC, TimeUnit.SECONDS);
     } catch (Exception e) {
@@ -389,12 +407,14 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
   @Override
   public void activate() {
     super.activate();
-    if (enabled) {
+    if (enabled && !readOnly) {
       // Ideally this would use the superclass scheduler, but that's not available b/c of legacy
       // configuration mechanisms... so just do this internally for now.
       scheduledExecutorService = Executors.newSingleThreadScheduledExecutor();
       scheduledExecutorService
           .scheduleAtFixedRate(this::periodicTask, HEARTBEAT_SEC, HEARTBEAT_SEC, TimeUnit.SECONDS);
+    } else if (enabled) {
+      info("Read-only mode enabled, skipping client heartbeat and reaper.");
     } else {
       info("Not enabled, not activating.");
     }
@@ -543,6 +563,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
 
     @Override
     public void update(Map<String, String> puts, Set<String> deletes) {
+      ensureWritable();
       try {
         List<Op> ops = new ArrayList<>();
         if (puts != null) {
@@ -571,6 +592,7 @@ public class EtcdDataProvider extends ContainerBase implements IotDataProvider {
     @Override
     public boolean updateIfMatch(String matchKey, String expectedValue, Map<String, String> puts,
         Set<String> deletes) {
+      ensureWritable();
       try {
         List<Op> ops = new ArrayList<>();
         if (puts != null) {

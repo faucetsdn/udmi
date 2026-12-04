@@ -64,7 +64,6 @@ cleanup() {
     docker logs validator > "$UDMI_ROOT/out/bridgehead_validator.log" 2>&1 || true
     docker logs proxy > "$UDMI_ROOT/out/bridgehead_proxy.log" 2>&1 || true
     docker logs pubber > "$UDMI_ROOT/out/bridgehead_pubber.log" 2>&1 || true
-    docker logs pubber_jwt > "$UDMI_ROOT/out/bridgehead_pubber_jwt.log" 2>&1 || true
     cp out/registrar_output.txt "$UDMI_ROOT/out/bridgehead_registrar.log" 2>/dev/null || true
     cp out/sequencer_output.txt "$UDMI_ROOT/out/bridgehead_sequencer.log" 2>/dev/null || true
     cp out/sequencer_jwt_output.txt "$UDMI_ROOT/out/bridgehead_sequencer_jwt.log" 2>/dev/null || true
@@ -73,8 +72,8 @@ cleanup() {
         cp "$SITE_MODEL_PATH/devices/AHU-1/out/exceptions.txt" "$UDMI_ROOT/out/bridgehead_ahu1_exceptions.txt" 2>/dev/null || true
     fi
     
-    echo "Stopping Pubber containers..."
-    docker stop pubber pubber_jwt 2>/dev/null || true
+    echo "Stopping Pubber container..."
+    docker stop pubber 2>/dev/null || true
     
     echo "Fixing permissions..."
     docker exec validator chown -RH $(id -u):$(id -g) /root/site_model/ 2>/dev/null || true
@@ -274,6 +273,7 @@ docker logs proxy 2>&1 | grep -q "devices/GAT-123: JWT authentication succeeded"
 [ -s "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
+docker stop pubber 2>/dev/null || true
 
 # 7. End-to-end 1-way TLS + RS256 JWT verification via Bridgehead proxy (:8883 -> mosquitto:8883)
 echo "Step 7: Verifying RS256 JWT onboarding and E2E Pubber/Sequencer via proxy:8883..."
@@ -282,9 +282,9 @@ echo "Step 7: Verifying RS256 JWT onboarding and E2E Pubber/Sequencer via proxy:
 [ -O "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" ] || failed=1
 jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and (.client_id | test("^projects/.+/locations/.+/registries/ZZ-TRI-FECTA/devices/AHU-1$")) and (.auth_provider.jwt.audience | length > 0)' "$SITE_MODEL_PATH/out/devices/AHU-1/endpoint.json" >/dev/null || failed=1
 
-docker rm -f pubber_jwt 2>/dev/null || true
-docker run -d --rm --name pubber_jwt --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
-docker exec -d pubber_jwt /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy AHU-1 852650"
+docker rm -f pubber 2>/dev/null || true
+docker run -d --rm --name pubber --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
+docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy AHU-1 852650"
 sleep 15
 
 "$UDMI_ROOT/bridgehead/bin/sequencer" AHU-1 system_last_update > out/sequencer_jwt_output.txt 2>&1 || failed=1
@@ -293,7 +293,7 @@ cat out/sequencer_jwt_output.txt
 grep -q "RESULT pass system system_last_update" out/sequencer_jwt_output.txt || failed=1
 grep -q "Found 0 test failures, exit code 0" out/sequencer_jwt_output.txt || failed=1
 docker logs proxy 2>&1 | grep -q "devices/AHU-1: JWT authentication succeeded" || failed=1
-docker stop pubber_jwt 2>/dev/null || true
+docker stop pubber 2>/dev/null || true
 
 # 8. Verify setup_device on public-key-only hardware DUT provisions use_password in etcd without overwriting rsa_public.pem
 echo "Step 8: Verifying setup_device on public-key-only device and etcd use_password provisioning..."
@@ -309,14 +309,13 @@ ACTUAL_ETCD_PASS=$(docker exec udmis etcdctl --endpoints=http://etcd:2379 get --
 
 # 9. Verify etcd revocation after warm reset rejects devices whose key files remain on disk
 echo "Step 9: Verifying post-reset revocation rejects unregistered devices in etcd..."
-docker stop pubber 2>/dev/null || true
 "$UDMI_ROOT/bridgehead/bin/reset" || failed=1
 RESET_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-docker rm -f pubber_jwt 2>/dev/null || true
-docker run -d --rm --name pubber_jwt --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
-docker exec -d pubber_jwt /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852651"
+docker rm -f pubber 2>/dev/null || true
+docker run -d --rm --name pubber --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null"
+docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852651"
 sleep 8
-docker stop pubber_jwt 2>/dev/null || true
+docker stop pubber 2>/dev/null || true
 docker logs --since "$RESET_TS" proxy 2>&1 | grep -q "devices/GAT-123: authentication rejected:.*not registered" || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; docker logs --since "$RESET_TS" proxy 2>&1 || true; failed=1; }
 
 if [ $failed -eq 0 ]; then
