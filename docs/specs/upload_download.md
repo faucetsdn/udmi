@@ -22,7 +22,7 @@ Message `subType` values classify both directionality and the storage/routing pl
 | :--- | :--- | :--- | :--- |
 | **Sticky (Declarative / Framing)** | `state` (reported reality) | `config` (desired state) | Operational state DB / Git site model; retained on MQTT broker |
 | **Stream (Operational)** | `events` (telemetry) | `commands` (RPC verbs) | Time-series DB / Pub/Sub fan-out (`udmi_target`); fire-and-forget |
-| **Transfer (Out-of-Band)** | `upload` (chunked file transfer) | `download` (ephemeral blobs / secrets) | Object storage (`upload`) / direct ephemeral MQTT (`download`); no DB persistence, no broker retain (`QoS = 0`) |
+| **Transfer (Out-of-Band)** | `upload` (chunked file transfer) | `download` (ephemeral blobs / secrets) | Object storage (`upload`, `QoS = 1`, `retain = false`) / direct ephemeral MQTT (`download`, `QoS = 0`, `retain = false`); no operational DB persistence |
 
 ## Control-Plane Framing (`config` & `state`)
 
@@ -47,19 +47,24 @@ Neither `upload` nor `download` operates as an unframed standalone stream. Every
 ### Framing Flow (`upload/discovery`)
 
 1. **Trigger & Target Framing (`config.discovery`)**:
-   * The cloud configures a trace capture under `config.discovery.families.<family>` (or a named
-     scan under `config.discovery.scans.<scan>`) with `depth: "trace"`, a `generation` timestamp,
-     `scan_duration_sec`, and `trace` parameters (`interface`, `filter`, `max_bytes`).
+   * The cloud configures a trace capture as a named scan under `config.discovery.scans.<scan>`
+     (or, for legacy family-keyed configs, under `config.discovery.families.<family>`) with
+     `depth: "trace"`, a `generation` timestamp, `scan_duration_sec`, and `trace` parameters
+     (`interface`, `filter`, `max_bytes`).
    * The cloud control plane derives the target object storage path and MIME content type
      (e.g. `application/vnd.tcpdump.pcap`) from the framing configuration rather than repeating
      metadata in every chunk.
 2. **Lifecycle Reporting (`state.discovery`)**:
-   * When the device accepts the trace configuration, it sets the matching `generation` in
-     `state.discovery` and transitions `phase` from `pending` to `active`.
+   * When the device accepts the trace configuration, it updates the matching sub-entry
+     `state.discovery.scans.<scan>` (or `state.discovery.families.<family>` for legacy family
+     scans) with the matching `generation` and transitions `phase` from `pending` to `active`.
    * As data chunks are emitted, `active_count` tracks the number of data chunks published.
    * On completion (or abort), the device transitions `phase` to `stopped` (with `active_count`
      equal to total data chunks `N`, or an error `Entry` in `status` on failure).
 3. **Chunk Transport (`/devices/{deviceId}/upload/discovery`)**:
+   * Devices publish chunks with **`QoS = 1` and `retain = false`** so transient packet loss does
+     not stall stream assembly (deterministic per-`event_no` staging makes duplicate delivery
+     idempotent).
    * Following UDMI's canonical discovery sequence framing:
      * **Start marker**: `event_no = 0` (`data` and `sha256` omitted).
      * **Data chunks**: `event_no = 1 .. N` (1-based sequential chunk index matching
@@ -78,12 +83,18 @@ workers:
    writes it to a deterministic staging object keyed by registry, device, subfolder, family/scan,
    generation, and zero-padded `event_no`.
 2. **Shared Session Coordination**: Each worker records receipt of `event_no` in the shared
-   session store; the worker receiving `event_no = -(N + 1)` records `expected_chunks = N` and
-   `expected_sha256 = sha256`.
+   session store; the worker receiving `event_no = -(N + 1)` with `sha256` records
+   `expected_chunks = N` and `expected_sha256 = sha256`.
 3. **Atomic Assembly**: Once chunks `1 .. N` and the terminal marker are all recorded, a single
    worker claims assembly via compare-and-swap, invokes server-side object composition to produce
    the final artifact, verifies its SHA-256 digest against `expected_sha256`, and cleans up staged
    chunks.
+4. **Abort Handling**: If a terminal marker (`event_no < 0`) carries an error `status` without
+   `sha256`, the receiving worker marks the session aborted in the shared store and deletes any
+   already-staged chunks rather than waiting for `1 .. N` or verifying a digest.
+5. **Incomplete-Session Cleanup**: Staged chunks and session records must be subject to an
+   object-storage lifecycle TTL (or periodic GC sweep) so orphaned sessions are reclaimed if a
+   device disconnects permanently before emitting its terminal marker.
 
 ### `upload/discovery` Examples
 
@@ -117,10 +128,6 @@ workers:
 }
 ```
 
-> **Note:** `upload/discovery` supersedes the earlier prototype `events/streams`
-> (`schema/events_streams.json`), which remains temporarily for backward compatibility while
-> existing edge agents migrate.
-
 ---
 
 ## The `download` Channel (Cloud → Device)
@@ -138,11 +145,11 @@ is framed by `config.blobset` and `state.blobset`:
    * The cloud publishes `config.blobset.blobs.<key>` containing only non-secret metadata:
      * `phase`: `"final"`
      * `generation`: RFC 3339 UTC timestamp uniquely identifying this blob version
-     * `sha256`: 64-character lowercase hex SHA-256 digest of the canonical UTF-8 JSON
-       serialization of the `blobs.<key>` `EndpointConfiguration` object (RFC 8785 JCS: compact
-       JSON with lexicographically sorted object keys, no insignificant whitespace, and `null`
-       fields omitted) so cloud publishers and device clients compute identical digests across
-       languages
+     * `sha256`: 64-character lowercase hex SHA-256 digest of the `blobs.<key>` JSON object,
+       computed by first omitting any `null`-valued properties (pre-JCS normalization; `null`
+       values must not appear in `download/blobset` payloads) and then applying RFC 8785 JCS
+       (UTF-8 compact JSON with lexicographically sorted object keys and no insignificant
+       whitespace)
      * `url`: `"download://blobset/<key>"`
 2. **Device Request & Crash Recovery (`state.blobset`)**:
    * When the device sees a `download://` URL whose `generation` is not yet applied (or needs to be
@@ -155,8 +162,10 @@ is framed by `config.blobset` and `state.blobset`:
    * If a QoS 0 message is dropped in flight or the device restarts, the device's `phase: "apply"`
      state report triggers redelivery.
 4. **Verification & Completion (`state.blobset`)**:
-   * The device verifies the payload's `generation` and compares the SHA-256 digest of the
-     canonically serialized `blobs.<key>` object (RFC 8785 JCS, matching step 1) against
+   * The device verifies the payload's `generation` and compares the SHA-256 digest of the raw
+     parsed JSON tree for `blobs.<key>`—canonicalized *before* typed or date-object
+     deserialization (avoiding timestamp re-formatting drift such as `Z` vs `.000Z`), using the
+     same null-stripped RFC 8785 JCS encoding as step 1—against
      `config.blobset.blobs.<key>.sha256`, applies the configuration, and reports
      `state.blobset.blobs.<key> = { "phase": "final", "generation": "<T>" }`.
 
@@ -172,18 +181,21 @@ is framed by `config.blobset` and `state.blobset`:
 * **No Pub/Sub Fan-Out**: Cloud services publish `download/blobset` directly to the MQTT broker
   rather than routing secrets through durable fan-out topics.
 
-### Standardized System Blob Keys & `EndpointConfiguration`
+### Blob Keys & `EndpointConfiguration`
 
-* Predefined system-level targets use UDMI's leading-underscore convention in
-  `schema/common.json#/definitions/blobsets`:
-  * `_iot_endpoint_config`: Device-to-cloud MQTT endpoint configuration and credential updates.
-  * `_bacnet_sc_config`: BACnet/SC operational certificates and hub/direct endpoint configuration.
-  * `_discovery_auth`: Ephemeral credentials or tokens for authenticated discovery scans.
+* Universal system-level targets use UDMI's leading-underscore convention in
+  `schema/common.json#/definitions/blobsets` (such as `_iot_endpoint_config`).
+* Device- or workflow-specific targets (such as `discovery_auth` or `bacnet_sc_config`) use
+  non-underscore snake-case blob keys matching `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`.
 * Each entry in `download/blobset`'s `blobs` map references
   [`configuration_endpoint.json`](../../schema/configuration_endpoint.json)
   (`EndpointConfiguration`), which includes optional fields for ephemeral delivery:
   * `expiry`: RFC 3339 UTC timestamp after which the device must purge the credential from memory
-    and (if still required by `config.blobset`) transition `phase` back to `"apply"`.
+    and (if still required by `config.blobset`) transition `state.blobset.blobs.<key>.phase` back
+    to `"apply"`. When refreshing an expired credential (either proactively before `expiry` or in
+    response to `phase: "apply"`), the cloud **MUST** update `config.blobset.blobs.<key>` with a
+    new `generation` and `sha256` before or alongside publishing the refreshed `download/blobset`
+    payload so step 4 hash verification succeeds.
   * `auth_provider.jwt.token`: Short-lived bearer token or JWT.
   * `auth_provider.mtls`: Inline PEM-encoded `private_key`, `certificate`, and `ca_certificate`.
 
@@ -225,7 +237,7 @@ is framed by `config.blobset` and `state.blobset`:
 }
 ```
 
-#### Authenticated Discovery Credentials (`_discovery_auth`)
+#### Authenticated Discovery Credentials (`discovery_auth`)
 
 <!--example:download_blobset/discovery_auth.json-->
 ```json
@@ -233,7 +245,7 @@ is framed by `config.blobset` and `state.blobset`:
   "timestamp": "2026-09-22T08:00:00Z",
   "version": "1.5.7",
   "blobs": {
-    "_discovery_auth": {
+    "discovery_auth": {
       "protocol": "local",
       "hostname": "localhost",
       "client_id": "vendor_api",

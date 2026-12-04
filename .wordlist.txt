@@ -38,11 +38,13 @@ Deduplication
 Dev
 Dockerized
 Dynsec
+EOF
 ETHMAC
 ETL
 FCU
 Fallbacks
 FastMCP
+GC
 GCP
 GCR
 GCS
@@ -53,7 +55,9 @@ GitLab
 GitOps
 Github
 GlobalId
+Gmail
 GraphQL
+Graphviz
 IAM
 ICMP
 IFC
@@ -62,6 +66,7 @@ InfluxDB
 Invariants
 IoT
 JARs
+JCS
 JDK
 JS
 JSON
@@ -93,8 +98,10 @@ Onboarding
 Ontologies
 Optionality
 PCAP
+PEM
 PID
 PIDs
+PKI
 PUBACKs
 Pathing
 Pluggable
@@ -124,10 +131,12 @@ Subprocess
 SystemModel
 TLS
 TODO
+TTL
 Tagabase
 Teardown
 Tekton
 Topologies
+Triaging
 UCUM
 UDMI
 UDMI's
@@ -138,6 +147,7 @@ UI
 UNK
 URI
 URIs
+UTF
 UUFI
 UUID
 Untrusted
@@ -170,6 +180,8 @@ btesting
 buildingsiot
 camelCase
 cancelled
+canonicalize
+canonicalized
 centric
 codebase
 cognisant
@@ -222,9 +234,7 @@ gencode
 ghcr
 github
 gittools
-Gmail
 googlegroups
-Graphviz
 hardcoded
 hoc
 hostname
@@ -232,6 +242,7 @@ http
 https
 idToken
 idempotency
+idempotent
 incrementing
 influxd
 influxdb
@@ -247,6 +258,7 @@ keygen
 keystore
 kube
 kubectl
+lexicographically
 lifecycle
 localhost
 localnet
@@ -313,6 +325,8 @@ pubsub
 py
 reachability
 reconciler
+redelivery
+redirections
 repo
 responder
 responders
@@ -367,7 +381,6 @@ transpile
 transpiles
 triaged
 triages
-Triaging
 triaging
 txt
 udmi
@@ -397,6 +410,7 @@ uufi
 validator
 varchar
 verifiers
+whitespace
 writeable
 writeback
 yaml
