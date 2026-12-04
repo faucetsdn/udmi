@@ -117,6 +117,13 @@ echo "$DOCKER_PREFLIGHT_OUT" | grep -q "Cannot connect to the Docker daemon" || 
 ! echo "$DOCKER_PREFLIGHT_OUT" | grep -q "retrying in 2s" || { echo "ERROR: start_bridgehead retried instead of failing fast on Docker preflight"; echo "$DOCKER_PREFLIGHT_OUT"; exit 1; }
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || { echo "ERROR: start_bridgehead created bridgehead/var before Docker preflight"; exit 1; }
 
+# Verify incompatible/stale UDMIS_BASE_IMAGE fails fast before creating bridgehead/var
+docker import /dev/null bridgehead-test-stale-udmis:local >/dev/null
+STALE_IMG_OUT=$(UDMIS_BASE_IMAGE="bridgehead-test-stale-udmis:local" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) && { docker rmi -f bridgehead-test-stale-udmis:local >/dev/null 2>&1 || true; echo "ERROR: start_bridgehead should reject incompatible UDMIS_BASE_IMAGE"; exit 1; } || true
+docker rmi -f bridgehead-test-stale-udmis:local >/dev/null 2>&1 || true
+echo "$STALE_IMG_OUT" | grep -q "is incompatible with this Bridgehead checkout" || { echo "ERROR: missing incompatible UDMIS image preflight error"; echo "$STALE_IMG_OUT"; exit 1; }
+[ ! -d "$BRIDGEHEAD_DIR/var" ] || { echo "ERROR: start_bridgehead created bridgehead/var on incompatible UDMIS_BASE_IMAGE"; exit 1; }
+
 # Verify bin/mosquctl_device refuses to overwrite existing public key / cert files when *_private.pkcs8 is absent
 assert_mosquctl_refuses_overwrite() {
     local site_dir="$1" device_id="$2" sentinel_file="$3"

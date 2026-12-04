@@ -128,10 +128,11 @@ public final class MqttJwtProxy implements AutoCloseable {
               ch.pipeline().addLast(
                   MqttProxySessionHandler.PRE_AUTH_TIMEOUT_HANDLER,
                   new ReadTimeoutHandler(PRE_AUTH_CONNECT_TIMEOUT_SECONDS));
-              ch.pipeline().addLast("mqtt31Normalizer", new Mqtt31ConnectNormalizer());
               ch.pipeline().addLast(
                   "frontendDecoder",
-                  new MqttDecoder(MqttProxySessionHandler.MAX_MQTT_PACKET_BYTES));
+                  new MqttDecoder(
+                      MqttProxySessionHandler.MAX_MQTT_PACKET_BYTES,
+                      TopicRewriter.MAX_CLIENT_ID_LENGTH));
               ch.pipeline().addLast("frontendEncoder", MqttEncoder.INSTANCE);
               ch.pipeline().addLast(
                   "sessionHandler",

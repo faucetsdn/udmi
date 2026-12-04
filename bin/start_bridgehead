@@ -122,17 +122,6 @@ CLOUD_REGION=$(jq -r '.cloud_region // empty' "$SITE_CONFIG")
 SITE_PROJECT_ID=$(jq -r '.project_id // empty' "$SITE_CONFIG")
 export CLOUD_REGION
 
-if [[ -n "$UDMI_VERSION" ]]; then
-    for img in "$UDMIS_BASE_IMAGE" "$VALIDATOR_BASE_IMAGE"; do
-        if ! docker image inspect "$img" >/dev/null 2>&1; then
-            echo "Pulling pinned base image $img..."
-            if ! docker pull "$img"; then
-                fail "Requested UDMI version '$UDMI_VERSION' image '$img' could not be pulled. Verify the tag exists in ghcr.io/faucetsdn/udmi/ (if GHCR returns 'denied', run 'docker logout ghcr.io')."
-            fi
-        fi
-    done
-fi
-
 if [[ "$LOCAL_BUILD" == "true" ]]; then
     echo "Building base container images from local workspace source..."
     "$UDMI_ROOT/bin/container" validator build --no-check
@@ -141,6 +130,33 @@ if [[ "$LOCAL_BUILD" == "true" ]]; then
     export UDMIS_BASE_IMAGE=udmis:latest
     export VALIDATOR_BASE_IMAGE=validator:latest
     export PUBBER_IMAGE=pubber:latest
+else
+    ACTIVE_UDMIS_IMAGE="${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}"
+    if [[ -n "$UDMI_VERSION" ]]; then
+        for img in "$UDMIS_BASE_IMAGE" "$VALIDATOR_BASE_IMAGE"; do
+            if ! docker image inspect "$img" >/dev/null 2>&1; then
+                echo "Pulling pinned base image $img..."
+                if ! docker pull "$img"; then
+                    fail "Requested UDMI version '$UDMI_VERSION' image '$img' could not be pulled. Verify the tag exists in ghcr.io/faucetsdn/udmi/ (if GHCR returns 'denied', run 'docker logout ghcr.io')."
+                fi
+            fi
+        done
+    elif ! docker image inspect "$ACTIVE_UDMIS_IMAGE" >/dev/null 2>&1; then
+        echo "Pulling base image $ACTIVE_UDMIS_IMAGE..."
+        retry_cmd docker pull "$ACTIVE_UDMIS_IMAGE"
+    fi
+
+    # Fail fast before creating bridgehead/var if the selected or cached UDMIS image predates
+    # MqttJwtProxy or bin/mosquctl_site --reflector-only.
+    if ! docker run --rm --entrypoint sh "$ACTIVE_UDMIS_IMAGE" -c \
+        'test -f /root/udmi/bin/mosquctl_site && grep -q -- "--reflector-only" /root/udmi/bin/mosquctl_site && test -f /root/build/libs/udmis-1.0-SNAPSHOT-all.jar && (unzip -l /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null || jar tf /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null) | grep -q "com/google/bos/udmi/service/proxy/MqttJwtProxy.class"' \
+        >/dev/null 2>&1; then
+        if [[ -n "$UDMI_VERSION" ]]; then
+            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' (from --version $UDMI_VERSION) is incompatible with this Bridgehead checkout (missing MqttJwtProxy or bin/mosquctl_site --reflector-only). Use a newer release tag or run with '--local'."
+        else
+            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' is incompatible with this Bridgehead checkout (missing MqttJwtProxy or bin/mosquctl_site --reflector-only). Run 'docker pull $ACTIVE_UDMIS_IMAGE' to refresh your local cache, or start with '--local'."
+        fi
+    fi
 fi
 
 cd "$UDMI_ROOT/bridgehead"
