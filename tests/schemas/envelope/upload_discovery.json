@@ -1,0 +1,8 @@
+{
+  "projectId": "daq-test-suite",
+  "deviceRegistryId": "ZZ-TRI-FECTA",
+  "deviceNumId": "921302198324",
+  "deviceId": "FCU-2",
+  "subFolder": "discovery",
+  "subType": "upload"
+}

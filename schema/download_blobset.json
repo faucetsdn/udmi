@@ -1,0 +1,38 @@
+{
+  "$udmi_version": "1.5.7",
+  "title": "Blobset Download",
+  "description": "Ephemeral cloud-to-device blob and credential delivery over non-retained QoS 0 MQTT, framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)",
+  "$section": "Messages",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "timestamp": {
+      "description": "RFC 3339 UTC timestamp the download message was generated",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:00:00Z"]
+    },
+    "version": {
+      "description": "Version of the UDMI schema",
+      "type": "string"
+    },
+    "blobs": {
+      "description": "Map of named blob payloads conforming to EndpointConfiguration",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "existingJavaType": "java.util.HashMap<String, EndpointConfiguration>",
+      "patternProperties": {
+        "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
+          "$ref": "file:configuration_endpoint.json"
+        }
+      }
+    }
+  },
+  "required": [
+    "timestamp",
+    "version",
+    "blobs"
+  ]
+}
