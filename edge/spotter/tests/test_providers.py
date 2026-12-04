@@ -92,7 +92,7 @@ class TestBacnetFamilyProvider(unittest.TestCase):
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_bacnet_refs_disconnected_fails_fast(self, mock_bac0):
-    """Verifies silent BAC0.device timeouts surface as discovery.error status."""
+    """Verifies BAC0.device timeouts surface as enumerate error status."""
     mock_client = MagicMock()
     mock_bac0.lite.return_value = mock_client
     mock_client.readMultiple.return_value = (
