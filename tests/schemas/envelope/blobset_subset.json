@@ -1,0 +1,9 @@
+{
+  "projectId": "daq-test-suite",
+  "deviceRegistryId": "ZZ-TRI-FECTA",
+  "deviceId": "AHU-1",
+  "subSetKey": "_iot_endpoint_config",
+  "subFolder": "blobset",
+  "subType": "config",
+  "transactionId": "2026-03-01T12:00:00Z"
+}

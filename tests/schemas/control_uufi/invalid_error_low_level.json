@@ -1,0 +1,13 @@
+{
+  "timestamp": "2026-11-24T19:00:01Z",
+  "version": "1.5.7",
+  "control": {
+    "result": "error",
+    "status": {
+      "message": "Not an error level",
+      "category": "system.config.parse",
+      "timestamp": "2026-11-24T19:00:01Z",
+      "level": 200
+    }
+  }
+}

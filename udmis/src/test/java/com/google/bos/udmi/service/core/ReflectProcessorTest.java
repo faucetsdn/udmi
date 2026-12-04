@@ -9,11 +9,13 @@ import static com.google.udmi.util.JsonUtil.stringify;
 import static com.google.udmi.util.JsonUtil.toMap;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.notNull;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -232,5 +234,80 @@ public class ReflectProcessorTest extends ProcessorTestBase {
     activeTestInstance(() -> getReverseDispatcher().publish(makeModelBundle(requestModel)));
     assertEquals(1, capturedEnvelopes.size(), "expected one ModelUpdate published");
     assertEquals(expectedGuid, capturedEnvelopes.get(0).deviceGuid);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void subSetKeyPartialConfigMergeClearsReflectedSubSetKeyTest() {
+    final String[] storedConfig = {
+        stringify(Map.of(
+            "version", TEST_VERSION,
+            "pointset", Map.of("points", Map.of("other_pt", Map.of("set_value", 5)))))
+    };
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+      String updated = munger.apply(new java.util.AbstractMap.SimpleEntry<>(1L, storedConfig[0]));
+      if (updated != null) {
+        storedConfig[0] = updated;
+      }
+      return updated;
+    });
+
+    Envelope reflect = makeTestEnvelope(false);
+    reflect.transactionId = transactionId;
+    reflect.subType = SubType.CONFIG;
+    reflect.subFolder = SubFolder.POINTSET;
+    reflect.subSetKey = "zone_temp";
+    reflect.payload = encodeBase64(stringify(Map.of("set_value", 25)));
+    Bundle bundle = new Bundle(makeEnvelope(SubType.CONFIG, SubFolder.UDMI), reflect);
+
+    activeTestInstance(() -> getReverseDispatcher().publish(bundle));
+
+    Map<String, Object> points = (Map<String, Object>)
+        ((Map<String, Object>) toMap(storedConfig[0]).get("pointset")).get("points");
+    assertEquals(Map.of("set_value", 5), points.get("other_pt"));
+    assertEquals(Map.of("set_value", 25), points.get("zone_temp"));
+    assertEquals(0, captured.size(),
+        "Partial subSetKey config should not propagate bogus PointsetConfig on internal bus");
+
+    ArgumentCaptor<String> cmdCaptor = ArgumentCaptor.forClass(String.class);
+    verify(provider, times(2)).sendCommand(any(Envelope.class), eq(SubFolder.UDMI),
+        cmdCaptor.capture());
+    Map<String, Object> reflectedUpdate = cmdCaptor.getAllValues().stream()
+        .map(JsonUtil::toMap)
+        .filter(m -> "update".equals(m.get("subFolder")))
+        .findFirst()
+        .orElseThrow();
+    assertNull(reflectedUpdate.get("subSetKey"),
+        "UDMI-REFLECT config/update must clear subSetKey");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void reflectedConfigWithoutDeviceIdFailsFastTest() {
+    Envelope reflect = makeTestEnvelope(false);
+    reflect.deviceId = null;
+    reflect.transactionId = transactionId;
+    reflect.subType = SubType.CONFIG;
+    reflect.subFolder = SubFolder.POINTSET;
+    reflect.subSetKey = "zone_temp";
+    reflect.payload = encodeBase64(stringify(Map.of("set_value", 25)));
+    Bundle bundle = new Bundle(makeEnvelope(SubType.CONFIG, SubFolder.UDMI), reflect);
+
+    activeTestInstance(() -> getReverseDispatcher().publish(bundle));
+
+    verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
+    assertEquals(0, captured.size(),
+        "Config without deviceId must not propagate to internal bus");
+    ArgumentCaptor<String> cmdCaptor = ArgumentCaptor.forClass(String.class);
+    verify(provider, times(1)).sendCommand(any(Envelope.class), eq(SubFolder.UDMI),
+        cmdCaptor.capture());
+    Envelope errEnv = JsonUtil.fromStringStrict(Envelope.class, cmdCaptor.getValue());
+    assertEquals(SubFolder.ERROR, errEnv.subFolder,
+        "Expected error response when reflected config omits deviceId");
+    assertTrue(cmdCaptor.getValue().contains("Config change requires deviceId")
+            || new String(java.util.Base64.getDecoder().decode(errEnv.payload))
+                .contains("Config change requires deviceId"),
+        "Expected deviceId precondition message in error response");
   }
 }

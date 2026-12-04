@@ -17,7 +17,7 @@
     "subSetKey": {
       "description": "Optional key scoping a logical subset of messages within a subFolder",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+      "pattern": "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "deviceGuid": {
       "description": "Globally unique identifier for the device",
@@ -63,6 +63,15 @@
     "updateFrom": {
       "description": "Timestamp of the base model message this update or proposal is derived from",
       "type": "string"
+    },
+    "schemaVersion": {
+      "description": "UDMI schema version for payload interpretation, required for version-less value-only subSetKey payloads",
+      "type": "string"
+    },
+    "configVersion": {
+      "description": "Monotonic device configuration version for optimistic concurrency preconditions and Ack reporting",
+      "type": "string",
+      "pattern": "^[0-9]+$"
     },
     "rawFolder": {
       "type": "string"

@@ -216,6 +216,11 @@ public class DynamicIotAccessProvider extends IotAccessBase {
   }
 
   @Override
+  public boolean supportsStickyConfig(Envelope envelope) {
+    return getProviderFor(envelope).supportsStickyConfig(envelope);
+  }
+
+  @Override
   public void sendCommandBase(Envelope envelope, SubFolder folder,
       String message) {
     getProviderFor(envelope).sendCommandBase(envelope, folder, message);

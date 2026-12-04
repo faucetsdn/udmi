@@ -7,6 +7,7 @@ import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.GeneralUtils.deepCopy;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
+import static com.google.udmi.util.GeneralUtils.isNotEmpty;
 import static com.google.udmi.util.GeneralUtils.requireNull;
 import static com.google.udmi.util.JsonUtil.convertToStrict;
 import static com.google.udmi.util.JsonUtil.stringify;
@@ -82,11 +83,14 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
   }
 
   private final MessagePipe messagePipe;
-  private final Map<Integer, Envelope> messageEnvelopes = new ConcurrentHashMap<>();
+  private final Map<Integer, BundleContext> messageContexts = new ConcurrentHashMap<>();
   private final Map<Class<?>, Consumer<Object>> handlers = new ConcurrentHashMap<>();
   private final Map<Class<?>, AtomicInteger> handlerCounts = new ConcurrentHashMap<>();
   private final String projectId;
-  private final ThreadLocal<Envelope> threadEnvelope = new ThreadLocal<>();
+  private final ThreadLocal<BundleContext> threadContext = new ThreadLocal<>();
+
+  private record BundleContext(Envelope envelope, boolean uufiChannel, @Nullable String uufiTopic) {
+  }
 
   /**
    * Create a new instance of the message dispatcher.
@@ -191,60 +195,67 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
     logger.accept(message);
   }
 
-  private Envelope getThreadEnvelope() {
-    return requireNonNull(threadEnvelope.get(), "thread envelope not defined");
+  private BundleContext getThreadContext() {
+    return requireNonNull(threadContext.get(), "thread envelope not defined");
   }
 
   /**
    * Set the message envelope to use for published messages from the current thread.
    */
   public void setThreadEnvelope(Envelope envelope) {
-    Envelope previous = threadEnvelope.get();
-    threadEnvelope.set(envelope);
-    if (previous != null && envelope != null) {
+    setThreadContext(envelope == null ? null : new BundleContext(envelope, false, null));
+  }
+
+  private void setThreadContext(@Nullable BundleContext context) {
+    BundleContext previous = threadContext.get();
+    threadContext.set(context);
+    if (previous != null && context != null) {
       throw new RuntimeException("Overwriting existing thread envelope");
     }
   }
 
-  private void processHandler(Envelope envelope, Class<?> handlerType, Object messageObject) {
-    withEnvelopeFor(envelope, messageObject, () -> executeHandler(handlerType, messageObject));
+  private void processHandler(BundleContext context, Class<?> handlerType, Object messageObject) {
+    withContextFor(context, messageObject, () -> executeHandler(handlerType, messageObject));
   }
 
   private void processMessageBundle(Bundle bundle) {
     Envelope envelope = Preconditions.checkNotNull(bundle.envelope, "bundle envelope is null");
     Object message = bundle.message;
-    if (Boolean.TRUE.equals(bundle.nullMessage)) {
-      message = MessageDispatcher.nullMessage();
-    } else if (bundle.sentinelValue != null) {
-      message = MessageDispatcher.sentinelPayload(bundle.sentinelValue);
-    } else if (bundle.payload != null) {
+    if (bundle.payload != null) {
       if (message != null) {
-        message = new BundleException((String) message, bundle.attributesMap, bundle.payload);
+        message = new BundleException((String) message, bundle.attributesMap, bundle.payload,
+            bundle.uufiChannel, bundle.uufiTopic);
       } else {
         message = MessageDispatcher.rawString(bundle.payload);
       }
     }
     boolean isException = message instanceof Exception;
     boolean isRawString = message instanceof RawString;
-    boolean isNullMessage = message instanceof NullMessage;
-    boolean isSentinel = message instanceof SentinelPayload;
+    boolean isPartialDeviceConfig = envelope.subType == SubType.CONFIG
+        && isNotEmpty(envelope.deviceId) && isNotEmpty(envelope.subSetKey);
+    boolean isUufiControl = bundle.uufiChannel
+        && (message instanceof UufiControl
+            || (message instanceof Map<?, ?> map && map.containsKey("control")));
+    boolean preserveRawMap = isPartialDeviceConfig || isUufiControl;
     Class<?> handlerType = isException ? EXCEPTION_CLASS
         : isRawString ? RawString.class
-            : (isNullMessage || isSentinel) ? DEFAULT_CLASS
+            : preserveRawMap ? DEFAULT_CLASS
                 : getMessageClassFor(envelope, true);
     try {
       handlers.computeIfAbsent(handlerType, key -> {
         notice("Defaulting messages of type/folder " + key.getName());
         return handlers.getOrDefault(DEFAULT_CLASS, this::devNullHandler);
       });
-      Object messageObject = (isException || isNullMessage || isSentinel) ? message :
+      Object messageObject = isException ? message :
           isRawString ? ((RawString) message).rawString
-              : convertStrictOrObject(handlerType, message);
+              : preserveRawMap ? toMap(message)
+                  : convertStrictOrObject(handlerType, message);
       if (messageObject instanceof Map) {
         handlerType = Object.class;
       }
       trace("Processing %s from %s in %s", handlerType.getSimpleName(), messagePipe, this);
-      processHandler(envelope, handlerType, messageObject);
+      BundleContext context = new BundleContext(envelope, bundle.uufiChannel, bundle.uufiTopic);
+      processHandler(context, handlerType, messageObject);
     } catch (Exception e) {
       throw new RuntimeException("While processing message " + stringify(envelope), e);
     }
@@ -284,10 +295,12 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
 
   @Override
   public MessageContinuation getContinuation(Object message) {
-    Envelope messageEnvelope = messageEnvelopes.get(messageKey(message));
-    Envelope envelope = messageEnvelope == null ? getThreadEnvelope() : messageEnvelope;
+    BundleContext messageContext = messageContexts.get(messageKey(message));
+    BundleContext context = messageContext == null ? getThreadContext() : messageContext;
     final Envelope continuationEnvelope =
-        requireNonNull(deepCopy(envelope), "missing message envelope");
+        requireNonNull(deepCopy(context.envelope()), "missing message envelope");
+    final boolean uufiChannel = context.uufiChannel();
+    final String uufiTopic = context.uufiTopic();
 
     return new MessageContinuation() {
       private boolean available = true;
@@ -302,6 +315,16 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
       @Override
       public void publish(Object message) {
         publishBundle(makeMessageBundle(continuationEnvelope, message));
+      }
+
+      @Override
+      public boolean isUufiChannel() {
+        return uufiChannel;
+      }
+
+      @Override
+      public String getUufiTopic() {
+        return uufiTopic;
       }
     };
   }
@@ -348,9 +371,8 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
       requireNonNull(bundleEnvelope.subType, "subType not defined for raw string");
       bundle.payload = rawString.rawString;
       bundle.message = null;
-    } else if (message instanceof NullMessage || message instanceof SentinelPayload
-        || message instanceof UufiControl) {
-      // Preserve envelope subType/subFolder verbatim on UUFI query/sentinel/control payloads.
+    } else if (message instanceof UufiControl) {
+      // Preserve envelope subType/subFolder verbatim on UUFI control payloads.
     } else if (!(message instanceof Map)) {
       SimpleEntry<SubType, SubFolder> messageType = CLASS_TYPES.get(message.getClass());
       requireNonNull(messageType, "unknown message type for " + message.getClass());
@@ -364,12 +386,12 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
    * Process a received message.
    */
   public void processMessage(Envelope envelope, Object message) {
-    Envelope savedEnvelope = threadEnvelope.get();
+    BundleContext savedContext = threadContext.get();
     try {
-      threadEnvelope.set(null);
+      threadContext.set(null);
       processMessageBundle(makeMessageBundle(envelope, message));
     } finally {
-      threadEnvelope.set(savedEnvelope);
+      threadContext.set(savedContext);
     }
   }
 
@@ -450,14 +472,18 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
    */
   @VisibleForTesting
   public void withEnvelopeFor(Envelope envelope, Object message, Runnable run) {
+    withContextFor(new BundleContext(envelope, false, null), message, run);
+  }
+
+  private void withContextFor(BundleContext context, Object message, Runnable run) {
     Integer messageKey = messageKey(message);
     try {
-      requireNull(messageEnvelopes.put(messageKey, envelope), "duplicate remove envelope");
-      setThreadEnvelope(envelope);
+      requireNull(messageContexts.put(messageKey, context), "duplicate remove envelope");
+      setThreadContext(context);
       run.run();
     } finally {
-      setThreadEnvelope(null);
-      requireNonNull(messageEnvelopes.remove(messageKey), "missing remove envelope");
+      setThreadContext(null);
+      requireNonNull(messageContexts.remove(messageKey), "missing remove envelope");
     }
   }
 

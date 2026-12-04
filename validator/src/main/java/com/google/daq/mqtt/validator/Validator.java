@@ -42,7 +42,6 @@ import static java.util.Objects.requireNonNull;
 import static java.util.Optional.ofNullable;
 import static udmi.schema.IotAccess.IotProvider.PUBSUB;
 
-import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.bos.iot.core.proxy.IotReflectorClient;
@@ -156,6 +155,16 @@ public class Validator {
   private static final Set<SubType> LAST_SEEN_SUBTYPES = ImmutableSet.of(
       SubType.EVENTS,
       SubType.STATE);
+  private static final String PUBSUB_SOURCE_PREFIX = "pubsub" + Common.SOURCE_SEPARATOR;
+  private static final Map<String, String> SUBSET_CONFIG_SCHEMAS = Map.of(
+      SubFolder.POINTSET.value(), "config_pointset_point",
+      SubFolder.DISCOVERY.value(), "config_discovery_family",
+      SubFolder.BLOBSET.value(), "config_blobset_blob");
+  private static final Set<String> NON_UUFI_SOURCES = ImmutableSet.<String>builder()
+      .addAll(Arrays.stream(IotProvider.values()).map(IotProvider::value).toList())
+      .add("control")
+      .add("reflect")
+      .build();
 
   private static final long DEFAULT_INTERVAL_SEC = 60;
   private static final long REPORTS_PER_SEC = 10;
@@ -713,15 +722,13 @@ public class Validator {
 
     try {
       boolean isString = messageObj instanceof String;
-      if (isString && isUufiSentinelString((String) messageObj, attributes)) {
-        outputLogger.info("Accepted UUFI string sentinel for %s", messageTag);
-        return device;
-      }
-
       Map<String, Object> message = isString ? null : mapCast(messageObj);
-      validateTimestamp(device, message, attributes);
+      validateTimestamp(device, message, attributes, schemaName);
 
-      if (!device.shouldProcessMessage(schemaName, getInstant(messageObj, attributes))) {
+      boolean bypassThrottle = "control_uufi".equals(schemaName)
+          || SUBSET_CONFIG_SCHEMAS.containsValue(schemaName);
+      if (!bypassThrottle
+          && !device.shouldProcessMessage(schemaName, getInstant(messageObj, attributes))) {
         outputLogger.trace("Ignoring device %s/%s (too soon)", deviceId, schemaName);
         return null;
       }
@@ -801,7 +808,9 @@ public class Validator {
       Map<String, String> attributes) {
     String schemaName = ofNullable(attributes.get(SCHEMA_NAME_KEY)).orElseGet(
         () -> messageSchema(attributes, message));
-    upgradeMessage(schemaName, message);
+    if (!SUBSET_CONFIG_SCHEMAS.containsValue(schemaName)) {
+      upgradeMessage(schemaName, message);
+    }
 
     // Assume the attributes know what they're doing when the schema name is provided explicitly.
     if (!attributes.containsKey(SCHEMA_NAME_KEY)) {
@@ -839,7 +848,7 @@ public class Validator {
   }
 
   private void validateTimestamp(ReportingDevice device, Map<String, Object> message,
-      Map<String, String> attributes) {
+      Map<String, String> attributes, String schemaName) {
     try {
       String timestampRaw = ifNotNullGet(message, m -> (String) m.get("timestamp"));
       if (timestampRaw != null && !RFC_3339_PATTERN.matcher(timestampRaw).matches()) {
@@ -852,7 +861,8 @@ public class Validator {
 
       String subTypeRaw = ofNullable(attributes.get(SUBTYPE_PROPERTY_KEY))
           .orElse(UNKNOWN_TYPE_DEFAULT);
-      boolean lastSeenValid = LAST_SEEN_SUBTYPES.contains(SubType.fromValue(subTypeRaw));
+      boolean lastSeenValid = !"control_uufi".equals(schemaName)
+          && LAST_SEEN_SUBTYPES.contains(SubType.fromValue(subTypeRaw));
       if (lastSeenValid) {
         if (publishTime != null) {
           device.updateLastSeen(Date.from(publishTime));
@@ -946,9 +956,14 @@ public class Validator {
       return false;
     }
     String source = attributes.get("source");
-    return "uufi".equals(attributes.get("gatewayId"))
-        || "udmis".equals(source)
-        || "pubsub+udmis".equals(source);
+    if (Strings.isNullOrEmpty(source)) {
+      return false;
+    }
+    String normalizedSource = source.startsWith(PUBSUB_SOURCE_PREFIX)
+        ? source.substring(PUBSUB_SOURCE_PREFIX.length()) : source;
+    return "udmis".equals(normalizedSource)
+        || (!NON_UUFI_SOURCES.contains(normalizedSource)
+            && !Strings.isNullOrEmpty(attributes.get("principal")));
   }
 
   private boolean shouldProcessMessage(Map<String, String> attributes, Object msgObject) {
@@ -969,33 +984,24 @@ public class Validator {
     String subType = attributes.get(SUBTYPE_PROPERTY_KEY);
     String subFolder = attributes.get(SUBFOLDER_PROPERTY_KEY);
     boolean ignore = isReplySubtype(subType);
-    boolean isUufiControl = "control_uufi".equals(messageSchema(attributes, msgObject));
+    String schemaName = messageSchema(attributes, msgObject);
+    boolean isUufiSpecial = "control_uufi".equals(schemaName)
+        || SUBSET_CONFIG_SCHEMAS.containsValue(schemaName);
     boolean process = subType == null
         || INTERESTING_TYPES.contains(subType)
         || SubFolder.UPDATE.value().equals(subFolder)
-        || isUufiControl;
+        || isUufiSpecial;
     return process && !ignore;
   }
 
   private boolean shouldValidateMessage(Map<String, String> attributes, String schemaName) {
-    if ("control_uufi".equals(schemaName)) {
+    if ("control_uufi".equals(schemaName) || SUBSET_CONFIG_SCHEMAS.containsValue(schemaName)) {
       return true;
     }
     String subType = attributes.get(SUBTYPE_PROPERTY_KEY);
     String category = attributes.get("category");
     boolean isConfig = CONFIG_CATEGORY.equals(category) || SubType.CONFIG.value().equals(subType);
     return !isConfig;
-  }
-
-  private boolean isUufiSentinelString(String raw, Map<String, String> attributes) {
-    if (raw == null || !isUufiMessage(attributes)) {
-      return false;
-    }
-    try (var parser = OBJECT_MAPPER.getFactory().createParser(raw)) {
-      return parser.nextToken() == JsonToken.VALUE_STRING && parser.nextToken() == null;
-    } catch (Exception e) {
-      return false;
-    }
   }
 
   private void writeDeviceOutCapture(Object message, Map<String, String> attributes,
@@ -1036,6 +1042,15 @@ public class Validator {
         && messageObj instanceof Map<?, ?> messageMap
         && messageMap.containsKey("control")) {
       return "control_uufi";
+    }
+    if (isUufiMessage(attributes)
+        && SubType.CONFIG.value().equals(attributes.get(SUBTYPE_PROPERTY_KEY))
+        && !Strings.isNullOrEmpty(attributes.get("deviceId"))
+        && !Strings.isNullOrEmpty(attributes.get(Common.SUBSET_KEY))) {
+      String subSetSchema = SUBSET_CONFIG_SCHEMAS.get(attributes.get(SUBFOLDER_PROPERTY_KEY));
+      if (subSetSchema != null) {
+        return subSetSchema;
+      }
     }
     return messageSchema(attributes);
   }

@@ -76,6 +76,7 @@ public class MessageValidator {
 
   private final Map<String, JsonSchema> schemaMap = Maps.newConcurrentMap();
   private final File schemaRoot;
+  private final String classpathPrefix;
 
   /**
    * Create a message validator for the given schema root path.
@@ -84,10 +85,27 @@ public class MessageValidator {
    */
   public MessageValidator(String schemaRootPath) {
     schemaRoot = new File(schemaRootPath);
+    classpathPrefix = null;
     if (!schemaRoot.isDirectory()) {
       throw new IllegalStateException(
           "Could not find schema directory " + schemaRoot.getAbsolutePath());
     }
+  }
+
+  private MessageValidator(String classpathPrefix, boolean fromClasspath) {
+    checkArgument(fromClasspath, "Internal classpath constructor requires fromClasspath=true");
+    this.schemaRoot = null;
+    this.classpathPrefix = classpathPrefix.replaceAll("^/+|/+$", "");
+  }
+
+  /**
+   * Create a message validator that loads schemas from classpath resources under the given prefix.
+   *
+   * @param resourcePrefix classpath resource directory prefix (e.g., "schema")
+   * @return configured MessageValidator
+   */
+  public static MessageValidator fromClasspath(String resourcePrefix) {
+    return new MessageValidator(resourcePrefix, true);
   }
 
   /**
@@ -138,9 +156,28 @@ public class MessageValidator {
    * @return list of validation results
    */
   public List<String> validateMessage(String subFolder, String data) {
-    JsonSchema schema = schemaMap.computeIfAbsent(subFolder, this::getSchema);
     try {
-      Set<ValidationMessage> report = schema.validate(OBJECT_MAPPER.readTree(data));
+      return validateNode(subFolder, OBJECT_MAPPER.readTree(data));
+    } catch (IOException ex) {
+      return ImmutableList.of(ex.getMessage());
+    }
+  }
+
+  /**
+   * Validate an in-memory object (e.g., Map or POJO) against the named schema.
+   *
+   * @param schemaName schema base name (without .json)
+   * @param payload in-memory payload object
+   * @return list of validation messages (empty if valid)
+   */
+  public List<String> validateObject(String schemaName, Object payload) {
+    return validateNode(schemaName, OBJECT_MAPPER.valueToTree(payload));
+  }
+
+  private List<String> validateNode(String schemaName, JsonNode node) {
+    JsonSchema schema = schemaMap.computeIfAbsent(schemaName, this::getSchema);
+    try {
+      Set<ValidationMessage> report = schema.validate(node);
       if (report.isEmpty()) {
         return ImmutableList.of();
       }
@@ -151,13 +188,26 @@ public class MessageValidator {
       throw exception;
     } catch (ValidationException e) {
       return e.getAllMessages();
-    } catch (IOException ex) {
-      return ImmutableList.of(ex.getMessage());
     }
   }
 
   private JsonSchema getSchema(String subFolder) {
+    if (classpathPrefix != null) {
+      return getClasspathSchema(classpathPrefix, subFolder + ".json");
+    }
     return getSchema(new File(schemaRoot, subFolder + ".json"));
+  }
+
+  private static JsonSchema getClasspathSchema(String prefix, String resourceFile) {
+    String path = prefix + "/" + resourceFile;
+    ClassLoader loader = MessageValidator.class.getClassLoader();
+    try (InputStream schemaStream = loader.getResourceAsStream(path)) {
+      checkState(schemaStream != null, "Could not find classpath schema resource " + path);
+      JsonNode rawSchema = OBJECT_MAPPER.readTree(schemaStream);
+      return getSchemaFactory(new ClasspathSchemaLoader(prefix, loader)).getSchema(rawSchema);
+    } catch (Exception e) {
+      throw new RuntimeException("While loading classpath schema " + path, e);
+    }
   }
 
   /**
@@ -211,6 +261,35 @@ public class MessageValidator {
           return Files.newInputStream(targetFile.toPath());
         } catch (Exception e) {
           throw new RuntimeException("While loading URL " + url, e);
+        }
+      };
+    }
+  }
+
+  static class ClasspathSchemaLoader implements SchemaLoader {
+
+    private final String prefix;
+    private final ClassLoader loader;
+
+    ClasspathSchemaLoader(String prefix, ClassLoader loader) {
+      this.prefix = prefix;
+      this.loader = loader;
+    }
+
+    @Override
+    public InputStreamSource getSchema(AbsoluteIri iri) {
+      return () -> {
+        String url = iri.toString();
+        try {
+          checkState(url.startsWith(RelativeDownloader.FILE_URL_PREFIX),
+              "Expected path to start with " + RelativeDownloader.FILE_URL_PREFIX);
+          String targetPath = prefix + "/"
+              + url.substring(RelativeDownloader.FILE_URL_PREFIX.length());
+          InputStream stream = loader.getResourceAsStream(targetPath);
+          checkState(stream != null, "Missing classpath schema ref " + targetPath);
+          return stream;
+        } catch (Exception e) {
+          throw new RuntimeException("While loading classpath URL " + url, e);
         }
       };
     }

@@ -1,30 +1,20 @@
 package com.google.bos.udmi.service.core;
 
-import static com.google.bos.udmi.service.access.IotAccessBase.MAX_CONFIG_LENGTH;
 import static com.google.bos.udmi.service.messaging.MessageDispatcher.messageHandlerFor;
-import static com.google.bos.udmi.service.pod.UdmiServicePod.UDMI_VERSION;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.udmi.util.Common.DEVICE_ID_KEY;
 import static com.google.udmi.util.Common.REGISTRY_ID_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
-import static com.google.udmi.util.Common.TIMESTAMP_KEY;
-import static com.google.udmi.util.Common.VERSION_KEY;
-import static com.google.udmi.util.GeneralUtils.compressJsonString;
 import static com.google.udmi.util.GeneralUtils.deepCopy;
 import static com.google.udmi.util.GeneralUtils.encodeBase64;
 import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
 import static com.google.udmi.util.GeneralUtils.fromJsonString;
-import static com.google.udmi.util.GeneralUtils.getSubMapDefault;
-import static com.google.udmi.util.GeneralUtils.getSubMapNull;
 import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
 import static com.google.udmi.util.GeneralUtils.ifNotTrueThen;
 import static com.google.udmi.util.GeneralUtils.ifTrueGet;
-import static com.google.udmi.util.GeneralUtils.isNotEmpty;
 import static com.google.udmi.util.GeneralUtils.isNullOrTruthy;
-import static com.google.udmi.util.JsonUtil.asMap;
-import static com.google.udmi.util.JsonUtil.getDate;
 import static com.google.udmi.util.JsonUtil.isoConvert;
 import static com.google.udmi.util.JsonUtil.mapCast;
 import static com.google.udmi.util.JsonUtil.stringify;
@@ -32,10 +22,11 @@ import static com.google.udmi.util.JsonUtil.stringifyTerse;
 import static com.google.udmi.util.JsonUtil.toStringMap;
 import static java.lang.String.format;
 import static java.util.Optional.ofNullable;
-import static udmi.schema.Envelope.SubFolder.INVALID;
 import static udmi.schema.Envelope.SubFolder.UPDATE;
 
 import com.google.bos.udmi.service.access.IotAccessBase;
+import com.google.bos.udmi.service.core.DeviceConfigService.ConfigMutationResult;
+import com.google.bos.udmi.service.core.DeviceConfigService.SubSetConfigSpec;
 import com.google.bos.udmi.service.messaging.ConfigUpdate;
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
@@ -55,9 +46,8 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.function.Consumer;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
@@ -71,11 +61,6 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
 
   public static final String IOT_ACCESS_COMPONENT = "iot-access";
   public static final String PAYLOAD_KEY = "payload";
-  private static final String RESET_CONFIG_VALUE = "reset_config";
-  private static final String BREAK_CONFIG_VALUE = "break_json";
-  private static final String EXTRA_FIELD_KEY = "extra_field";
-  private static final String BROKEN_CONFIG_JSON =
-      format("{ broken by %s == %s", EXTRA_FIELD_KEY, BREAK_CONFIG_VALUE);
   private static final String JSON_EMPTY_STRING = "\"\"";
   protected final MessageDispatcher dispatcher;
   private final MessageDispatcher sidecar;
@@ -149,26 +134,62 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return null;
   }
 
-  protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
-    // TODO: This should really be pushed down to ReflectProcessor, not sure why it's here.
-    SubFolder subFolder = envelope.subFolder;
-    debug(format("Modifying device config %s/%s/%s %s", envelope.deviceRegistryId,
-        envelope.deviceId, subFolder, envelope.transactionId));
+  protected ConfigMutationResult deleteUufiSubSetConfig(Envelope envelope) {
+    SubSetConfigSpec subSetSpec =
+        DeviceConfigService.validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
+    ConfigMutationResult result = DeviceConfigService.applySubSetConfigChange(
+        iotAccess, envelope, null, subSetSpec, this::debug);
+    reflectConfigUpdate(envelope, result.configJson(), null, true);
+    return result;
+  }
 
-    String configUpdate = iotAccess.modifyConfig(
-        envelope, previous -> updateConfig(previous, envelope, payload, newLastStart));
+  protected ConfigMutationResult processUufiConfigChange(Envelope envelope, Object payload) {
+    if (envelope.subSetKey != null) {
+      SubSetConfigSpec subSetSpec =
+          DeviceConfigService.validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
+      DeviceConfigService.validateSubSetEntryPayload(payload, subSetSpec, true);
+      ConfigMutationResult result = DeviceConfigService.applySubSetConfigChange(
+          iotAccess, envelope, mapCast(payload), subSetSpec, this::debug);
+      reflectConfigUpdate(envelope, result.configJson(), null, true);
+      return result;
+    }
+    ConfigMutationResult result = DeviceConfigService.applyWholeBlockConfigChange(
+        iotAccess, envelope, payload, null, false, true, this::debug, this::warn);
+    reflectConfigUpdate(envelope, result.configJson(), null, false);
+    return result;
+  }
 
+  private String reflectConfigUpdate(Envelope envelope, String configUpdate, Date newLastStart,
+      boolean clearSubSetKey) {
     if (configUpdate == null) {
       return null;
     }
     Envelope useAttributes = deepCopy(envelope);
     ifNotNullThen(newLastStart, start -> useAttributes.subType = SubType.CONFIG);
     useAttributes.subFolder = UPDATE;
+    if (clearSubSetKey) {
+      useAttributes.subSetKey = null;
+    }
     checkState(useAttributes.subType == SubType.CONFIG);
-    debug("Acknowledging config/%s %s %s", subFolder, useAttributes.transactionId,
+    debug("Acknowledging config/%s %s %s", envelope.subFolder, useAttributes.transactionId,
         isoConvert(newLastStart));
     reflectMessage(useAttributes, configUpdate);
     return configUpdate;
+  }
+
+  protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
+    // Internal reflector/state path (preserves legacy sequencer backdoors).
+    if (newLastStart == null && envelope.subSetKey != null) {
+      SubSetConfigSpec subSetSpec =
+          DeviceConfigService.validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
+      DeviceConfigService.validateSubSetEntryPayload(payload, subSetSpec, false);
+      ConfigMutationResult result = DeviceConfigService.applySubSetConfigChange(
+          iotAccess, envelope, mapCast(payload), subSetSpec, this::debug);
+      return reflectConfigUpdate(envelope, result.configJson(), null, true);
+    }
+    ConfigMutationResult result = DeviceConfigService.applyWholeBlockConfigChange(
+        iotAccess, envelope, payload, newLastStart, true, false, this::debug, this::warn);
+    return reflectConfigUpdate(envelope, result.configJson(), newLastStart, false);
   }
 
   protected void reflectError(SubType subType, BundleException bundleException) {
@@ -268,9 +289,17 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     target.withEnvelope(envelope).publish(message);
   }
 
-  private void mungeConfigDebug(Envelope attributes, Object lastConfig, String reason) {
-    debug("Munge config %s, %s/%s last_config %s %s", reason,
-        attributes.deviceRegistryId, attributes.deviceId, lastConfig, attributes.transactionId);
+  protected void publishUufiSidecarOrMain(Envelope envelope, Object message,
+      @Nullable String uufiTopic) {
+    MessageDispatcher target = sidecar != null ? sidecar : dispatcher;
+    if (target instanceof MessageDispatcherImpl impl) {
+      Bundle bundle = impl.makeMessageBundle(envelope, message);
+      bundle.uufiChannel = true;
+      bundle.uufiTopic = uufiTopic;
+      impl.publishBundle(bundle);
+    } else {
+      target.withEnvelope(envelope).publish(message);
+    }
   }
 
   private void reflectInvalidEnvelope(BundleException bundleException, String invalid) {
@@ -294,96 +323,6 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     envelope.source = source;
     envelope.principal = principal;
     return envelope;
-  }
-
-  private String updateConfig(Entry<Long, String> previous, Envelope attributes,
-      Object rawPayload, Date newLastStart) {
-    if (rawPayload instanceof String stringPayload) {
-      return stringPayload;
-    }
-    Map<String, Object> updatePayload = mapCast(rawPayload);
-    Object extraField = ifNotNullGet(updatePayload, p -> p.remove(EXTRA_FIELD_KEY));
-    boolean resetConfig = RESET_CONFIG_VALUE.equals(extraField);
-    boolean breakConfig = BREAK_CONFIG_VALUE.equals(extraField);
-    final Map<String, Object> payload;
-
-    final String reason;
-
-    if (resetConfig) {
-      reason = Objects.toString(extraField);
-      payload = new HashMap<>();
-    } else if (breakConfig) {
-      mungeConfigDebug(attributes, "undefined", (String) extraField);
-      return BROKEN_CONFIG_JSON;
-    } else if (newLastStart != null) {
-      String prevVal = previous != null ? previous.getValue() : null;
-      payload = asMap(isNotEmpty(prevVal) ? prevVal : EMPTY_JSON);
-      augmentPayload(payload, attributes.transactionId, previous.getKey());
-      String update = updateWithLastStart(payload, newLastStart);
-      ifNotNullThen(update,
-          () -> mungeConfigDebug(attributes, payload.get(TIMESTAMP_KEY), "last_start"));
-      return update;
-    } else if (attributes.subFolder == UPDATE) {
-      reason = "update";
-      payload = new HashMap<>(updatePayload);
-    } else {
-      ifNotNullThen(extraField,
-          field -> warn(format("Ignoring unknown %s value %s", EXTRA_FIELD_KEY, extraField)));
-      try {
-        String prevVal = previous != null ? previous.getValue() : null;
-        payload = asMap(isNotEmpty(prevVal) ? prevVal : EMPTY_JSON);
-        reason = ifNotNullGet(attributes.subFolder, SubFolder::value, null);
-      } catch (Exception e) {
-        throw new PreviousParseException("parsing previous config", e);
-      }
-    }
-
-    ifNotNullThen(updatePayload, p -> updatePayload.remove(TIMESTAMP_KEY));
-    ifNotNullThen(updatePayload, p -> updatePayload.remove(VERSION_KEY));
-
-    if (attributes.subFolder != null && attributes.subFolder != UPDATE
-        && attributes.subFolder != INVALID) {
-      payload.put(attributes.subFolder.value(), updatePayload);
-    }
-
-    String updateTimestamp = isoConvert();
-    payload.put(TIMESTAMP_KEY, updateTimestamp);
-    payload.put(VERSION_KEY, UDMI_VERSION);
-
-    augmentPayload(payload, attributes.transactionId, previous.getKey());
-    mungeConfigDebug(attributes, updateTimestamp, reason);
-    return compressJsonString(payload, MAX_CONFIG_LENGTH);
-  }
-
-  private void augmentPayload(Map<String, Object> payload, String transactionId, Long version) {
-    try {
-      Map<String, Object> asMap = getSubMapNull(getSubMapNull(payload, "system"), "testing");
-      ifNotNullThen(asMap, map -> map.put("transaction_id", transactionId));
-      ifNotNullThen(asMap, map -> map.put("config_base", version));
-    } catch (Exception e) {
-      warn("Could not augment config with transactionId %s", transactionId);
-    }
-  }
-
-  private String updateWithLastStart(Map<String, Object> oldPayload, Date newLastStart) {
-    Map<String, Object> oldSystem = getSubMapNull(oldPayload, "system");
-    Map<String, Object> oldOperation = getSubMapNull(oldSystem, "operation");
-    if (oldOperation == null) {
-      return null;
-    }
-
-    Date oldLastStart = getDate((String) oldOperation.get("last_start"));
-    boolean shouldUpdate = oldLastStart == null || oldLastStart.before(newLastStart);
-    debug("Last start was %s, now %s, updating %s", isoConvert(oldLastStart),
-        isoConvert(newLastStart), shouldUpdate);
-    if (!shouldUpdate) {
-      return null;
-    }
-
-    Map<String, Object> newSystem = getSubMapDefault(oldPayload, "system");
-    Map<String, Object> newOperation = getSubMapDefault(newSystem, "operation");
-    newOperation.put("last_start", newLastStart);
-    return stringify(oldPayload);
   }
 
   /**

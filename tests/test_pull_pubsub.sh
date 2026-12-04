@@ -52,6 +52,21 @@ echo '[
       "publishTime": "2026-07-16T12:00:00Z",
       "data": "eyJmb28iOiJiYXIifQ=="
     }
+  },
+  {
+    "message": {
+      "attributes": {
+        "deviceId": "test-device",
+        "deviceRegistryId": "test-registry",
+        "subFolder": "pointset",
+        "subType": "config",
+        "subSetKey": "zone_temp",
+        "schemaVersion": "1.5.7",
+        "configVersion": "4"
+      },
+      "publishTime": "2026-07-16T12:00:00Z",
+      "data": "eyJzZXRfdmFsdWUiOjIyLjV9"
+    }
   }
 ]'
 EOF
@@ -62,7 +77,7 @@ export PATH="$TMP_BIN:$PATH"
 
 echo "Running pull_pubsub tests..."
 output_file=$(mktemp)
-bin/pull_pubsub //pubsub/test-project/test-namespace+test-suffix 2>/dev/null | head -n 3 > "$output_file"
+bin/pull_pubsub //pubsub/test-project/test-namespace+test-suffix 2>/dev/null | head -n 4 > "$output_file"
 
 echo "Verifying stdout output lines..."
 output=$(cat "$output_file")
@@ -71,10 +86,12 @@ rm -f "$output_file"
 line1=$(echo "$output" | sed -n '1p')
 line2=$(echo "$output" | sed -n '2p')
 line3=$(echo "$output" | sed -n '3p')
+line4=$(echo "$output" | sed -n '4p')
 
 echo "Line 1: $line1"
 echo "Line 2: $line2"
 echo "Line 3: $line3"
+echo "Line 4: $line4"
 
 # Verify deviceId in line 1 is "test-device"
 id1=$(echo "$line1" | jq -r '.envelope.deviceId')
@@ -100,6 +117,18 @@ if [[ $id3 == "null" ]]; then
     echo "PASS: Line 3 deviceId is 'null'"
 else
     echo "FAIL: Line 3 deviceId is '$id3' (expected 'null')"
+    exit 1
+fi
+
+# Verify subSetKey in line 4 is "zone_temp" and omitted in line 1
+sub1=$(echo "$line1" | jq -r '.envelope | has("subSetKey")')
+sub4=$(echo "$line4" | jq -r '.envelope.subSetKey')
+sv4=$(echo "$line4" | jq -r '.envelope.schemaVersion')
+cv4=$(echo "$line4" | jq -r '.envelope.configVersion')
+if [[ $sub1 == "false" && $sub4 == "zone_temp" && $sv4 == "1.5.7" && $cv4 == "4" ]]; then
+    echo "PASS: Line 4 subSetKey/schemaVersion/configVersion extracted and omitted when absent"
+else
+    echo "FAIL: Unexpected extraction (line1 has=$sub1, line4 sub=$sub4 sv=$sv4 cv=$cv4)"
     exit 1
 fi
 

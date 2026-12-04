@@ -1,0 +1,129 @@
+#!/bin/bash -e
+
+# UUFI subSetKey Partial Config Test Client
+# Standalone test for partial subSetKey config replacement, sibling preservation,
+# single-entry queries, and UufiControl delete/missing semantics.
+
+CLIENT_ID="uufi-test-config"
+source "$(dirname "$0")/test_uufi_setup" "$@"
+
+# 1. UUFI Handshake
+uufi_handshake
+
+# 2. Seed baseline whole-block pointset config so sibling preservation works standalone
+echo "Starting subSetKey partial config lifecycle test..."
+SIBLING_KEY="filter_differential_pressure_setpoint"
+SUBSET_KEY="cooling_request_count"
+WHOLE_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset"
+SUBSET_TOPIC="$WHOLE_TOPIC/$SUBSET_KEY"
+
+SUBSET_REPLY_FILE=$(mktemp)
+TEMP_FILES+=("$SUBSET_REPLY_FILE")
+
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SEED_TXN="${TXN_ID}-seed"
+SEED_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SEED_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"points\":{\"$SIBLING_KEY\":{\"set_value\":42}}}}"
+uufi_config_rpc "$WHOLE_TOPIC" "$SEED_TXN" "$SEED_MSG" "$SUBSET_REPLY_FILE"
+SEED_VAL=$(jq -r ".payload.points.${SIBLING_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+if [[ "$SEED_VAL" != "42" ]]; then
+    echo "ERROR: Unexpected baseline seed Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Baseline pointset seed SUCCESS!"
+
+# 3. Value-only subSetKey replacement (full PointPointsetConfig entry with schemaVersion + configVersion)
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_SET_TXN="${TXN_ID}-subset-set"
+SUB_SET_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"schemaVersion\":\"1.5.7\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"units\":\"No-units\",\"set_value\":5}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_SET_TXN" "$SUB_SET_MSG" "$SUBSET_REPLY_FILE"
+SUB_ACK_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_UNITS=$(jq -r '.payload.units // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_SCHEMA_VER=$(jq -r '.schemaVersion // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_CFG_VER=$(jq -r '.configVersion // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_VER=$(jq -r '.payload.version // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_TS=$(jq -r '.payload.timestamp // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_ACK_KEY" != "$SUBSET_KEY" || "$SUB_ACK_VAL" != "5" || "$SUB_ACK_UNITS" != "No-units" || -z "$SUB_ACK_SCHEMA_VER" || -z "$SUB_ACK_CFG_VER" || -n "$SUB_ACK_VER" || -n "$SUB_ACK_TS" ]]; then
+    echo "ERROR: Unexpected subSetKey replace Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey value-only replace SUCCESS (configVersion=$SUB_ACK_CFG_VER, schemaVersion=$SUB_ACK_SCHEMA_VER)!"
+
+# 3b. Stale configVersion precondition -> control.result="error"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STALE_TXN="${TXN_ID}-subset-stale"
+STALE_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"schemaVersion\":\"1.5.7\",\"configVersion\":\"0\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$STALE_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"set_value\":99}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$STALE_TXN" "$STALE_MSG" "$SUBSET_REPLY_FILE"
+STALE_RES=$(jq -r '.payload.control.result // empty' < "$SUBSET_REPLY_FILE")
+STALE_LVL=$(jq -r '.payload.control.status.level // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$STALE_RES" != "error" || "$STALE_LVL" != "500" ]]; then
+    echo "ERROR: Expected configVersion conflict error, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey stale configVersion conflict rejection SUCCESS!"
+
+# 4. Verify sibling preservation via whole-block query
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_SIB_TXN="${TXN_ID}-subset-sib"
+SUB_SIB_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SIB_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "$WHOLE_TOPIC" "$SUB_SIB_TXN" "$SUB_SIB_MSG" "$SUBSET_REPLY_FILE"
+SIB_ORIG=$(jq -r ".payload.points.${SIBLING_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+SIB_NEW=$(jq -r ".payload.points.${SUBSET_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+if [[ "$SIB_ORIG" != "42" || "$SIB_NEW" != "5" ]]; then
+    echo "ERROR: Sibling preservation check failed: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey sibling preservation SUCCESS!"
+
+# 5. Single-entry subSetKey Query (present)
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_QRY1_TXN="${TXN_ID}-subset-qry1"
+SUB_QRY1_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_QRY1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY1_TXN" "$SUB_QRY1_MSG" "$SUBSET_REPLY_FILE"
+SUB_QRY1_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
+SUB_QRY1_VER=$(jq -r '.payload.version // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_QRY1_VAL" != "5" || -n "$SUB_QRY1_VER" ]]; then
+    echo "ERROR: Unexpected single-entry query reply: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey single-entry Query (present) SUCCESS!"
+
+# 6. First UufiControl delete action -> control.result="deleted"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_DEL1_TXN="${TXN_ID}-subset-del1"
+SUB_DEL1_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_DEL1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"delete\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL1_TXN" "$SUB_DEL1_MSG" "$SUBSET_REPLY_FILE"
+SUB_DEL1_RES=$(jq -r '.payload.control.result // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL1_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_DEL1_RES" != "deleted" || "$SUB_DEL1_KEY" != "$SUBSET_KEY" ]]; then
+    echo "ERROR: Expected control.result='deleted' Ack on first delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey first delete -> control.result='deleted' SUCCESS!"
+
+# 7. Second UufiControl delete action -> control.result="missing"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_DEL2_TXN="${TXN_ID}-subset-del2"
+SUB_DEL2_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_DEL2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"delete\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL2_TXN" "$SUB_DEL2_MSG" "$SUBSET_REPLY_FILE"
+SUB_DEL2_RES=$(jq -r '.payload.control.result // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL2_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_DEL2_RES" != "missing" || "$SUB_DEL2_KEY" != "$SUBSET_KEY" ]]; then
+    echo "ERROR: Expected control.result='missing' Ack on second delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey second delete -> control.result='missing' SUCCESS!"
+
+# 8. Single-entry Query after deletion -> control.result="missing"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_QRY2_TXN="${TXN_ID}-subset-qry2"
+SUB_QRY2_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_QRY2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY2_TXN" "$SUB_QRY2_MSG" "$SUBSET_REPLY_FILE"
+SUB_QRY2_RES=$(jq -r '.payload.control.result // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_QRY2_RES" != "missing" ]]; then
+    echo "ERROR: Expected control.result='missing' on post-delete query, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey post-delete Query -> control.result='missing' SUCCESS!"
+
+echo "UUFI Config subSetKey Integration Test PASSED"

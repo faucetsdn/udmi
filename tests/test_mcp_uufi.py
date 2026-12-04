@@ -29,6 +29,7 @@ class TestUUFIProvider(unittest.TestCase):
             client_id="test_client",
             prefix="",
             auto_connect=False,
+            offline_capture=True,
         )
 
     def test_topic_formatting(self):
@@ -39,13 +40,55 @@ class TestUUFIProvider(unittest.TestCase):
         t2 = self.provider.get_topic("config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
         self.assertEqual(t2, "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset")
 
+        t2_sub = self.provider.get_topic(
+            "config",
+            "pointset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_set_key="zone_temp",
+        )
+        self.assertEqual(t2_sub, "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp")
+
         provider_ns = UUFIProvider(
             project_spec="//mqtt/localhost:18833/my_prefix",
             prefix="my_prefix",
             auto_connect=False,
+            offline_capture=True,
         )
         t3 = provider_ns.get_topic("model", "system", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
         self.assertEqual(t3, "/my_prefix/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/model/system")
+
+        t3_sub = provider_ns.get_topic(
+            "config",
+            "blobset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_set_key="_iot_endpoint_config",
+        )
+        self.assertEqual(
+            t3_sub,
+            "/my_prefix/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/blobset/_iot_endpoint_config",
+        )
+
+        # Multi-segment MQTT prefix support (uufi.md §2.2)
+        provider_multi = UUFIProvider(
+            project_spec="//mqtt/localhost:18833",
+            prefix="/org/env/team/",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        t_multi = provider_multi.get_topic(
+            "config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="zone_temp"
+        )
+        self.assertEqual(t_multi, "/org/env/team/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp")
+        self.assertEqual(
+            UUFIProvider._parse_uufi_topic_segments(t_multi),
+            ("ZZ-TRI-FECTA", "AHU-1", "config", "pointset", "zone_temp"),
+        )
+        self.assertEqual(
+            UUFIProvider._parse_uufi_topic_segments("uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset"),
+            (None, None, None, None, None),
+        )
 
     def test_pubsub_uri_parsing_and_port_rejection(self):
         """Verifies canonical pubsub:// parsing, :port prohibition, and //pubsub/ rejection."""
@@ -68,7 +111,7 @@ class TestUUFIProvider(unittest.TestCase):
             UUFIProvider(project_spec="pubsub://user@my-gcp-project:8085/udmi_uufi", auto_connect=False)
 
     def test_envelope_creation(self):
-        """Verifies mandatory envelope fields, null query payloads, and string sentinels."""
+        """Verifies mandatory envelope fields, non-dict rejection, and UufiControl payloads."""
         env = self.provider.create_envelope(
             sub_type="config",
             sub_folder="system",
@@ -89,25 +132,95 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertTrue(env["payload"]["timestamp"].endswith("Z"))
         self.assertEqual(env["payload"]["software"]["system"], "2.0.0")
 
-        # Null query payload must remain None
+        # UufiControl query payload must inject version/timestamp
         q_env = self.provider.create_envelope(
             sub_type="state",
             sub_folder="pointset",
             registry_id="ZZ-TRI-FECTA",
             device_id="AHU-1",
-            inner_payload=None,
+            inner_payload={"control": {"action": "query"}},
         )
-        self.assertIsNone(q_env["payload"])
+        self.assertEqual(q_env["payload"]["control"], {"action": "query"})
+        self.assertEqual(q_env["payload"]["version"], "1.5.7")
+        self.assertTrue(q_env["payload"]["timestamp"].endswith("Z"))
 
-        # String sentinel must not have version/timestamp injected
-        s_env = self.provider.create_envelope(
+        # None and bare string payloads must be rejected fail-fast
+        with self.assertRaises(TypeError):
+            self.provider.create_envelope(
+                sub_type="state",
+                sub_folder="pointset",
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-1",
+                inner_payload=None,
+            )
+
+        # UufiControl payload on sub_set_key config channel MUST inject version/timestamp
+        c_env = self.provider.create_envelope(
             sub_type="config",
             sub_folder="pointset",
             registry_id="ZZ-TRI-FECTA",
             device_id="AHU-1",
-            inner_payload="delete",
+            inner_payload={"control": {"action": "delete"}},
+            sub_set_key="zone_temp",
         )
-        self.assertEqual(s_env["payload"], "delete")
+        self.assertEqual(c_env["subSetKey"], "zone_temp")
+        self.assertEqual(c_env["payload"]["control"], {"action": "delete"})
+        self.assertEqual(c_env["payload"]["version"], "1.5.7")
+        self.assertTrue(c_env["payload"]["timestamp"].endswith("Z"))
+
+        # Bare string payload must be rejected fail-fast
+        with self.assertRaises(TypeError):
+            self.provider.create_envelope(
+                sub_type="config",
+                sub_folder="pointset",
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-1",
+                inner_payload="delete",
+                sub_set_key="zone_temp",
+            )
+
+        # Value-only config entry dict with sub_set_key must NOT inject version/timestamp,
+        # and MUST stamp schemaVersion and optional configVersion on the envelope.
+        v_env = self.provider.create_envelope(
+            sub_type="config",
+            sub_folder="pointset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            inner_payload={"set_value": 22.5},
+            sub_set_key="zone_temp",
+            config_version="4",
+        )
+        self.assertEqual(v_env["subSetKey"], "zone_temp")
+        self.assertEqual(v_env["schemaVersion"], "1.5.7")
+        self.assertEqual(v_env["configVersion"], "4")
+        self.assertEqual(v_env["payload"], {"set_value": 22.5})
+        self.assertNotIn("version", v_env["payload"])
+        self.assertNotIn("timestamp", v_env["payload"])
+
+        with self.assertRaises(ValueError):
+            self.provider.create_envelope(
+                sub_type="config",
+                sub_folder="pointset",
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-1",
+                inner_payload={"set_value": 22.5},
+                sub_set_key="zone_temp",
+                config_version="not-a-number",
+            )
+
+    def test_disconnected_publish_fails_fast(self):
+        """Verifies live provider (offline_capture=False) raises ConnectionError when disconnected."""
+        live_mqtt = UUFIProvider(project_spec="//mqtt/localhost:18833", auto_connect=False)
+        with self.assertRaises(ConnectionError):
+            live_mqtt.publish_config("ZZ-TRI-FECTA", "AHU-1", "pointset", {"points": {}})
+        with self.assertRaises(ConnectionError):
+            live_mqtt.delete_config("ZZ-TRI-FECTA", "AHU-1", "pointset", "zone_temp")
+        with self.assertRaises(ConnectionError):
+            live_mqtt.query_config("ZZ-TRI-FECTA", "AHU-1", "pointset")
+
+        live_ps = UUFIProvider(project_spec="pubsub://tester@my-proj/udmi_uufi", auto_connect=False)
+        with self.assertRaises(ConnectionError):
+            live_ps.publish_config("ZZ-TRI-FECTA", "AHU-1", "pointset", {"points": {}})
 
     def test_publish_config_records_publication(self):
         """Verifies publish_config constructs compliant message and records it."""
@@ -126,7 +239,7 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(msgs[0]["envelope"]["payload"]["version"], "1.5.7")
 
     def test_publish_config_wait_for_ack_progress_and_success(self):
-        """Verifies wait_for_ack ignores self-echo, records level<500 progress, resolves on Ack."""
+        """Verifies wait_for_ack ignores self-echo, keeps open on status without result, resolves on Ack."""
         def _simulate_ack_sequence():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -137,7 +250,7 @@ class TestUUFIProvider(unittest.TestCase):
             # 1. Self-echo (non-udmis source) must be ignored
             self.provider.inject_inbound_message(topic, req_env)
 
-            # 2. Interim progress (level 200) must keep waiter open
+            # 2. Interim progress (no control.result, level 200) must keep waiter open
             self.provider.inject_inbound_message(
                 topic,
                 {
@@ -156,6 +269,31 @@ class TestUUFIProvider(unittest.TestCase):
                                 "message": "Applying config step 1/2",
                                 "category": "system.config.receive",
                                 "level": 200,
+                                "timestamp": "2026-11-24T19:00:01Z",
+                            }
+                        },
+                    },
+                },
+            )
+            # 2b. Interim status with level 500 but NO control.result must STILL keep waiter open
+            self.provider.inject_inbound_message(
+                topic,
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-22",
+                    "transactionId": tx_id,
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {
+                        "version": "1.5.7",
+                        "timestamp": "2026-11-24T19:00:01Z",
+                        "control": {
+                            "status": {
+                                "message": "Transient retryable backend error",
+                                "category": "system.config.receive",
+                                "level": 500,
                                 "timestamp": "2026-11-24T19:00:01Z",
                             }
                         },
@@ -197,12 +335,21 @@ class TestUUFIProvider(unittest.TestCase):
         worker.join()
 
         self.assertEqual(res["status"], "ACKNOWLEDGED")
-        self.assertEqual(len(res["progress"]), 1)
+        self.assertEqual(len(res["progress"]), 2)
         self.assertEqual(res["progress"][0]["control"]["status"]["level"], 200)
+        self.assertEqual(res["progress"][1]["control"]["status"]["level"], 500)
         self.assertEqual(res["ack"]["points"]["temp"]["set_value"], 22.0)
 
     def test_publish_config_wait_for_ack_control_error_raises(self):
-        """Verifies terminal control reply (level >= 500) raises RuntimeError."""
+        """Verifies terminal control reply (control.result='error') raises RuntimeError and control smuggling is rejected."""
+        with self.assertRaises(ValueError):
+            self.provider.publish_config(
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-22",
+                sub_folder="pointset",
+                payload={"control": {"action": "delete"}},
+            )
+
         def _simulate_error():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -221,12 +368,13 @@ class TestUUFIProvider(unittest.TestCase):
                         "version": "1.5.7",
                         "timestamp": "2026-11-24T19:00:01Z",
                         "control": {
+                            "result": "error",
                             "status": {
-                                "message": "Unsupported string sentinel",
-                                "category": "system.config.parse",
+                                "message": "Schema validation failed",
+                                "category": "validation.device.schema",
                                 "level": 500,
                                 "timestamp": "2026-11-24T19:00:01Z",
-                            }
+                            },
                         },
                     },
                 },
@@ -240,23 +388,32 @@ class TestUUFIProvider(unittest.TestCase):
                 registry_id="ZZ-TRI-FECTA",
                 device_id="AHU-22",
                 sub_folder="pointset",
-                payload="unknown_sentinel",
+                payload={"points": {"temp": {"set_value": 22}}},
                 wait_for_ack=True,
                 timeout_sec=2.0,
             )
         worker.join()
-        self.assertIn("Unsupported string sentinel", str(ctx.exception))
-        # Verify string sentinel was published verbatim without dict wrapping
-        self.assertEqual(self.provider.get_published_messages()[-1]["envelope"]["payload"], "unknown_sentinel")
+        self.assertIn("Schema validation failed", str(ctx.exception))
 
-    def test_pubsub_unwrapped_query_and_sentinel_ack(self):
-        """Verifies PubSub unwrapped publish/receive, principal filtering, and string sentinel replies."""
-        ps = UUFIProvider(project_spec="pubsub://tester@my-proj/udmi_uufi", auto_connect=False)
+    def test_pubsub_unwrapped_query_and_control_result_ack(self):
+        """Verifies PubSub unwrapped publish/receive, principal filtering, and structured missing result."""
+        ps = UUFIProvider(
+            project_spec="pubsub://tester@my-proj/udmi_uufi",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        missing_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:01Z",
+            "control": {"result": "missing"},
+        }
 
         def _simulate_ps_reply():
             time.sleep(0.05)
             rec = ps.get_published_messages()[-1]
-            self.assertEqual(rec["data"], b"null")
+            req_data = json.loads(rec["data"].decode("utf-8"))
+            self.assertEqual(req_data["control"], {"action": "query"})
+            self.assertEqual(req_data["version"], "1.5.7")
             self.assertEqual(rec["attributes"]["subType"], "state")
             self.assertEqual(rec["attributes"]["subFolder"], "blobset")
             self.assertEqual(rec["attributes"]["principal"], "tester@")
@@ -276,7 +433,7 @@ class TestUUFIProvider(unittest.TestCase):
                 {"wrong": True},
             )
 
-            # Matching principal with string sentinel "missing"
+            # Matching principal with UufiControl result="missing"
             ps.inject_inbound_pubsub_message(
                 {
                     "subType": "state",
@@ -287,24 +444,101 @@ class TestUUFIProvider(unittest.TestCase):
                     "source": "pubsub+udmis",
                     "principal": "tester@",
                 },
-                "missing",
+                missing_reply,
             )
 
         worker = threading.Thread(target=_simulate_ps_reply)
         worker.start()
         reply = ps.query_state("ZZ-TRI-FECTA", "AHU-99", sub_folder="blobset", timeout_sec=2.0)
         worker.join()
-        self.assertEqual(reply, "missing")
+        self.assertEqual(reply, {"found": False, "data": None})
 
-    def test_update_system_model(self):
-        """Verifies update_system_model publishes on model/system."""
-        res = self.provider.update_system_model(
-            registry_id="ZZ-TRI-FECTA",
-            device_id="AHU-22",
-            payload={"software": {"system": "3.1.0"}},
+    def test_pubsub_control_error_echoing_invalid_subset_key_not_dropped(self):
+        """Verifies _handle_inbound_pubsub delivers control errors even when echoed subSetKey is invalid."""
+        ps = UUFIProvider(
+            project_spec="pubsub://tester@my-proj/udmi_uufi",
+            auto_connect=False,
+            offline_capture=True,
         )
-        self.assertEqual(res["status"], "DISPATCHED")
-        self.assertEqual(res["topic"], "/uufi/r/ZZ-TRI-FECTA/d/AHU-22/c/model/system")
+        ev = threading.Event()
+        tx_id = "UUFI:bad-key-echo"
+        ps._pending_responses[tx_id] = {
+            "event": ev,
+            "response": None,
+            "require_system_source": True,
+            "require_principal_match": True,
+            "expected_registry_id": "ZZ-TRI-FECTA",
+            "expected_device_id": "AHU-1",
+            "expected_sub_type": "config",
+            "expected_sub_folder": "pointset",
+            "expected_sub_set_key": "BadKey",
+            "progress": [],
+        }
+        ps.inject_inbound_pubsub_message(
+            {
+                "subType": "config",
+                "subFolder": "pointset",
+                "subSetKey": "BadKey",
+                "deviceRegistryId": "ZZ-TRI-FECTA",
+                "deviceId": "AHU-1",
+                "transactionId": tx_id,
+                "source": "pubsub+udmis",
+                "principal": "tester@",
+            },
+            {
+                "version": "1.5.7",
+                "timestamp": "2026-11-24T19:00:01Z",
+                "control": {
+                    "result": "error",
+                    "status": {
+                        "message": "Invalid subSetKey: BadKey",
+                        "category": "system.config.parse",
+                        "level": 500,
+                        "timestamp": "2026-11-24T19:00:01Z",
+                    },
+                },
+            },
+        )
+        self.assertTrue(ev.is_set(), "Inbound PubSub error echoing invalid subSetKey must wake waiter")
+        self.assertEqual(ps._pending_responses[tx_id]["error"]["message"], "Invalid subSetKey: BadKey")
+
+    def test_query_cloud_model_correlated_response(self):
+        """Verifies query_cloud_model publishes UufiControl action='query' on model/cloud."""
+        def _simulate_cloud_response():
+            time.sleep(0.05)
+            msgs = self.provider.get_published_messages()
+            req_rec = msgs[-1]
+            self.assertEqual(
+                req_rec["topic"], "/uufi/r/ZZ-TRI-FECTA/d/AHU-22/c/model/cloud"
+            )
+            req_env = req_rec["envelope"]
+            self.assertEqual(req_env["payload"]["control"], {"action": "query"})
+            self.provider.inject_inbound_message(
+                req_rec["topic"],
+                {
+                    "subType": "model",
+                    "subFolder": "cloud",
+                    "transactionId": req_env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-22",
+                    "payload": {
+                        "version": "1.5.7",
+                        "num_id": "987654321",
+                        "auth_type": "ES256",
+                    },
+                },
+            )
+
+        worker = threading.Thread(target=_simulate_cloud_response)
+        worker.start()
+        reply = self.provider.query_cloud_model(
+            registry_id="ZZ-TRI-FECTA", device_id="AHU-22", timeout_sec=2.0
+        )
+        worker.join()
+        self.assertTrue(reply["found"])
+        self.assertEqual(reply["data"]["num_id"], "987654321")
 
     def test_inbound_event_buffering_and_polling(self):
         """Verifies event ring buffer, cursor incrementation, and filtering."""
@@ -379,7 +613,7 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(self.provider.handshake_status, "ACTIVE")
 
     def test_query_state_correlated_response(self):
-        """Verifies query_state publishes single-channel null-payload query on state/<subFolder>."""
+        """Verifies query_state publishes UufiControl action='query' on state/<subFolder>."""
         def _simulate_state_response():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -391,7 +625,8 @@ class TestUUFIProvider(unittest.TestCase):
                 req_env = req_rec["envelope"]
                 self.assertEqual(req_env["subType"], "state")
                 self.assertEqual(req_env["subFolder"], "blobset")
-                self.assertIsNone(req_env["payload"])
+                self.assertEqual(req_env["payload"]["control"], {"action": "query"})
+                self.assertEqual(req_env["payload"]["version"], "1.5.7")
                 tx_id = req_env["transactionId"]
                 state_reply = {
                     "subType": "state",
@@ -421,10 +656,11 @@ class TestUUFIProvider(unittest.TestCase):
         )
         worker.join()
 
-        self.assertEqual(reply["blobs"]["system"]["phase"], "applied")
+        self.assertTrue(reply["found"])
+        self.assertEqual(reply["data"]["blobs"]["system"]["phase"], "applied")
 
     def test_query_system_model_correlated_response(self):
-        """Verifies query_system_model publishes single-channel null-payload query on model/system."""
+        """Verifies query_system_model publishes UufiControl action='query' on model/system."""
         def _simulate_model_response():
             time.sleep(0.05)
             msgs = self.provider.get_published_messages()
@@ -436,7 +672,8 @@ class TestUUFIProvider(unittest.TestCase):
                 req_env = req_rec["envelope"]
                 self.assertEqual(req_env["subType"], "model")
                 self.assertEqual(req_env["subFolder"], "system")
-                self.assertIsNone(req_env["payload"])
+                self.assertEqual(req_env["payload"]["control"], {"action": "query"})
+                self.assertEqual(req_env["payload"]["version"], "1.5.7")
                 tx_id = req_env["transactionId"]
                 model_reply = {
                     "subType": "model",
@@ -465,7 +702,8 @@ class TestUUFIProvider(unittest.TestCase):
         )
         worker.join()
 
-        self.assertEqual(reply["hardware"]["make"], "Bosch")
+        self.assertTrue(reply["found"])
+        self.assertEqual(reply["data"]["hardware"]["make"], "Bosch")
 
     def test_mqtt_inbound_filters_other_principal(self):
         """Verifies MQTT inbound messages addressed to another principal are ignored."""
@@ -541,8 +779,8 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertNotIn("wrong_channel", res["ack"])
         self.assertEqual(res["ack"]["points"]["temp"]["set_value"], 24.0)
 
-    def test_control_reply_with_null_level_raises_runtime_error(self):
-        """Verifies control.status with level=None fails cleanly instead of crashing _on_message."""
+    def test_control_reply_with_null_level_or_missing_status_raises_runtime_error(self):
+        """Verifies control.result='error' with level=None or omitted status fails cleanly."""
         worker_exc = []
 
         def _simulate_null_level():
@@ -563,11 +801,12 @@ class TestUUFIProvider(unittest.TestCase):
                             "version": "1.5.7",
                             "timestamp": "2026-11-24T19:00:01Z",
                             "control": {
+                                "result": "error",
                                 "status": {
                                     "message": "Null level control reply",
                                     "category": "system.config.parse",
                                     "level": None,
-                                }
+                                },
                             },
                         },
                     },
@@ -587,6 +826,44 @@ class TestUUFIProvider(unittest.TestCase):
                 timeout_sec=0.5,
             )
         worker.join()
+        self.assertEqual(worker_exc, [], f"Inbound handler raised unexpected error: {worker_exc}")
+
+        def _simulate_statusless_error():
+            try:
+                time.sleep(0.05)
+                rec = self.provider.get_published_messages()[-1]
+                self.provider.inject_inbound_message(
+                    rec["topic"],
+                    {
+                        "subType": "config",
+                        "subFolder": "pointset",
+                        "deviceRegistryId": "ZZ-TRI-FECTA",
+                        "deviceId": "AHU-22",
+                        "transactionId": rec["envelope"]["transactionId"],
+                        "source": "udmis",
+                        "principal": self.provider.principal,
+                        "payload": {
+                            "version": "1.5.7",
+                            "timestamp": "2026-11-24T19:00:01Z",
+                            "control": {"result": "error"},
+                        },
+                    },
+                )
+            except Exception as ex:
+                worker_exc.append(ex)
+
+        worker2 = threading.Thread(target=_simulate_statusless_error)
+        worker2.start()
+        with self.assertRaises(RuntimeError):
+            self.provider.publish_config(
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-22",
+                sub_folder="pointset",
+                payload={"points": {}},
+                wait_for_ack=True,
+                timeout_sec=0.5,
+            )
+        worker2.join()
         self.assertEqual(worker_exc, [], f"Inbound handler raised unexpected error: {worker_exc}")
 
     def test_inbound_null_payload_not_buffered(self):
@@ -620,12 +897,223 @@ class TestUUFIProvider(unittest.TestCase):
             "_published_messages must be bounded to prevent unbounded memory growth",
         )
 
+    def test_subset_key_publish_delete_query_and_event_filtering(self):
+        """Verifies value-only sub_set_key writes, UufiControl delete/missing, query_config, and sub_set_keys filter."""
+        # 1. Value-only write with wait_for_ack
+        def _sim_replace_ack():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            self.assertEqual(
+                rec["topic"],
+                "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+            )
+            env = rec["envelope"]
+            self.assertEqual(env["subSetKey"], "zone_temp")
+            self.assertEqual(env["payload"], {"set_value": 22.5})
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "subSetKey": "zone_temp",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {"set_value": 22.5},
+                },
+            )
+
+        w1 = threading.Thread(target=_sim_replace_ack)
+        w1.start()
+        res_set = self.provider.publish_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            sub_set_key="zone_temp",
+            payload={"set_value": 22.5},
+            wait_for_ack=True,
+            timeout_sec=2.0,
+        )
+        w1.join()
+        self.assertEqual(res_set["status"], "ACKNOWLEDGED")
+        self.assertEqual(res_set["sub_set_key"], "zone_temp")
+        self.assertEqual(res_set["ack"], {"set_value": 22.5})
+
+        # 2. First-class delete_config -> control.result="deleted" Ack with configVersion
+        deleted_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:01Z",
+            "control": {"result": "deleted"},
+        }
+
+        def _sim_delete_ack():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            env = rec["envelope"]
+            self.assertEqual(env["payload"]["control"], {"action": "delete"})
+            self.assertEqual(env["payload"]["version"], "1.5.7")
+            self.assertEqual(env["configVersion"], "5")
+            self.assertTrue(env["payload"]["timestamp"].endswith("Z"))
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "subSetKey": "zone_temp",
+                    "configVersion": "6",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": deleted_reply,
+                },
+            )
+
+        w2 = threading.Thread(target=_sim_delete_ack)
+        w2.start()
+        res_del = self.provider.delete_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            sub_set_key="zone_temp",
+            config_version="5",
+            wait_for_ack=True,
+            timeout_sec=2.0,
+        )
+        w2.join()
+        self.assertEqual(res_del["status"], "ACKNOWLEDGED")
+        self.assertEqual(res_del["result"], "deleted")
+        self.assertEqual(res_del["configVersion"], "6")
+
+        # 3. query_config with sub_set_key -> structured {"found": False, "data": None}
+        ps = UUFIProvider(
+            project_spec="pubsub://tester@my-proj/udmi_uufi",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        missing_reply = {
+            "version": "1.5.7",
+            "timestamp": "2026-11-24T19:00:01Z",
+            "control": {"result": "missing"},
+        }
+
+        def _sim_ps_query():
+            time.sleep(0.05)
+            rec = ps.get_published_messages()[-1]
+            req_data = json.loads(rec["data"].decode("utf-8"))
+            self.assertEqual(req_data["control"], {"action": "query"})
+            self.assertEqual(req_data["version"], "1.5.7")
+            self.assertEqual(rec["attributes"]["subType"], "config")
+            self.assertEqual(rec["attributes"]["subFolder"], "pointset")
+            self.assertEqual(rec["attributes"]["subSetKey"], "zone_temp")
+            ps.inject_inbound_pubsub_message(
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "subSetKey": "zone_temp",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": rec["attributes"]["transactionId"],
+                    "source": "udmis",
+                    "principal": "tester@",
+                },
+                missing_reply,
+            )
+
+        w3 = threading.Thread(target=_sim_ps_query)
+        w3.start()
+        q_res = ps.query_config(
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            sub_folder="pointset",
+            sub_set_key="zone_temp",
+            timeout_sec=2.0,
+        )
+        w3.join()
+        self.assertEqual(q_res, {"found": False, "data": None})
+
+        # 4. MQTT inbound carrying subSetKey in envelope and poll_events filtering
+        self.provider.inject_inbound_message(
+            "/uufi/r/ZZ-TRI-FECTA/c/events/discovery/model",
+            {
+                "subType": "events",
+                "subFolder": "discovery",
+                "subSetKey": "model",
+                "deviceRegistryId": "ZZ-TRI-FECTA",
+                "payload": {"event_no": 0},
+            },
+        )
+        polled = self.provider.poll_events(cursor=0, sub_set_keys=["model"])
+        self.assertEqual(len(polled["events"]), 1)
+        self.assertEqual(polled["events"][0]["subSetKey"], "model")
+        self.assertEqual(polled["events"][0]["envelope"]["subSetKey"], "model")
+
+    def test_subset_key_validation_strict_mqtt_headers_and_invalid_control_result(self):
+        """Verifies per-folder sub_set_key rules, missing MQTT envelope rejection, and unknown control.result."""
+        for bad_key in ("", "bad/key", "BadKey", "-leading", "_leading_point"):
+            with self.assertRaises(ValueError):
+                self.provider.get_topic("config", "pointset", "reg", "dev", sub_set_key=bad_key)
+            with self.assertRaises(ValueError):
+                self.provider.create_envelope(
+                    "config", "pointset", "reg", "dev", inner_payload={}, sub_set_key=bad_key
+                )
+            with self.assertRaises(ValueError):
+                self.provider.publish_config("reg", "dev", "pointset", {}, sub_set_key=bad_key)
+            with self.assertRaises(ValueError):
+                self.provider.query_config("reg", "dev", "pointset", sub_set_key=bad_key)
+            with self.assertRaises(ValueError):
+                self.provider.delete_config("reg", "dev", "pointset", bad_key)
+
+        # Unsupported config sub_folder with sub_set_key rejected fail-fast
+        with self.assertRaises(ValueError):
+            self.provider.publish_config("reg", "dev", "system", {}, sub_set_key="foo")
+
+        # MQTT message missing mandatory subType/subFolder headers must be rejected (no silent backfill)
+        self.provider.inject_inbound_message(
+            "/c/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+            {
+                "payload": {"set_value": 19.5},
+            },
+        )
+        self.assertEqual(len(self.provider.poll_events(cursor=0)["events"]), 0)
+
+        # Unrecognized control.result (e.g., "" or deprecated "ok") raises RuntimeError cleanly
+        def _sim_unknown_result():
+            time.sleep(0.05)
+            rec = self.provider.get_published_messages()[-1]
+            env = rec["envelope"]
+            self.provider.inject_inbound_message(
+                rec["topic"],
+                {
+                    "subType": "config",
+                    "subFolder": "pointset",
+                    "deviceRegistryId": "ZZ-TRI-FECTA",
+                    "deviceId": "AHU-1",
+                    "transactionId": env["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "payload": {"version": "1.5.7", "timestamp": "2026-11-24T19:00:01Z", "control": {"result": "ok"}},
+                },
+            )
+
+        w = threading.Thread(target=_sim_unknown_result)
+        w.start()
+        with self.assertRaises(RuntimeError) as ctx:
+            self.provider.publish_config(
+                "ZZ-TRI-FECTA", "AHU-1", "pointset", {"points": {}}, wait_for_ack=True, timeout_sec=2.0
+            )
+        w.join()
+        self.assertIn("Unexpected control.result", str(ctx.exception))
+
 
 class TestUUFIJsonRpcProtocol(unittest.TestCase):
     """Verifies JSON-RPC 2.0 protocol handling in UUFIMcpServer."""
 
     def setUp(self):
-        self.provider = UUFIProvider(auto_connect=False)
+        self.provider = UUFIProvider(auto_connect=False, offline_capture=True)
         self.server = UUFIMcpServer(self.provider)
 
     def test_initialize(self):
@@ -650,10 +1138,45 @@ class TestUUFIJsonRpcProtocol(unittest.TestCase):
         self.assertIn("health", names)
         self.assertIn("handshake", names)
         self.assertIn("publish_config", names)
+        self.assertIn("delete_config", names)
+        self.assertIn("query_config", names)
         self.assertIn("query_state", names)
         self.assertIn("query_system_model", names)
-        self.assertIn("update_system_model", names)
+        self.assertIn("query_cloud_model", names)
+        self.assertNotIn("update_system_model", names)
         self.assertIn("poll_events", names)
+
+    def test_direct_jsonrpc_distinguishes_unknown_method_from_invalid_params(self):
+        """Verifies unknown methods return -32601 while parameter validation errors return -32602."""
+        unknown = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "update_system_model",
+            "params": {},
+        })
+        self.assertEqual(unknown["error"]["code"], -32601)
+
+        bad_key = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "publish_config",
+            "params": {
+                "registry_id": "ZZ-TRI-FECTA",
+                "device_id": "AHU-1",
+                "sub_folder": "pointset",
+                "sub_set_key": "BadKey",
+                "payload": {"set_value": 1},
+            },
+        })
+        self.assertEqual(bad_key["error"]["code"], -32602)
+
+        missing_state_folder = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "query_state",
+            "params": {"registry_id": "ZZ-TRI-FECTA", "device_id": "AHU-1"},
+        })
+        self.assertEqual(missing_state_folder["error"]["code"], -32602)
 
     def test_tool_call_health(self):
         resp = self.server.handle_request({
@@ -698,7 +1221,7 @@ class TestUUFIHttpServerAndClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.test_port = 28097
-        cls.provider = UUFIProvider(auto_connect=False)
+        cls.provider = UUFIProvider(auto_connect=False, offline_capture=True)
         cls.server_thread = threading.Thread(
             target=run_http_server,
             args=(cls.provider, cls.test_port),
@@ -790,6 +1313,125 @@ class TestUUFIHttpServerAndClient(unittest.TestCase):
         ):
             with self.assertRaises((TimeoutError, SystemExit)):
                 uufi_server.main()
+        mock_provider.disconnect.assert_called_once()
+
+    def test_cli_publish_config_passes_sub_set_key(self):
+        """Verifies CLI publish-config forwards --sub-set-key to provider.publish_config."""
+        import mcp.uufi.server as uufi_server
+
+        mock_provider = MagicMock()
+        mock_provider.publish_config.return_value = {"status": "DISPATCHED"}
+        argv = [
+            "server.py",
+            "publish-config",
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            '{"set_value": 22.5}',
+            "--sub-set-key",
+            "zone_temp",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            uufi_server, "UUFIProvider", return_value=mock_provider
+        ):
+            uufi_server.main()
+        mock_provider.publish_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            {"set_value": 22.5},
+            wait_for_ack=False,
+            timeout_sec=15.0,
+            sub_set_key="zone_temp",
+            config_version=None,
+        )
+        mock_provider.disconnect.assert_called_once()
+
+    def test_cli_delete_config_passes_config_version(self):
+        """Verifies CLI delete-config forwards sub_set_key, config_version, and wait_for_ack."""
+        import mcp.uufi.server as uufi_server
+
+        mock_provider = MagicMock()
+        mock_provider.delete_config.return_value = {"status": "ACKNOWLEDGED", "result": "deleted"}
+        argv = [
+            "server.py",
+            "delete-config",
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            "zone_temp",
+            "--config-version",
+            "5",
+            "--timeout",
+            "8.0",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            uufi_server, "UUFIProvider", return_value=mock_provider
+        ):
+            uufi_server.main()
+        mock_provider.delete_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            "zone_temp",
+            wait_for_ack=True,
+            timeout_sec=8.0,
+            config_version="5",
+        )
+        mock_provider.disconnect.assert_called_once()
+
+    def test_http_server_is_concurrent_during_blocking_rpc(self):
+        """Verifies ThreadingHTTPServer answers /health concurrently while a slow query blocks."""
+        slow_done = threading.Event()
+        slow_client = UUFIClient(port=self.test_port, timeout=5.0)
+
+        def _slow_query():
+            try:
+                slow_client.query_config("ZZ-TRI-FECTA", "AHU-1", "pointset", timeout_sec=0.8)
+            except Exception:
+                pass
+            finally:
+                slow_done.set()
+
+        t = threading.Thread(target=_slow_query)
+        t.start()
+        time.sleep(0.1)
+        start = time.time()
+        health = self.client.health()
+        elapsed = time.time() - start
+        self.assertIn("status", health)
+        self.assertLess(elapsed, 0.5, "ThreadingHTTPServer must not block /health during slow RPC")
+        t.join(timeout=3.0)
+        self.assertTrue(slow_done.is_set())
+
+    def test_cli_query_config_passes_sub_set_key(self):
+        """Verifies CLI query-config forwards --sub-set-key and --timeout to provider.query_config."""
+        import mcp.uufi.server as uufi_server
+
+        mock_provider = MagicMock()
+        mock_provider.query_config.return_value = {"set_value": 22.5}
+        argv = [
+            "server.py",
+            "query-config",
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            "--sub-set-key",
+            "zone_temp",
+            "--timeout",
+            "7.5",
+        ]
+        with patch.object(sys, "argv", argv), patch.object(
+            uufi_server, "UUFIProvider", return_value=mock_provider
+        ):
+            uufi_server.main()
+        mock_provider.query_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            sub_set_key="zone_temp",
+            timeout_sec=7.5,
+        )
         mock_provider.disconnect.assert_called_once()
 
 

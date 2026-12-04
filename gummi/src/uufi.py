@@ -13,7 +13,7 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from mcp.uufi.client import UUFIClient
@@ -110,23 +110,23 @@ class GummiUUFIClient:
                     payload = ev.get("payload", {})
 
                     if isinstance(payload, dict) and "control" in payload:
-                        control_block = payload.get("control") or {}
-                        status = (
-                            control_block.get("status")
-                            if isinstance(control_block, dict)
-                            else {}
-                        ) or {}
-                        raw_level = status.get("level") if isinstance(status, dict) else None
-                        try:
-                            level = int(raw_level) if raw_level is not None else 500
-                        except (TypeError, ValueError):
-                            level = 500
-                        if level >= 500:
-                            self.broadcast_event("alert", {
-                                "topic": ev.get("topic"),
-                                "payload": payload,
-                                "timestamp": ev.get("timestamp"),
-                            })
+                        control_block = payload.get("control")
+                        if isinstance(control_block, dict):
+                            result_val = control_block.get("result")
+                            status = control_block.get("status")
+                            raw_level = status.get("level") if isinstance(status, dict) else None
+                            explicit_error_level = False
+                            if raw_level is not None:
+                                try:
+                                    explicit_error_level = int(raw_level) >= 500
+                                except (TypeError, ValueError):
+                                    explicit_error_level = False
+                            if result_val == "error" or explicit_error_level:
+                                self.broadcast_event("alert", {
+                                    "topic": ev.get("topic"),
+                                    "payload": payload,
+                                    "timestamp": ev.get("timestamp"),
+                                })
                     elif sub_type == "state":
                         self.broadcast_event("device_state", {
                             "registry_id": reg_id,
@@ -186,23 +186,28 @@ class GummiUUFIClient:
         registry_id: str,
         device_id: str,
         sub_folder: str,
-        payload: Union[Dict[str, Any], str],
+        payload: Dict[str, Any],
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
+        sub_set_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Publishes configuration update via the UUFI MCP client."""
         tx_id = str(uuid.uuid4())
-        topic = f"/uufi/r/{registry_id}/d/{device_id}/c/config/{sub_folder}"
+        suffix = f"/{sub_set_key}" if sub_set_key else ""
+        topic = f"/uufi/r/{registry_id}/d/{device_id}/c/config/{sub_folder}{suffix}"
 
         if self.mock_mode:
-            self.broadcast_event("config_dispatched", {
+            event_payload: Dict[str, Any] = {
                 "registry_id": registry_id,
                 "device_id": device_id,
                 "sub_folder": sub_folder,
                 "transaction_id": tx_id,
                 "dispatched": False,
                 "simulated": True,
-            })
+            }
+            if sub_set_key is not None:
+                event_payload["sub_set_key"] = sub_set_key
+            self.broadcast_event("config_dispatched", event_payload)
             return {
                 "status": "SIMULATED",
                 "transaction_id": tx_id,
@@ -213,17 +218,13 @@ class GummiUUFIClient:
         if not self.uufi:
             raise ConnectionError("UUFI client is not configured or unavailable")
 
+        kwargs: Dict[str, Any] = {}
         if wait_for_ack:
-            res = self.uufi.publish_config(
-                registry_id,
-                device_id,
-                sub_folder,
-                payload,
-                wait_for_ack=True,
-                timeout_sec=timeout_sec,
-            )
-        else:
-            res = self.uufi.publish_config(registry_id, device_id, sub_folder, payload)
+            kwargs["wait_for_ack"] = True
+            kwargs["timeout_sec"] = timeout_sec
+        if sub_set_key is not None:
+            kwargs["sub_set_key"] = sub_set_key
+        res = self.uufi.publish_config(registry_id, device_id, sub_folder, payload, **kwargs)
         if not isinstance(res, dict) or res.get("status") not in ("DISPATCHED", "ACKNOWLEDGED"):
             err_msg = res.get("error") if isinstance(res, dict) else "Unknown dispatch error"
             raise RuntimeError(f"Failed to dispatch config to UUFI bus: {err_msg}")
@@ -231,13 +232,16 @@ class GummiUUFIClient:
         tx_id = res.get("transactionId") or res.get("transaction_id") or tx_id
         topic = res.get("topic") or topic
 
-        self.broadcast_event("config_dispatched", {
+        dispatched_event: Dict[str, Any] = {
             "registry_id": registry_id,
             "device_id": device_id,
             "sub_folder": sub_folder,
             "transaction_id": tx_id,
             "dispatched": True,
-        })
+        }
+        if sub_set_key is not None:
+            dispatched_event["sub_set_key"] = sub_set_key
+        self.broadcast_event("config_dispatched", dispatched_event)
 
         result: Dict[str, Any] = {
             "status": res.get("status"),

@@ -1,0 +1,11 @@
+{
+  "deviceRegistryId": "ZZ-TRI-FECTA",
+  "deviceId": "AHU-1",
+  "subType": "config",
+  "subFolder": "pointset",
+  "subSetKey": "zone_temp",
+  "schemaVersion": "1.5.7",
+  "configVersion": "42",
+  "principal": "app-1",
+  "transactionId": "UUFI:tx-1"
+}

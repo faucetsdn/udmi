@@ -1,8 +1,12 @@
 package com.google.udmi.util;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.File;
 import java.util.List;
 import org.junit.Test;
 
@@ -64,5 +68,25 @@ public class MessageValidatorTest {
     List<String> errors = validator.validateMessage("events_system", invalidNonUtcOffsetPayload);
     assertEquals(2, errors.size());
     assertTrue(errors.get(1).contains("$.timestamp:"));
+  }
+
+  @Test
+  public void noNonControlSchemaPermitsRootControlProperty() throws Exception {
+    File schemaDir = new File(SCHEMA_ROOT);
+    File[] schemaFiles = schemaDir.listFiles((dir, name) -> name.endsWith(".json"));
+    assertTrue("Expected schema files in " + schemaDir.getAbsolutePath(),
+        schemaFiles != null && schemaFiles.length > 0);
+    ObjectMapper mapper = new ObjectMapper();
+    for (File schemaFile : schemaFiles) {
+      if ("control_uufi.json".equals(schemaFile.getName())) {
+        continue;
+      }
+      JsonNode root = mapper.readTree(schemaFile);
+      JsonNode properties = root.get("properties");
+      assertFalse(
+          "Schema " + schemaFile.getName()
+              + " must not define root 'control' property (reserved for control_uufi.json)",
+          properties != null && properties.has("control"));
+    }
   }
 }
