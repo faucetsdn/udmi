@@ -15,18 +15,24 @@ import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.timeout.ReadTimeoutHandler;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,16 +52,22 @@ public final class MqttJwtProxy implements AutoCloseable {
   private static final int PRE_AUTH_CONNECT_TIMEOUT_SECONDS = 10;
   private static final int AUTH_QUEUE_CAPACITY = 256;
   private static final long POLL_INTERVAL_MS = 500L;
+  private static final long DEFAULT_TLS_RELOAD_INTERVAL_MS = 2_000L;
   private static final String[] TLS_PROTOCOLS = {"TLSv1.2", "TLSv1.3"};
   private static final Logger LOG = LoggerFactory.getLogger(MqttJwtProxy.class);
 
   private final ProxyConfig config;
   private final Clock clock;
   private final JwtAuthenticator injectedAuthenticator;
+  private final long tlsReloadIntervalMs;
 
   private DeviceAuthProvider managedAuthProvider;
   private JwtAuthenticator authenticator;
   private ExecutorService authExecutor;
+  private ScheduledExecutorService tlsReloadExecutor;
+  private volatile SslContext serverSslContext;
+  private volatile SslContext backendSslContext;
+  private volatile byte[] lastTlsFingerprint;
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Channel serverChannel;
@@ -64,16 +76,25 @@ public final class MqttJwtProxy implements AutoCloseable {
    * Creates a proxy instance backed by {@code etcd} and the system UTC clock.
    */
   public MqttJwtProxy(ProxyConfig config) {
-    this(config, null, Clock.systemUTC());
+    this(config, null, Clock.systemUTC(), DEFAULT_TLS_RELOAD_INTERVAL_MS);
   }
 
   /**
    * Creates a proxy instance with an injectable authenticator and clock (for testing).
    */
   public MqttJwtProxy(ProxyConfig config, JwtAuthenticator authenticator, Clock clock) {
+    this(config, authenticator, clock, DEFAULT_TLS_RELOAD_INTERVAL_MS);
+  }
+
+  MqttJwtProxy(
+      ProxyConfig config,
+      JwtAuthenticator authenticator,
+      Clock clock,
+      long tlsReloadIntervalMs) {
     this.config = config;
     this.injectedAuthenticator = authenticator;
     this.clock = clock;
+    this.tlsReloadIntervalMs = tlsReloadIntervalMs;
   }
 
   /**
@@ -95,8 +116,26 @@ public final class MqttJwtProxy implements AutoCloseable {
             managedAuthProvider, config.projectId(), config.cloudRegion(), clock);
       }
 
-      final SslContext serverSslContext = buildServerSslContext();
-      final SslContext backendSslContext = config.brokerTls() ? buildBackendSslContext() : null;
+      this.serverSslContext = buildServerSslContext();
+      this.backendSslContext = config.brokerTls() ? buildBackendSslContext() : null;
+      try {
+        this.lastTlsFingerprint = computeTlsFingerprint();
+      } catch (IOException e) {
+        throw new SSLException("Failed to fingerprint TLS credentials: " + e.getMessage(), e);
+      }
+
+      if (tlsReloadIntervalMs > 0) {
+        tlsReloadExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+          Thread thread = new Thread(runnable, "proxy-tls-reload");
+          thread.setDaemon(true);
+          return thread;
+        });
+        tlsReloadExecutor.scheduleWithFixedDelay(
+            this::reloadSslContextsIfChanged,
+            tlsReloadIntervalMs,
+            tlsReloadIntervalMs,
+            TimeUnit.MILLISECONDS);
+      }
 
       AtomicInteger authThreadCounter = new AtomicInteger(1);
       authExecutor = new ThreadPoolExecutor(
@@ -137,7 +176,7 @@ public final class MqttJwtProxy implements AutoCloseable {
               ch.pipeline().addLast(
                   "sessionHandler",
                   new MqttProxySessionHandler(
-                      config, authenticator, backendSslContext, authExecutor, clock));
+                      config, authenticator, () -> backendSslContext, authExecutor, clock));
             }
           });
 
@@ -177,6 +216,10 @@ public final class MqttJwtProxy implements AutoCloseable {
     if (workerGroup != null) {
       workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).syncUninterruptibly();
       workerGroup = null;
+    }
+    if (tlsReloadExecutor != null) {
+      tlsReloadExecutor.shutdownNow();
+      tlsReloadExecutor = null;
     }
     if (authExecutor != null) {
       authExecutor.shutdownNow();
@@ -239,6 +282,51 @@ public final class MqttJwtProxy implements AutoCloseable {
         Thread.sleep(POLL_INTERVAL_MS);
       }
     }
+  }
+
+  private void reloadSslContextsIfChanged() {
+    try {
+      byte[] beforeFingerprint = computeTlsFingerprint();
+      if (Arrays.equals(beforeFingerprint, lastTlsFingerprint)) {
+        return;
+      }
+      SslContext nextServerSsl = buildServerSslContext();
+      SslContext nextBackendSsl = config.brokerTls() ? buildBackendSslContext() : null;
+      byte[] afterFingerprint = computeTlsFingerprint();
+      if (!Arrays.equals(beforeFingerprint, afterFingerprint)) {
+        LOG.debug("TLS files changed while reloading; deferring reload to next poll");
+        return;
+      }
+      this.serverSslContext = nextServerSsl;
+      this.backendSslContext = nextBackendSsl;
+      this.lastTlsFingerprint = afterFingerprint;
+      LOG.info("Reloaded TLS credentials from disk");
+    } catch (Exception e) {
+      LOG.warn("Failed to reload TLS credentials (retaining previous SSL context): {}",
+          e.getMessage());
+    }
+  }
+
+  private byte[] computeTlsFingerprint() throws IOException {
+    MessageDigest digest;
+    try {
+      digest = MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 unavailable", e);
+    }
+    List<Path> tlsFiles = new ArrayList<>();
+    tlsFiles.add(config.tlsCertPath());
+    tlsFiles.add(config.tlsKeyPath());
+    if (config.brokerTls()) {
+      tlsFiles.add(config.brokerCaPath());
+      tlsFiles.add(config.brokerCertPath());
+      tlsFiles.add(config.brokerKeyPath());
+    }
+    for (Path path : tlsFiles) {
+      digest.update(Files.readAllBytes(path));
+      digest.update((byte) 0);
+    }
+    return digest.digest();
   }
 
   private SslContext buildServerSslContext() throws SSLException {

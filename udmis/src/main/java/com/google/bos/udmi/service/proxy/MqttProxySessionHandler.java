@@ -51,6 +51,7 @@ import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -81,7 +82,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
 
   private final ProxyConfig config;
   private final JwtAuthenticator authenticator;
-  private final SslContext backendSslContext;
+  private final Supplier<SslContext> backendSslContextSupplier;
   private final Executor authExecutor;
   private final Clock clock;
 
@@ -98,12 +99,12 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
   MqttProxySessionHandler(
       ProxyConfig config,
       JwtAuthenticator authenticator,
-      SslContext backendSslContext,
+      Supplier<SslContext> backendSslContextSupplier,
       Executor authExecutor,
       Clock clock) {
     this.config = config;
     this.authenticator = authenticator;
-    this.backendSslContext = backendSslContext;
+    this.backendSslContextSupplier = backendSslContextSupplier;
     this.authExecutor = authExecutor;
     this.clock = clock;
   }
@@ -330,6 +331,7 @@ final class MqttProxySessionHandler extends SimpleChannelInboundHandler<MqttMess
         .handler(new ChannelInitializer<SocketChannel>() {
           @Override
           protected void initChannel(SocketChannel ch) {
+            SslContext backendSslContext = backendSslContextSupplier.get();
             if (backendSslContext != null) {
               ch.pipeline().addLast(
                   "backendTls",

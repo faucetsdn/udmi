@@ -754,6 +754,96 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
+  void reloadsServerSslContextWhenCertificateRotatesOnDisk() throws Exception {
+    KeyPair initialKp = generateRsaKeyPair();
+    X509Certificate initialCert = selfSignCert(initialKp, "SHA256withRSA", "CN=localhost");
+    Path frontendCertPath = tempDir.resolve("frontend.crt");
+    Path frontendKeyPath = tempDir.resolve("frontend.key");
+    Files.writeString(frontendCertPath, toPem(initialCert));
+    Files.writeString(frontendKeyPath, toPem(initialKp.getPrivate()));
+
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    DeviceAuthProvider authProvider = (reg, dev) -> {
+      DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+      if (record == null) {
+        throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+      }
+      return record;
+    };
+    ProxyConfig rotConfig = new ProxyConfig(
+        "127.0.0.1", 0, frontendCertPath, frontendKeyPath,
+        "127.0.0.1", brokerPort, true, certPath, certPath, keyPath,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 4);
+
+    try (MqttJwtProxy rotProxy = new MqttJwtProxy(
+        rotConfig,
+        new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC()),
+        Clock.systemUTC(),
+        50L)) {
+      InetSocketAddress rotAddr = rotProxy.start();
+
+      // 1. Rotate frontend cert/key on disk to a brand-new keypair without restarting proxy.
+      KeyPair rotatedKp = generateRsaKeyPair();
+      X509Certificate rotatedCert = selfSignCert(rotatedKp, "SHA256withRSA", "CN=localhost");
+      Files.writeString(frontendCertPath, toPem(rotatedCert));
+      Files.writeString(frontendKeyPath, toPem(rotatedKp.getPrivate()));
+
+      // 2. Poll briefly until a client trusting ONLY rotatedCert completes TLS + MQTT CONNACK.
+      SslContext rotatedClientSsl = SslContextBuilder.forClient()
+          .trustManager(rotatedCert)
+          .build();
+      boolean connectedWithRotatedCert = false;
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (System.nanoTime() < deadlineNanos && !connectedWithRotatedCert) {
+        BlockingQueue<MqttMessage> inbox = new LinkedBlockingQueue<>();
+        Bootstrap b = new Bootstrap()
+            .group(testGroup)
+            .channel(NioSocketChannel.class)
+            .handler(new ChannelInitializer<SocketChannel>() {
+              @Override
+              protected void initChannel(SocketChannel ch) {
+                ch.pipeline().addLast(rotatedClientSsl.newHandler(
+                    ch.alloc(), rotAddr.getHostString(), rotAddr.getPort()));
+                ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
+                ch.pipeline().addLast(MqttEncoder.INSTANCE);
+                ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
+                  @Override
+                  protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
+                    inbox.add(msg);
+                  }
+                });
+              }
+            });
+        Channel client = b.connect(rotAddr).sync().channel();
+        try {
+          String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+              Instant.now(), Instant.now().plusSeconds(3600));
+          client.writeAndFlush(buildConnect(
+              MqttVersion.MQTT_3_1_1,
+              "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                  + REGISTRY + "/devices/AHU-1",
+              jwt,
+              true));
+          MqttMessage resp = inbox.poll(300, TimeUnit.MILLISECONDS);
+          if (resp instanceof MqttConnAckMessage ack
+              && ack.variableHeader().connectReturnCode()
+                  == MqttConnectReturnCode.CONNECTION_ACCEPTED) {
+            connectedWithRotatedCert = true;
+            poll(brokerReceived); // consume broker CONNECT
+          }
+        } finally {
+          client.close().sync();
+        }
+        if (!connectedWithRotatedCert) {
+          Thread.sleep(100);
+        }
+      }
+      assertTrue(connectedWithRotatedCert,
+          "Expected proxy to hot-reload rotated server certificate without restart");
+    }
+  }
+
+  @Test
   void configParsingFailsFastOnUnknownOrMissingFlags() {
     assertThrows(IllegalArgumentException.class,
         () -> ProxyConfig.fromArgs(new String[] {"--unknown_flag=1"}));

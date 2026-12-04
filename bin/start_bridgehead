@@ -236,6 +236,9 @@ fi
 retry_cmd docker compose build
 echo "Starting bridgehead services via docker compose (Site model: $SITE_MODEL_PATH, Project: $PROJECT_ID, Region: $CLOUD_REGION, UDMIS: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}, Validator: ${VALIDATOR_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/validator:latest})..."
 rm -f var/tmp/udmis.log var/tmp/pod_ready.txt 2>/dev/null || true
+if [[ "$(docker inspect -f '{{.State.Running}}' mosquitto 2>/dev/null || true)" != "true" ]]; then
+    rm -f var/mosquitto/mosquitto.ready 2>/dev/null || true
+fi
 docker compose up -d --no-build "$@"
 
 echo "Waiting for UDMIS service to become ready..."

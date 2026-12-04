@@ -19,6 +19,11 @@ services:
       - AUTH_PASS=${AUTH_PASS}
       - SERV_USER=${SERV_USER}
       - SERV_PASS=${SERV_PASS}
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /etc/mosquitto/mosquitto.ready && grep -qiE ':22B3 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
 
   proxy:
     image: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}
@@ -31,7 +36,7 @@ services:
       etcd:
         condition: service_started
       mosquitto:
-        condition: service_started
+        condition: service_healthy
     restart: always
     networks:
       - udminet

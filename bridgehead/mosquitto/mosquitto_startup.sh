@@ -1,4 +1,5 @@
 #!/bin/sh
+rm -f /etc/mosquitto/mosquitto.ready
 UDMI_ROOT=/root/udmi
 
 function fail {
