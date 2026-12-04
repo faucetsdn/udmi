@@ -66,7 +66,6 @@ InfluxDB
 Invariants
 IoT
 JARs
-JCS
 JDK
 JS
 JSON
@@ -180,8 +179,6 @@ btesting
 buildingsiot
 camelCase
 cancelled
-canonicalize
-canonicalized
 centric
 codebase
 cognisant
@@ -258,7 +255,6 @@ keygen
 keystore
 kube
 kubectl
-lexicographically
 lifecycle
 localhost
 localnet
@@ -410,7 +406,6 @@ uufi
 validator
 varchar
 verifiers
-whitespace
 writeable
 writeback
 yaml
