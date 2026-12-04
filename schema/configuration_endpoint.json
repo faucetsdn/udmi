@@ -231,11 +231,7 @@
             },
             "token": {
               "description": "Short-lived bearer token or JWT for ephemeral authentication",
-              "type": "string",
-              "$presentation": {
-                "display": "show",
-                "style": "bold"
-              }
+              "type": "string"
             }
           }
         },
@@ -246,27 +242,15 @@
           "properties": {
             "private_key": {
               "description": "PEM-encoded client private key",
-              "type": "string",
-              "$presentation": {
-                "display": "show",
-                "style": "bold"
-              }
+              "type": "string"
             },
             "certificate": {
               "description": "PEM-encoded client certificate",
-              "type": "string",
-              "$presentation": {
-                "display": "show",
-                "style": "bold"
-              }
+              "type": "string"
             },
             "ca_certificate": {
               "description": "PEM-encoded CA certificate chain",
-              "type": "string",
-              "$presentation": {
-                "display": "show",
-                "style": "bold"
-              }
+              "type": "string"
             }
           }
         }
@@ -310,11 +294,7 @@
       "description": "RFC 3339 UTC timestamp after which an ephemeral endpoint credential expires",
       "type": "string",
       "format": "date-time",
-      "examples": ["2026-09-22T08:10:00Z"],
-      "$presentation": {
-        "display": "show",
-        "style": "bold"
-      }
+      "examples": ["2026-09-22T08:10:00Z"]
     }
   },
   "required": [

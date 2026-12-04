@@ -43,6 +43,7 @@ public class DiscoveryUpload {
     public Date generation;
     /**
      * Protocol family identifier for this discovery upload (e.g. `bacnet`, `ipv4`, `ethmac`)
+     * (Required)
      * 
      */
     @JsonProperty("family")

@@ -1,0 +1,2 @@
+1 schema violations found
+  $.blobs._discovery_auth.expiry: does not match the date-time pattern must be a valid RFC 3339 date-time
