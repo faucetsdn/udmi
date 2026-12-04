@@ -2,7 +2,7 @@
   "timestamp": "2026-09-22T08:00:00Z",
   "version": "1.5.7",
   "blobs": {
-    "_discovery_auth": {
+    "discovery_auth": {
       "protocol": "local",
       "hostname": "localhost",
       "client_id": "vendor_api",

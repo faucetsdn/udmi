@@ -231,7 +231,8 @@
             },
             "token": {
               "description": "Short-lived bearer token or JWT for ephemeral authentication",
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           }
         },
@@ -239,18 +240,22 @@
           "description": "Inline PEM-encoded mTLS credentials for ephemeral download delivery",
           "type": "object",
           "additionalProperties": false,
+          "minProperties": 1,
           "properties": {
             "private_key": {
               "description": "PEM-encoded client private key",
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             },
             "certificate": {
               "description": "PEM-encoded client certificate",
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             },
             "ca_certificate": {
               "description": "PEM-encoded CA certificate chain",
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           }
         }
