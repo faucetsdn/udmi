@@ -5,6 +5,7 @@ import io
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from edge.spotter.src.agent import normalize_discovery_config
 from edge.spotter.src.providers.ether import (
     EtherFamilyProvider,
+    _IncrementalNmapXmlReader,
     _iter_ping_targets,
     _signal_process_group,
     _validate_targets,
@@ -568,6 +570,67 @@ class TestEtherProviderParity(unittest.TestCase):
 
     self.assertEqual([ev.event_no for _, ev in published], [0, 1, -2])
     self.assertEqual(published[1][1].families["ipv4"].addr, "10.0.0.60")
+
+  def test_incremental_xml_reader_multi_chunk_utf8_split_and_no_duplicates(
+      self,
+  ):
+    """Streams hosts across appends, handles split UTF-8, avoids duplicates."""
+    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
+      xml_path = tmp.name
+    try:
+      reader = _IncrementalNmapXmlReader(xml_path)
+      with open(xml_path, "ab") as f:
+        f.write(
+            b'<?xml version="1.0"?><nmaprun>'
+            b'<host><status state="up"/>'
+            b'<address addr="10.0.0.70" addrtype="ipv4"/></host>'
+        )
+      hosts_1 = reader.read_completed()
+      self.assertEqual([h.ip for h in hosts_1], ["10.0.0.70"])
+
+      with open(xml_path, "ab") as f:
+        f.write(
+            b'<host><status state="up"/>'
+            b'<address addr="10.0.0.71" addrtype="ipv4"/><ports>'
+            b'<port protocol="tcp" portid="80"><state state="open"/>'
+            b'<script id="banner" output="caf\xc3'
+        )
+      self.assertEqual(reader.read_completed(), [])
+
+      with open(xml_path, "ab") as f:
+        f.write(b'\xa9"/></port></ports></host></nmaprun>')
+      hosts_2 = reader.read_completed()
+      self.assertEqual([h.ip for h in hosts_2], ["10.0.0.71"])
+      self.assertEqual(hosts_2[0].ports[0].banner, "caf\u00e9")
+      self.assertEqual(reader.read_completed(final=True), [])
+    finally:
+      os.unlink(xml_path)
+
+  def test_incremental_xml_reader_parse_error_warns_once_and_stops(self):
+    """ET.ParseError logs one warning and short-circuits subsequent polls."""
+    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
+      xml_path = tmp.name
+    try:
+      reader = _IncrementalNmapXmlReader(xml_path)
+      with open(xml_path, "wb") as f:
+        f.write(b'<?xml version="1.0"?><nmaprun><host>\x01</host>')
+      with self.assertLogs(
+          "edge.spotter.src.providers.ether", level="WARNING"
+      ) as logs:
+        self.assertEqual(reader.read_completed(), [])
+      self.assertEqual(len(logs.output), 1)
+      self.assertTrue(reader._stopped)
+
+      with open(xml_path, "ab") as f:
+        f.write(
+            b'<host><status state="up"/>'
+            b'<address addr="10.0.0.72" addrtype="ipv4"/></host>'
+        )
+      with patch.object(reader._parser, "feed") as mock_feed:
+        self.assertEqual(reader.read_completed(), [])
+        mock_feed.assert_not_called()
+    finally:
+      os.unlink(xml_path)
 
 
 if __name__ == "__main__":

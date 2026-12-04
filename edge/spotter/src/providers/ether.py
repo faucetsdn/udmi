@@ -242,6 +242,7 @@ class _IncrementalNmapXmlReader:
   def __init__(self, xml_path: str) -> None:
     self._xml_path = xml_path
     self._offset = 0
+    self._stopped = False
     self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     self._parser = ET.XMLPullParser(events=("start", "end"))
     self._root: Optional[ET.Element] = None
@@ -263,6 +264,8 @@ class _IncrementalNmapXmlReader:
 
   def read_completed(self, *, final: bool = False) -> List[HostInfo]:
     """Reads newly appended bytes and returns newly completed HostInfo items."""
+    if self._stopped:
+      return []
     hosts: List[HostInfo] = []
     try:
       if os.path.exists(self._xml_path):
@@ -283,7 +286,10 @@ class _IncrementalNmapXmlReader:
         if tail:
           self._parser.feed(tail)
           self._drain_events(hosts)
-    except (OSError, ET.ParseError) as err:
+    except ET.ParseError as err:
+      self._stopped = True
+      LOGGER.warning("Failed to parse incremental nmap XML: %s", err)
+    except OSError as err:
       LOGGER.debug("Incremental nmap XML read stopped: %s", err)
     return hosts
 
