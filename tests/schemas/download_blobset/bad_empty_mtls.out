@@ -1,2 +1,0 @@
-1 schema violations found
-  $.blobs._iot_endpoint_config.auth_provider.mtls: must have at least 1 properties

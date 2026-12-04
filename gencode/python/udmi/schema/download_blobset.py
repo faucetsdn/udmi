@@ -4,18 +4,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Optional
 
 from ._base import DataModel
-from .configuration_endpoint import EndpointConfiguration
+from .entry import Entry
 
 
 @dataclass
 class BlobsetDownload(DataModel):
     """
-    Ephemeral cloud-to-device blob and credential delivery over non-retained QoS 0 MQTT, framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)
+    Ephemeral cloud-to-device blob delivery (whole or chunked opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)
     """
 
     timestamp: Optional[str] = None
     version: Optional[str] = None
-    blobs: Optional[Dict[str, EndpointConfiguration]] = None
+    generation: Optional[str] = None
+    blob: Optional[str] = None
+    event_no: Optional[int] = None
+    data: Optional[str] = None
+    sha256: Optional[str] = None
+    expiry: Optional[str] = None
+    status: Optional[Entry] = None

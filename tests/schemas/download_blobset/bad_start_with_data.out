@@ -1,0 +1,2 @@
+1 schema violations found
+  whole blobs (event_no omitted) require data and sha256 without status; chunked blobs require data iff event_no > 0, forbid sha256 and status when event_no >= 0, and require sha256 or status when event_no < 0
