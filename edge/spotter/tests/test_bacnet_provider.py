@@ -168,12 +168,12 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     mock_client.routing_table = {
         "192.168.1.1": _make_router(
             source_network=6100,
-            destination_networks={9288},
+            destination_networks={9288: 0},
             address="192.168.1.1",
         ),
         "192.168.1.2:47809": _make_router(
             source_network=6100,
-            destination_networks=[7000],
+            destination_networks={7000: 0},
             address="192.168.1.2:47809",
         ),
     }
@@ -199,6 +199,22 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     self.assertEqual(published[2][1].families["ipv4"].addr, "192.168.1.1")
     self.assertEqual(published[2][1].families["ipv4"].port, 47808)
     self.assertIsNone(published[1][1].addr)
+
+    # Unfiltered buckets scan includes 7000 with non-default router port 47809
+    published_all = []
+    provider.start_scan(
+        FamilyDiscoveryConfig(
+            generation="2026-12-04T00:00:00Z",
+            depth=Depth.buckets,
+        ),
+        lambda k, ev: published_all.append((k, ev)),
+    )
+    by_net = {
+        ev.network: ev for _, ev in published_all if ev.network is not None
+    }
+    self.assertEqual(set(by_net.keys()), {"6100", "7000", "9288"})
+    self.assertEqual(by_net["7000"].families["ipv4"].addr, "192.168.1.2")
+    self.assertEqual(by_net["7000"].families["ipv4"].port, 47809)
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_system_depth_rpm_fallbacks_and_partial_hardware(self, mock_bac0):
@@ -248,13 +264,17 @@ class TestBacnetProviderCompliance(unittest.TestCase):
       self.assertEqual(event.system.ancillary["vendor-identifier"], 8)
       self.assertIsNone(event.refs)
 
-    # Empty RPM + all individual RP failures surfaces discovery.device.enumerate
-    mock_client.readMultiple.side_effect = lambda _req: [""]
-    mock_client.read.side_effect = NoResponseFromController("timeout")
-    err_event = provider.discover_device("192.168.10.45", 291842, cfg)
-    self.assertIsNone(err_event.system)
-    self.assertEqual(err_event.status.category, "discovery.device.enumerate")
-    self.assertEqual(err_event.status.level, 500)
+    # Empty RPM + all individual RP failures or None replies -> error status
+    for rp_side_effect in (
+        NoResponseFromController("timeout"),
+        lambda _req: None,
+    ):
+      mock_client.readMultiple.side_effect = lambda _req: [""]
+      mock_client.read.side_effect = rp_side_effect
+      err_event = provider.discover_device("192.168.10.45", 291842, cfg)
+      self.assertIsNone(err_event.system)
+      self.assertEqual(err_event.status.category, "discovery.device.enumerate")
+      self.assertEqual(err_event.status.level, 500)
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_details_depth_canonical_refs_and_hyphenated_ancillary(
@@ -378,8 +398,17 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     mock_client.discover.assert_any_call(
         networks=[6100], limits=(1000, 1999), global_broadcast=True, reset=False
     )
+    # Numeric ordering: 200 before 1000
     self.assertEqual([k for k, _ in published], ["self", "200", "1000", "self"])
     self.assertEqual(published[1][1].network, "6100")
+
+    # _issue_who_is stops between ranges when cancelled
+    mock_client.discover.reset_mock()
+    mock_client.discover.side_effect = lambda **_kw: provider._cancelled.set()
+    provider._cancelled.clear()
+    provider._active_instance_ranges = [(1, 10), (20, 30)]
+    provider._issue_who_is(mock_client)
+    mock_client.discover.assert_called_once()
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_targeted_netblock_waits_and_does_not_misattribute_network(

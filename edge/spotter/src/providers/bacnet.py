@@ -629,6 +629,8 @@ class BacnetFamilyProvider(FamilyProvider):
         self._active_networks if self._active_networks else "known"
     )
     for idx, (low, high) in enumerate(self._active_instance_ranges):
+      if self._cancelled.is_set():
+        return
       client.discover(
           networks=target_nets,
           limits=(low, high),
@@ -681,7 +683,7 @@ class BacnetFamilyProvider(FamilyProvider):
         if src_net is not None:
           _record_net(src_net, None)
         dnets = getattr(router_obj, "destination_networks", None) or ()
-        if isinstance(dnets, (list, set, tuple)):
+        if isinstance(dnets, (dict, list, set, tuple)):
           for dnet in dnets:
             _record_net(dnet, endpoint)
 
@@ -918,7 +920,8 @@ class BacnetFamilyProvider(FamilyProvider):
       try:
         val = client.read(f"{device_address} device {device_id} {prop}")
         results.append(val)
-        any_success = True
+        if val is not None:
+          any_success = True
       except Exception as rp_err:  # pylint: disable=broad-exception-caught
         last_err = rp_err
         results.append(None)
