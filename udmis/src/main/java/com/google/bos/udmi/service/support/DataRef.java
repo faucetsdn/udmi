@@ -2,6 +2,8 @@ package com.google.bos.udmi.service.support;
 
 import static java.lang.String.format;
 
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -39,6 +41,23 @@ public abstract class DataRef {
   public abstract Map<String, String> entries();
 
   public abstract String get(String key);
+
+  /**
+   * Fetches only the requested property keys for this reference.
+   */
+  public Map<String, String> getEntries(Collection<String> keys) {
+    if (keys == null || keys.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, String> result = new HashMap<>();
+    for (String key : keys) {
+      String value = get(key);
+      if (value != null) {
+        result.put(key, value);
+      }
+    }
+    return result;
+  }
 
   public String getAsSerializable(String key) {
     return get(key);
