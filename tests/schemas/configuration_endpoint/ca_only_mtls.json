@@ -1,0 +1,12 @@
+{
+  "protocol": "mqtt",
+  "transport": "ssl",
+  "hostname": "mqtt.example.com",
+  "port": 8883,
+  "client_id": "/r/ZZ-TRI-FECTA/d/AHU-1",
+  "auth_provider": {
+    "mtls": {
+      "ca_certificate": "-----BEGIN CERTIFICATE-----\nMIIDQTCC\n-----END CERTIFICATE-----"
+    }
+  }
+}

@@ -65,11 +65,11 @@ public class DiscoveryUpload {
     @JsonPropertyDescription("Chunk sequence number: `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)")
     public Integer event_no;
     /**
-     * Base64-encoded binary chunk payload (required when `event_no > 0`, omitted when `event_no <= 0`)
+     * Standard RFC 4648 Base64-encoded binary chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)
      * 
      */
     @JsonProperty("data")
-    @JsonPropertyDescription("Base64-encoded binary chunk payload (required when `event_no > 0`, omitted when `event_no <= 0`)")
+    @JsonPropertyDescription("Standard RFC 4648 Base64-encoded binary chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)")
     public String data;
     /**
      * Expected SHA-256 lowercase hex digest of the complete unencoded payload (present on terminal `event_no < 0` EOF marker)
