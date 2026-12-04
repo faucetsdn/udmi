@@ -1,7 +1,6 @@
 package com.google.bos.udmi.service.messaging.impl;
 
 import static com.google.api.client.util.Preconditions.checkState;
-import static com.google.udmi.util.Common.GATEWAY_ID_KEY;
 import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
@@ -15,6 +14,7 @@ import static com.google.udmi.util.GeneralUtils.stackTraceString;
 import static com.google.udmi.util.JsonUtil.convertTo;
 import static com.google.udmi.util.JsonUtil.fromString;
 import static com.google.udmi.util.JsonUtil.parseJson;
+import static com.google.udmi.util.JsonUtil.parseJsonObjectStrict;
 import static com.google.udmi.util.JsonUtil.stringify;
 import static java.lang.String.format;
 import static java.util.Objects.isNull;
@@ -173,10 +173,15 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
   }
 
   protected void receiveMessage(Map<String, String> attributesMap, String messageString) {
+    receiveMessage(attributesMap, messageString, false, null);
+  }
+
+  protected void receiveMessage(Map<String, String> attributesMap, String messageString,
+      boolean uufiChannel, @Nullable String uufiTopic) {
     grabExecutionContext();
     final Instant start = Instant.now();
     try {
-      receiveMessageRaw(attributesMap, messageString);
+      receiveMessageRaw(attributesMap, messageString, uufiChannel, uufiTopic);
     } finally {
       accumulateStats(RECEIVE_STATS, receiveStats, Duration.between(start, Instant.now()));
     }
@@ -336,32 +341,31 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
   }
 
   private void receiveException(Map<String, String> attributesMap, String messageString,
-      Exception e, SubFolder forceFolder) {
+      Exception e, SubFolder forceFolder, boolean uufiChannel, @Nullable String uufiTopic) {
     Bundle bundle = new Bundle();
     bundle.message = friendlyStackTrace(e);
     bundle.payload = Strings.nullToEmpty(messageString);
+    bundle.uufiChannel = uufiChannel;
+    bundle.uufiTopic = uufiTopic;
     HashMap<String, String> mutableMap = new HashMap<>(attributesMap);
     bundle.attributesMap = mutableMap;
     ifNotNullThen(forceFolder, folder -> mutableMap.put(SUBFOLDER_PROPERTY_KEY, folder.value()));
     receiveBundle(stringify(bundle));
   }
 
-  private boolean isUufiChannel(Map<String, String> attributesMap) {
-    return "uufi".equals(containerId)
-        || (attributesMap != null && "uufi".equals(attributesMap.get(GATEWAY_ID_KEY)));
+  private boolean isUufiChannel(boolean uufiFlag) {
+    return uufiFlag || "uufi".equals(containerId);
   }
 
-  private void receiveMessageRaw(Map<String, String> attributesMap, String messageString) {
+  private void receiveMessageRaw(Map<String, String> attributesMap, String messageString,
+      boolean uufiFlag, @Nullable String uufiTopic) {
     Object messageObject;
-    boolean isUufi = isUufiChannel(attributesMap);
+    boolean isUufi = isUufiChannel(uufiFlag);
     try {
-      String trimmed = messageString == null ? null : messageString.trim();
-      if (isUufi && (Strings.isNullOrEmpty(trimmed) || !trimmed.startsWith("{"))) {
-        throw new IllegalArgumentException("UUFI payload must be a JSON object");
-      }
-      messageObject = parseJson(messageString);
+      messageObject = isUufi ? parseJsonObjectStrict(messageString) : parseJson(messageString);
     } catch (Exception e) {
-      receiveException(attributesMap, messageString, e, isUufi ? null : SubFolder.ERROR);
+      receiveException(attributesMap, messageString, e, isUufi ? null : SubFolder.ERROR,
+          isUufi, uufiTopic);
       if (isUufi) {
         return;
       }
@@ -374,18 +378,20 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
       envelope = convertTo(Envelope.class, attributesMap);
     } catch (Exception e) {
       attributesMap.put(INVALID_ENVELOPE_KEY, friendlyStackTrace(e));
-      receiveException(attributesMap, messageString, e, null);
+      receiveException(attributesMap, messageString, e, null, isUufi, uufiTopic);
       return;
     }
 
     try {
       Bundle bundle = new Bundle(envelope, messageObject);
+      bundle.uufiChannel = isUufi;
+      bundle.uufiTopic = uufiTopic;
       debug("Received %s %s/%s -> %s %s", bundle.envelope.deviceRegistryId,
           bundle.envelope.subType, bundle.envelope.subFolder, queueIdentifier(),
           bundle.envelope.transactionId);
       receiveBundle(bundle);
     } catch (Exception e) {
-      receiveException(attributesMap, messageString, e, null);
+      receiveException(attributesMap, messageString, e, null, isUufi, uufiTopic);
     }
   }
 
@@ -528,6 +534,8 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     public Object message;
     public Map<String, String> attributesMap;
     public String payload;
+    public boolean uufiChannel;
+    public String uufiTopic;
 
     public Bundle() {
       this.envelope = new Envelope();
@@ -578,9 +586,19 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
      */
     public BundleException(String stringMessage, Map<String, String> attributesMap,
         String payload) {
+      this(stringMessage, attributesMap, payload, false, null);
+    }
+
+    /**
+     * New instance preserving UUFI channel metadata.
+     */
+    public BundleException(String stringMessage, Map<String, String> attributesMap,
+        String payload, boolean uufiChannel, @Nullable String uufiTopic) {
       bundle.message = stringMessage;
       bundle.attributesMap = attributesMap;
       bundle.payload = payload;
+      bundle.uufiChannel = uufiChannel;
+      bundle.uufiTopic = uufiTopic;
     }
   }
 

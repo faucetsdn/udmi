@@ -12,14 +12,17 @@ Supports:
 """
 
 import argparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Type
 import urllib.parse
 
 from mcp.uufi.provider import UUFIProvider
+
+
+class UnknownToolError(Exception):
+    """Raised when a JSON-RPC or MCP client invokes an unrecognized tool/method."""
 
 
 MCP_TOOLS = [
@@ -54,9 +57,9 @@ MCP_TOOLS = [
     {
         "name": "publish_config",
         "description": (
-            "Publish device configuration update (whole-block, value-only entry, or UufiControl "
-            "action) to the UUFI bus (subType: config) with mandatory envelope headers and "
-            "optional Ack correlation."
+            "Publish device configuration update (whole-block or value-only subSetKey entry) "
+            "to the UUFI bus (subType: config) with mandatory envelope headers, optional "
+            "configVersion optimistic-concurrency precondition, and optional Ack correlation."
         ),
         "inputSchema": {
             "type": "object",
@@ -80,12 +83,18 @@ MCP_TOOLS = [
                         "(e.g. point name, scan name, or blob key)"
                     ),
                 },
+                "config_version": {
+                    "type": "string",
+                    "description": (
+                        "Optional expected monotonic device configVersion string for "
+                        "optimistic concurrency control"
+                    ),
+                },
                 "payload": {
                     "type": "object",
                     "description": (
-                        "UDMI-compliant configuration payload dictionary (whole-block, "
-                        "value-only entry when sub_set_key is set, or UufiControl "
-                        "{'control': {'action': 'delete'}})"
+                        "UDMI-compliant configuration payload dictionary (whole-block or "
+                        "full value-only entry when sub_set_key is set; control dicts are rejected)"
                     ),
                 },
                 "wait_for_ack": {
@@ -101,10 +110,54 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "delete_config",
+        "description": (
+            "Delete a single subSetKey configuration entry on the UUFI bus via UufiControl "
+            "action='delete' on config/<sub_folder>/<sub_set_key>."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "registry_id": {
+                    "type": "string",
+                    "description": "Target device registry identifier",
+                },
+                "device_id": {
+                    "type": "string",
+                    "description": "Target device identifier",
+                },
+                "sub_folder": {
+                    "type": "string",
+                    "description": "Target config subFolder ('pointset', 'discovery', or 'blobset')",
+                },
+                "sub_set_key": {
+                    "type": "string",
+                    "description": "Target entry key to delete",
+                },
+                "config_version": {
+                    "type": "string",
+                    "description": (
+                        "Optional expected monotonic device configVersion string for "
+                        "optimistic concurrency control"
+                    ),
+                },
+                "wait_for_ack": {
+                    "type": "boolean",
+                    "description": "Await correlated UDMIS deleted/missing/error Ack (default: true)",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "description": "Ack wait timeout in seconds (default: 15.0)",
+                },
+            },
+            "required": ["registry_id", "device_id", "sub_folder", "sub_set_key"],
+        },
+    },
+    {
         "name": "query_config",
         "description": (
             "Query active device configuration on the UUFI bus via UufiControl action='query' "
-            "on config/<sub_folder>[/<sub_set_key>] and await correlated reply."
+            "on config/<sub_folder>[/<sub_set_key>]. Returns {'found': bool, 'data': ...}."
         ),
         "inputSchema": {
             "type": "object",
@@ -137,7 +190,7 @@ MCP_TOOLS = [
         "name": "query_state",
         "description": (
             "Query live device state on the UUFI bus via UufiControl action='query' "
-            "on state/<sub_folder> and await correlated reply matching transactionId."
+            "on state/<sub_folder>. Returns {'found': bool, 'data': ...}."
         ),
         "inputSchema": {
             "type": "object",
@@ -159,14 +212,14 @@ MCP_TOOLS = [
                     "description": "Query response timeout in seconds (default: 15.0 per uufi.md)",
                 },
             },
-            "required": ["registry_id", "device_id"],
+            "required": ["registry_id", "device_id", "sub_folder"],
         },
     },
     {
         "name": "query_system_model",
         "description": (
             "Query device system model on the UUFI bus via UufiControl action='query' "
-            "on model/system and await correlated reply."
+            "on model/system. Returns {'found': bool, 'data': ...}."
         ),
         "inputSchema": {
             "type": "object",
@@ -188,10 +241,10 @@ MCP_TOOLS = [
         },
     },
     {
-        "name": "update_system_model",
+        "name": "query_cloud_model",
         "description": (
-            "Publish partial-merge system model update for a device on the UUFI bus "
-            "(subType: model, subFolder: system) conforming to schema/model_system.json."
+            "Query device cloud model on the UUFI bus via UufiControl action='query' "
+            "on model/cloud (credentials scrubbed). Returns {'found': bool, 'data': ...}."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,12 +257,12 @@ MCP_TOOLS = [
                     "type": "string",
                     "description": "Target device identifier",
                 },
-                "payload": {
-                    "type": "object",
-                    "description": "Flat model_system payload dictionary (e.g. {'software': {'system': '2.0.0'}})",
+                "timeout_sec": {
+                    "type": "number",
+                    "description": "Query response timeout in seconds (default: 15.0)",
                 },
             },
-            "required": ["registry_id", "device_id", "payload"],
+            "required": ["registry_id", "device_id"],
         },
     },
     {
@@ -346,11 +399,17 @@ class UUFIMcpServer:
                 "id": req_id,
                 "result": res,
             }
-        except ValueError:
+        except UnknownToolError:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        except (ValueError, KeyError, TypeError) as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid params: {str(e)}"},
             }
         except Exception as e:
             return {
@@ -377,6 +436,17 @@ class UUFIMcpServer:
                 wait_for_ack=bool(args.get("wait_for_ack", False)),
                 timeout_sec=float(args.get("timeout_sec", 15.0)),
                 sub_set_key=args.get("sub_set_key"),
+                config_version=args.get("config_version"),
+            )
+        if name == "delete_config":
+            return self.provider.delete_config(
+                registry_id=args["registry_id"],
+                device_id=args["device_id"],
+                sub_folder=args["sub_folder"],
+                sub_set_key=args["sub_set_key"],
+                wait_for_ack=bool(args.get("wait_for_ack", True)),
+                timeout_sec=float(args.get("timeout_sec", 15.0)),
+                config_version=args.get("config_version"),
             )
         if name == "query_config":
             return self.provider.query_config(
@@ -390,7 +460,7 @@ class UUFIMcpServer:
             return self.provider.query_state(
                 registry_id=args["registry_id"],
                 device_id=args["device_id"],
-                sub_folder=args.get("sub_folder", "blobset"),
+                sub_folder=args["sub_folder"],
                 timeout_sec=float(args.get("timeout_sec", 15.0)),
             )
         if name == "query_system_model":
@@ -399,11 +469,11 @@ class UUFIMcpServer:
                 device_id=args["device_id"],
                 timeout_sec=float(args.get("timeout_sec", 15.0)),
             )
-        if name == "update_system_model":
-            return self.provider.update_system_model(
+        if name == "query_cloud_model":
+            return self.provider.query_cloud_model(
                 registry_id=args["registry_id"],
                 device_id=args["device_id"],
-                payload=args["payload"],
+                timeout_sec=float(args.get("timeout_sec", 15.0)),
             )
         if name == "poll_events":
             return self.provider.poll_events(
@@ -415,7 +485,7 @@ class UUFIMcpServer:
                 device_id=args.get("device_id"),
                 sub_set_keys=args.get("sub_set_keys"),
             )
-        raise ValueError(f"Unknown tool or method: {name}")
+        raise UnknownToolError(f"Unknown tool or method: {name}")
 
     def run_stdio(self) -> None:
         """Standard MCP stdio loop."""
@@ -524,16 +594,24 @@ class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Not Found")
 
 
+def make_http_handler(server: UUFIMcpServer) -> Type[UUFIMcpHttpHandler]:
+    """Creates a per-server HTTP handler class bound to the given UUFIMcpServer instance."""
+    class BoundUUFIMcpHttpHandler(UUFIMcpHttpHandler):
+        server_instance = server
+
+    return BoundUUFIMcpHttpHandler
+
+
 def run_http_server(
     provider: UUFIProvider,
     port: int = 8087,
     host: str = "127.0.0.1",
 ) -> None:
-    """Starts standalone HTTP JSON-RPC 2.0 daemon."""
+    """Starts standalone multi-threaded HTTP JSON-RPC 2.0 daemon."""
     server = UUFIMcpServer(provider)
-    UUFIMcpHttpHandler.server_instance = server
+    handler_cls = make_http_handler(server)
 
-    httpd = HTTPServer((host, port), UUFIMcpHttpHandler)
+    httpd = ThreadingHTTPServer((host, port), handler_cls)
     print(f"UUFI MCP Server listening on http://{host}:{port}/rpc", file=sys.stderr)
     try:
         httpd.serve_forever()
@@ -571,9 +649,27 @@ def main():
     pub_parser.add_argument("sub_folder", help="Configuration subFolder (e.g. system, pointset)")
     pub_parser.add_argument("payload", help="JSON payload or filepath")
     pub_parser.add_argument("--sub-set-key", default=None, help="Optional subSetKey for partial config")
+    pub_parser.add_argument(
+        "--config-version", default=None, help="Optional expected configVersion for CAS check"
+    )
     pub_parser.add_argument("--project-spec", default=None, help="Target project spec")
     pub_parser.add_argument("--wait-for-ack", action="store_true", help="Await UDMIS Ack")
     pub_parser.add_argument("--timeout", type=float, default=15.0, help="Ack wait timeout seconds")
+
+    # delete-config command
+    del_parser = subparsers.add_parser("delete-config", help="Delete a subSetKey config entry")
+    del_parser.add_argument("registry_id", help="Device registry ID")
+    del_parser.add_argument("device_id", help="Device ID")
+    del_parser.add_argument("sub_folder", help="Configuration subFolder (pointset, discovery, blobset)")
+    del_parser.add_argument("sub_set_key", help="Entry key to delete")
+    del_parser.add_argument(
+        "--config-version", default=None, help="Optional expected configVersion for CAS check"
+    )
+    del_parser.add_argument("--project-spec", default=None, help="Target project spec")
+    del_parser.add_argument(
+        "--no-wait-for-ack", action="store_true", help="Return immediately without awaiting Ack"
+    )
+    del_parser.add_argument("--timeout", type=float, default=15.0, help="Ack wait timeout seconds")
 
     # query-config command
     qry_parser = subparsers.add_parser("query-config", help="Query active device configuration")
@@ -583,6 +679,13 @@ def main():
     qry_parser.add_argument("--sub-set-key", default=None, help="Optional subSetKey for single entry")
     qry_parser.add_argument("--project-spec", default=None, help="Target project spec")
     qry_parser.add_argument("--timeout", type=float, default=15.0, help="Query timeout seconds")
+
+    # query-cloud-model command
+    qcm_parser = subparsers.add_parser("query-cloud-model", help="Query device cloud model")
+    qcm_parser.add_argument("registry_id", help="Device registry ID")
+    qcm_parser.add_argument("device_id", help="Device ID")
+    qcm_parser.add_argument("--project-spec", default=None, help="Target project spec")
+    qcm_parser.add_argument("--timeout", type=float, default=15.0, help="Query timeout seconds")
 
     # poll-events command
     poll_parser = subparsers.add_parser("poll-events", help="Poll inbound messages from bus")
@@ -627,10 +730,10 @@ def main():
             try:
                 payload_data = json.loads(args.payload)
             except Exception:
-                if os.path.exists(args.payload):
+                try:
                     with open(args.payload, "r", encoding="utf-8") as f:
                         payload_data = json.load(f)
-                else:
+                except OSError:
                     print("Error: payload must be valid JSON or file path", file=sys.stderr)
                     sys.exit(1)
             res = provider.publish_config(
@@ -641,6 +744,24 @@ def main():
                 wait_for_ack=args.wait_for_ack,
                 timeout_sec=args.timeout,
                 sub_set_key=args.sub_set_key,
+                config_version=args.config_version,
+            )
+            print(json.dumps(res, indent=2))
+        finally:
+            provider.disconnect()
+        return
+
+    if args.command == "delete-config":
+        provider = UUFIProvider(project_spec=args.project_spec, auto_connect=True)
+        try:
+            res = provider.delete_config(
+                args.registry_id,
+                args.device_id,
+                args.sub_folder,
+                args.sub_set_key,
+                wait_for_ack=not args.no_wait_for_ack,
+                timeout_sec=args.timeout,
+                config_version=args.config_version,
             )
             print(json.dumps(res, indent=2))
         finally:
@@ -655,6 +776,19 @@ def main():
                 args.device_id,
                 args.sub_folder,
                 sub_set_key=args.sub_set_key,
+                timeout_sec=args.timeout,
+            )
+            print(json.dumps(res, indent=2))
+        finally:
+            provider.disconnect()
+        return
+
+    if args.command == "query-cloud-model":
+        provider = UUFIProvider(project_spec=args.project_spec, auto_connect=True)
+        try:
+            res = provider.query_cloud_model(
+                args.registry_id,
+                args.device_id,
                 timeout_sec=args.timeout,
             )
             print(json.dumps(res, indent=2))

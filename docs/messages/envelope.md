@@ -2,7 +2,7 @@
 
 # UDMI Envelope
 
-**Schema Definition:** [config.json](../../schema/envelope.json)
+**Schema Definition:** [envelope.json](../../schema/envelope.json)
 
 The UDMI `envelope` is not a message itself, but the attributes and other information that
 is delivered along with a message. There is no direct awareness of it at the device level: it is
@@ -27,7 +27,12 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
     `subSetKey` scopes an individual entry within `pointset.points`, `discovery.scans`, or
     `blobset.blobs` using value-only entry payloads (`config_pointset_point.json`,
     `config_discovery_family.json`, or `config_blobset_blob.json`) or `control_uufi.json` control
-    payloads (`control.action: "query" | "delete"` and `control.result: "ok" | "deleted" | "missing" | "error"`). The optional
+    payloads (`control.action: "query" | "delete"` and `control.result: "deleted" | "missing" | "error"`). The optional
     leading underscore accommodates system
     blob keys (such as `_iot_endpoint_config`); `pointset` and `discovery` keys must start with a
     lowercase letter (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`).
+* **`schemaVersion`**: Optional UDMI schema version string carried on the envelope for version-less
+  value-only `subSetKey` payloads.
+* **`configVersion`**: Optional base-10 monotonic integer string (`^[0-9]+$`) identifying the device
+  configuration version for optimistic concurrency preconditions on writes/deletes and version
+  reporting on config Acks and queries.

@@ -108,6 +108,7 @@ class UUFIClient:
         wait_for_ack: bool = False,
         timeout_sec: float = 15.0,
         sub_set_key: Optional[str] = None,
+        config_version: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Publish device configuration update to the UUFI bus."""
         params: Dict[str, Any] = {
@@ -118,11 +119,40 @@ class UUFIClient:
         }
         if sub_set_key is not None:
             params["sub_set_key"] = sub_set_key
+        if config_version is not None:
+            params["config_version"] = config_version
         if wait_for_ack:
             params["wait_for_ack"] = True
             params["timeout_sec"] = timeout_sec
         return self.call_rpc(
             "publish_config",
+            params,
+            timeout=(timeout_sec + 5.0) if wait_for_ack else None,
+        )
+
+    def delete_config(
+        self,
+        registry_id: str,
+        device_id: str,
+        sub_folder: str,
+        sub_set_key: str,
+        wait_for_ack: bool = True,
+        timeout_sec: float = 15.0,
+        config_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Delete a single subSetKey configuration entry on the UUFI bus."""
+        params: Dict[str, Any] = {
+            "registry_id": registry_id,
+            "device_id": device_id,
+            "sub_folder": sub_folder,
+            "sub_set_key": sub_set_key,
+            "wait_for_ack": wait_for_ack,
+            "timeout_sec": timeout_sec,
+        }
+        if config_version is not None:
+            params["config_version"] = config_version
+        return self.call_rpc(
+            "delete_config",
             params,
             timeout=(timeout_sec + 5.0) if wait_for_ack else None,
         )
@@ -134,7 +164,7 @@ class UUFIClient:
         sub_folder: str,
         sub_set_key: Optional[str] = None,
         timeout_sec: float = 15.0,
-    ) -> Any:
+    ) -> Dict[str, Any]:
         """Query active device configuration on the UUFI bus and wait for correlated reply."""
         params: Dict[str, Any] = {
             "registry_id": registry_id,
@@ -154,9 +184,9 @@ class UUFIClient:
         self,
         registry_id: str,
         device_id: str,
-        sub_folder: str = "blobset",
+        sub_folder: str,
         timeout_sec: float = 15.0,
-    ) -> Any:
+    ) -> Dict[str, Any]:
         """Query live device state on the UUFI bus and wait for correlated state response."""
         return self.call_rpc(
             "query_state",
@@ -174,7 +204,7 @@ class UUFIClient:
         registry_id: str,
         device_id: str,
         timeout_sec: float = 15.0,
-    ) -> Any:
+    ) -> Dict[str, Any]:
         """Query device system model on the UUFI bus and wait for correlated model response."""
         return self.call_rpc(
             "query_system_model",
@@ -186,20 +216,21 @@ class UUFIClient:
             timeout=timeout_sec + 5.0,
         )
 
-    def update_system_model(
+    def query_cloud_model(
         self,
         registry_id: str,
         device_id: str,
-        payload: Dict[str, Any],
+        timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
-        """Publish partial-merge model update for a device on the UUFI bus."""
+        """Query device cloud model on the UUFI bus and wait for correlated model response."""
         return self.call_rpc(
-            "update_system_model",
+            "query_cloud_model",
             {
                 "registry_id": registry_id,
                 "device_id": device_id,
-                "payload": payload,
+                "timeout_sec": timeout_sec,
             },
+            timeout=timeout_sec + 5.0,
         )
 
     def poll_events(

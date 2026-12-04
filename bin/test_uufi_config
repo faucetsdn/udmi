@@ -31,20 +31,36 @@ if [[ "$SEED_VAL" != "42" ]]; then
 fi
 echo "Baseline pointset seed SUCCESS!"
 
-# 3. Value-only subSetKey replacement
+# 3. Value-only subSetKey replacement (full PointPointsetConfig entry with schemaVersion + configVersion)
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SUB_SET_TXN="${TXN_ID}-subset-set"
-SUB_SET_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"set_value\":5}}"
+SUB_SET_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"schemaVersion\":\"1.5.7\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$SUB_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"units\":\"No-units\",\"set_value\":5}}"
 uufi_config_rpc "$SUBSET_TOPIC" "$SUB_SET_TXN" "$SUB_SET_MSG" "$SUBSET_REPLY_FILE"
 SUB_ACK_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
 SUB_ACK_VAL=$(jq -r '.payload.set_value // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_UNITS=$(jq -r '.payload.units // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_SCHEMA_VER=$(jq -r '.schemaVersion // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_CFG_VER=$(jq -r '.configVersion // empty' < "$SUBSET_REPLY_FILE")
 SUB_ACK_VER=$(jq -r '.payload.version // empty' < "$SUBSET_REPLY_FILE")
 SUB_ACK_TS=$(jq -r '.payload.timestamp // empty' < "$SUBSET_REPLY_FILE")
-if [[ "$SUB_ACK_KEY" != "$SUBSET_KEY" || "$SUB_ACK_VAL" != "5" || -n "$SUB_ACK_VER" || -n "$SUB_ACK_TS" ]]; then
+if [[ "$SUB_ACK_KEY" != "$SUBSET_KEY" || "$SUB_ACK_VAL" != "5" || "$SUB_ACK_UNITS" != "No-units" || -z "$SUB_ACK_SCHEMA_VER" || -z "$SUB_ACK_CFG_VER" || -n "$SUB_ACK_VER" || -n "$SUB_ACK_TS" ]]; then
     echo "ERROR: Unexpected subSetKey replace Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
     exit 1
 fi
-echo "subSetKey value-only replace SUCCESS!"
+echo "subSetKey value-only replace SUCCESS (configVersion=$SUB_ACK_CFG_VER, schemaVersion=$SUB_ACK_SCHEMA_VER)!"
+
+# 3b. Stale configVersion precondition -> control.result="error"
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STALE_TXN="${TXN_ID}-subset-stale"
+STALE_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"schemaVersion\":\"1.5.7\",\"configVersion\":\"0\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$STALE_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"set_value\":99}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$STALE_TXN" "$STALE_MSG" "$SUBSET_REPLY_FILE"
+STALE_RES=$(jq -r '.payload.control.result // empty' < "$SUBSET_REPLY_FILE")
+STALE_LVL=$(jq -r '.payload.control.status.level // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$STALE_RES" != "error" || "$STALE_LVL" != "500" ]]; then
+    echo "ERROR: Expected configVersion conflict error, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "subSetKey stale configVersion conflict rejection SUCCESS!"
 
 # 4. Verify sibling preservation via whole-block query
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)

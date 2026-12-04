@@ -623,6 +623,29 @@ class ZanzaraIotAccessProviderTest {
     assertEquals("CACHED-REG", store.get(":registries"));
   }
 
+  @Test
+  void testFetchAbsentDeviceReturnsNull() {
+    assertNull(provider.fetchDevice(TEST_REGISTRY, "MISSING-99"),
+        "fetchDevice must return null when device has no stored properties");
+  }
+
+  @Test
+  void testUpdateConfigFirstWriteAssertsKeyAbsence() {
+    Envelope env = new Envelope();
+    env.deviceRegistryId = TEST_REGISTRY;
+    env.deviceId = TEST_DEVICE;
+
+    // First write with prevVersion == null succeeds when key is absent -> version becomes 1
+    provider.updateConfig(env, "{\"version\":\"1.5.7\"}", null);
+    assertEquals("1", store.get("r/test-reg/d/test-dev:config_ver"));
+
+    // Concurrent first write with prevVersion == null must fail CAS when version 1 already exists
+    RuntimeException ex = assertThrows(RuntimeException.class,
+        () -> provider.updateConfig(env, "{\"version\":\"1.5.7\",\"stale\":true}", null));
+    assertTrue(ex.getCause() instanceof ConcurrentModificationException,
+        "Expected ConcurrentModificationException cause, got: " + ex.getCause());
+  }
+
 
   class FakeDataRef extends DataRef {
     private final Map<String, String> data;

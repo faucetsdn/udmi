@@ -4,7 +4,9 @@ import static com.google.bos.udmi.service.core.StateProcessor.IOT_ACCESS_COMPONE
 import static com.google.bos.udmi.service.messaging.impl.MessagePipeTestBase.REFLECT_REGISTRY;
 import static com.google.udmi.util.JsonUtil.writeFile;
 import static org.apache.commons.io.FileUtils.deleteDirectory;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.google.bos.udmi.service.access.IotAccessBase;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
@@ -134,6 +136,8 @@ public abstract class ProcessorTestBase extends MessageTestBase {
     processor = getProcessor(config, clazz);
     setTestDispatcher(processor.getDispatcher());
     provider = mock(IotAccessBase.class);
+    when(provider.supportsStickyConfig()).thenReturn(true);
+    when(provider.supportsStickyConfig(any())).thenReturn(true);
     UdmiServicePod.putComponent(IOT_ACCESS_COMPONENT, () -> provider);
     processor.activate();
     provider.activate();

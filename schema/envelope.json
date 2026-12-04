@@ -64,6 +64,15 @@
       "description": "Timestamp of the base model message this update or proposal is derived from",
       "type": "string"
     },
+    "schemaVersion": {
+      "description": "UDMI schema version for payload interpretation, required for version-less value-only subSetKey payloads",
+      "type": "string"
+    },
+    "configVersion": {
+      "description": "Monotonic device configuration version for optimistic concurrency preconditions and Ack reporting",
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
     "rawFolder": {
       "type": "string"
     },

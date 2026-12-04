@@ -1,7 +1,11 @@
 package com.google.bos.udmi.service.access;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.bos.udmi.service.access.IotAccessBase.AbortLoopException;
+import com.google.bos.udmi.service.access.IotAccessBase.ConfigConflictException;
 import com.google.common.collect.ImmutableMap;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -124,5 +128,41 @@ class IotAccessBaseTest {
 
     assertEquals(false, provider.configLocks.values().iterator().hasNext(),
         "Idle per-device config locks should be garbage-collected");
+  }
+
+  @Test
+  public void modifyConfigPropagatesMungerExceptionsInsteadOfReturningNull() {
+    IotAccess access = new IotAccess();
+    LocalIotAccessProvider provider = new LocalIotAccessProvider(access) {
+      @Override
+      public Entry<Long, String> fetchConfig(String registryId, String deviceId) {
+        return new SimpleEntry<>(3L, "{}");
+      }
+
+      @Override
+      public String updateConfig(Envelope envelope, String config, Long version) {
+        return config;
+      }
+    };
+
+    Envelope env = new Envelope();
+    env.deviceRegistryId = "ZZ-TRI-FECTA";
+    env.deviceId = "AHU-1";
+
+    // Returning null intentionally remains a no-op (e.g. absent entry on DELETE)
+    assertNull(provider.modifyConfig(env, prev -> null));
+
+    // Runtime exception inside munger must propagate as AbortLoopException, not null
+    AbortLoopException thrown = assertThrows(AbortLoopException.class,
+        () -> provider.modifyConfig(env, prev -> {
+          throw new IllegalStateException("corrupt stored config");
+        }));
+    assertEquals(IllegalStateException.class, thrown.getCause().getClass());
+
+    // ConfigConflictException propagates directly without wrapping
+    assertThrows(ConfigConflictException.class,
+        () -> provider.modifyConfig(env, prev -> {
+          throw new ConfigConflictException("version mismatch");
+        }));
   }
 }

@@ -165,8 +165,9 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     Envelope uufiConfig = new Envelope();
     uufiConfig.subType = SubType.CONFIG;
     uufiConfig.subFolder = SubFolder.POINTSET;
-    uufiConfig.gatewayId = "uufi";
-    assertFalse(SimpleMqttPipe.shouldRetainMessage(new Bundle(uufiConfig, Map.of())),
+    Bundle uufiBundle = new Bundle(uufiConfig, Map.of());
+    uufiBundle.uufiChannel = true;
+    assertFalse(SimpleMqttPipe.shouldRetainMessage(uufiBundle),
         "UUFI config messages must not be retained");
 
     Envelope deviceEvents = new Envelope();
@@ -183,7 +184,9 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertEquals("config", wholeBlock.get(SUBTYPE_PROPERTY_KEY));
     assertEquals("pointset", wholeBlock.get(SUBFOLDER_PROPERTY_KEY));
     assertNull(wholeBlock.get(SUBSET_KEY));
-    assertEquals("uufi", wholeBlock.get(GATEWAY_ID_KEY));
+    assertNull(wholeBlock.get(GATEWAY_ID_KEY));
+    assertTrue(SimpleMqttPipe.isUufiTopic("/uufi/r/reg/d/dev/c/config/pointset"));
+    assertEquals("", SimpleMqttPipe.extractUufiPrefix("/uufi/r/reg/d/dev/c/config/pointset"));
 
     Map<String, String> pointSubset =
         parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/pointset/zone_temp");
@@ -192,7 +195,7 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertEquals("config", pointSubset.get(SUBTYPE_PROPERTY_KEY));
     assertEquals("pointset", pointSubset.get(SUBFOLDER_PROPERTY_KEY));
     assertEquals("zone_temp", pointSubset.get(SUBSET_KEY));
-    assertEquals("uufi", pointSubset.get(GATEWAY_ID_KEY));
+    assertNull(pointSubset.get(GATEWAY_ID_KEY));
 
     Map<String, String> blobSubset =
         parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/blobset/_iot_endpoint_config");
@@ -212,9 +215,16 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
         () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/pointset/zone_temp/extra"));
     assertThrows(Exception.class,
         () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config"));
+    assertFalse(SimpleMqttPipe.isUufiTopic("uufi/r/reg/d/dev/c/config/pointset"),
+        "Topics without leading slash must not be classified as UUFI");
+
+    Map<String, String> literalNull = parseEnvelopeTopic("/uufi/r/null/d/null/c/null/null");
+    assertEquals("null", literalNull.get(REGISTRY_ID_PROPERTY_KEY));
+    assertEquals("null", literalNull.get(DEVICE_ID_KEY));
+    assertEquals("invalid", literalNull.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("invalid", literalNull.get(SUBFOLDER_PROPERTY_KEY));
 
     Envelope deviceEnv = new Envelope();
-    deviceEnv.gatewayId = "uufi";
     deviceEnv.deviceRegistryId = "reg";
     deviceEnv.deviceId = "dev";
     deviceEnv.subType = SubType.CONFIG;
@@ -234,16 +244,24 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertEquals("config", parsedNamespaced.get(SUBTYPE_PROPERTY_KEY));
     assertEquals("pointset", parsedNamespaced.get(SUBFOLDER_PROPERTY_KEY));
     assertEquals("zone_temp", parsedNamespaced.get(SUBSET_KEY));
-    assertEquals("uufi", parsedNamespaced.get(GATEWAY_ID_KEY));
+    assertEquals("ns", SimpleMqttPipe.extractUufiPrefix(namespacedTopic));
+
+    String multiSegmentTopic = SimpleMqttPipe.makeUufiTopic("/org/env/team/", deviceEnv);
+    assertEquals("/org/env/team/uufi/r/reg/d/dev/c/config/pointset/zone_temp", multiSegmentTopic);
+    assertTrue(SimpleMqttPipe.isUufiTopic(multiSegmentTopic));
+    assertEquals("org/env/team", SimpleMqttPipe.extractUufiPrefix(multiSegmentTopic));
+    Map<String, String> parsedMulti = parseEnvelopeTopic(multiSegmentTopic);
+    assertEquals("reg", parsedMulti.get(REGISTRY_ID_PROPERTY_KEY));
+    assertEquals("dev", parsedMulti.get(DEVICE_ID_KEY));
+    assertEquals("zone_temp", parsedMulti.get(SUBSET_KEY));
 
     Map<String, String> implicitUufiReg = parseEnvelopeTopic("/r/uufi/d/dev/events/pointset");
     assertEquals("uufi", implicitUufiReg.get(REGISTRY_ID_PROPERTY_KEY));
     assertEquals("dev", implicitUufiReg.get(DEVICE_ID_KEY));
-    assertNull(implicitUufiReg.get(GATEWAY_ID_KEY),
+    assertFalse(SimpleMqttPipe.isUufiTopic("/r/uufi/d/dev/events/pointset"),
         "Implicit topic for registry named 'uufi' must not be misclassified as UUFI");
 
     Envelope registryEnv = new Envelope();
-    registryEnv.gatewayId = "uufi";
     registryEnv.deviceRegistryId = "reg";
     registryEnv.subType = SubType.EVENTS;
     registryEnv.subFolder = SubFolder.DISCOVERY;

@@ -57,6 +57,8 @@ while true; do
         subType=$(echo "$message_json" | jq -r .attributes.subType 2> /dev/null || true)
         subFolder=$(echo "$message_json" | jq -r .attributes.subFolder 2> /dev/null || true)
         subSetKey=$(echo "$message_json" | jq -r '.attributes.subSetKey // empty' 2> /dev/null || true)
+        schemaVersion=$(echo "$message_json" | jq -r '.attributes.schemaVersion // empty' 2> /dev/null || true)
+        configVersion=$(echo "$message_json" | jq -r '.attributes.configVersion // empty' 2> /dev/null || true)
         deviceId=$(echo "$message_json" | jq -r .attributes.deviceId 2> /dev/null || true)
         registryId=$(echo "$message_json" | jq -r .attributes.deviceRegistryId 2> /dev/null || true)
         timestamp=$(echo "$message_json" | jq -r .publishTime 2> /dev/null || true)
@@ -91,6 +93,8 @@ while true; do
           --arg subF "$subFolder" \
           --arg subT "$subType" \
           --arg subK "$subSetKey" \
+          --arg schemaV "$schemaVersion" \
+          --arg configV "$configVersion" \
           --arg ts "$timestamp" \
           --arg projId "$project_id" \
           '. as $rawPayload | {
@@ -101,7 +105,9 @@ while true; do
               subType: $subT,
               publishTime: $ts,
               projectId: $projId
-            } + (if $subK != "" then {subSetKey: $subK} else {} end)),
+            } + (if $subK != "" then {subSetKey: $subK} else {} end)
+              + (if $schemaV != "" then {schemaVersion: $schemaV} else {} end)
+              + (if $configV != "" then {configVersion: $configV} else {} end)),
             payload: (try ($rawPayload | fromjson) catch $rawPayload)
           }' -c
     done

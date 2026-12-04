@@ -40,7 +40,6 @@
           "description": "System-originated terminal outcome closing the transaction; absence indicates a non-terminal message",
           "type": "string",
           "enum": [
-            "ok",
             "deleted",
             "missing",
             "error"
@@ -50,25 +49,82 @@
           "$ref": "file:entry.json"
         }
       },
-      "not": {
-        "anyOf": [
-          {
+      "allOf": [
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "action",
+                  "result"
+                ]
+              },
+              {
+                "required": [
+                  "action",
+                  "status"
+                ]
+              }
+            ]
+          },
+          "message": {
+            "not": "action cannot be combined with result or status"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "const": "error"
+              }
+            },
             "required": [
-              "action",
               "result"
             ]
           },
-          {
+          "then": {
             "required": [
-              "action",
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "properties": {
+                  "level": {
+                    "minimum": 500
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "enum": [
+                  "deleted",
+                  "missing"
+                ]
+              }
+            },
+            "required": [
+              "result",
               "status"
             ]
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "properties": {
+                  "level": {
+                    "maximum": 499
+                  }
+                }
+              }
+            }
           }
-        ]
-      },
-      "message": {
-        "not": "action cannot be combined with result or status"
-      }
+        }
+      ]
     }
   }
 }

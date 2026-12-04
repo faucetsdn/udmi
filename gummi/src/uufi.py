@@ -110,23 +110,23 @@ class GummiUUFIClient:
                     payload = ev.get("payload", {})
 
                     if isinstance(payload, dict) and "control" in payload:
-                        control_block = payload.get("control") or {}
-                        status = (
-                            control_block.get("status")
-                            if isinstance(control_block, dict)
-                            else {}
-                        ) or {}
-                        raw_level = status.get("level") if isinstance(status, dict) else None
-                        try:
-                            level = int(raw_level) if raw_level is not None else 500
-                        except (TypeError, ValueError):
-                            level = 500
-                        if level >= 500:
-                            self.broadcast_event("alert", {
-                                "topic": ev.get("topic"),
-                                "payload": payload,
-                                "timestamp": ev.get("timestamp"),
-                            })
+                        control_block = payload.get("control")
+                        if isinstance(control_block, dict):
+                            result_val = control_block.get("result")
+                            status = control_block.get("status")
+                            raw_level = status.get("level") if isinstance(status, dict) else None
+                            explicit_error_level = False
+                            if raw_level is not None:
+                                try:
+                                    explicit_error_level = int(raw_level) >= 500
+                                except (TypeError, ValueError):
+                                    explicit_error_level = False
+                            if result_val == "error" or explicit_error_level:
+                                self.broadcast_event("alert", {
+                                    "topic": ev.get("topic"),
+                                    "payload": payload,
+                                    "timestamp": ev.get("timestamp"),
+                                })
                     elif sub_type == "state":
                         self.broadcast_event("device_state", {
                             "registry_id": reg_id,
@@ -232,13 +232,16 @@ class GummiUUFIClient:
         tx_id = res.get("transactionId") or res.get("transaction_id") or tx_id
         topic = res.get("topic") or topic
 
-        self.broadcast_event("config_dispatched", {
+        dispatched_event: Dict[str, Any] = {
             "registry_id": registry_id,
             "device_id": device_id,
             "sub_folder": sub_folder,
             "transaction_id": tx_id,
             "dispatched": True,
-        })
+        }
+        if sub_set_key is not None:
+            dispatched_event["sub_set_key"] = sub_set_key
+        self.broadcast_event("config_dispatched", dispatched_event)
 
         result: Dict[str, Any] = {
             "status": res.get("status"),

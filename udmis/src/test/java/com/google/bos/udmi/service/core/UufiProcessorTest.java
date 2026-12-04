@@ -17,6 +17,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.bos.udmi.service.access.IotAccessBase.AbortLoopException;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
 import com.google.bos.udmi.service.messaging.impl.MessageDispatcherImpl;
 import com.google.bos.udmi.service.pod.ContainerBase;
@@ -58,11 +59,37 @@ import udmi.schema.UufiControlBlock.Result;
 public class UufiProcessorTest extends ProcessorTestBase {
 
   private static final String TEST_PRINCIPAL = "test-client";
+  private static final String TEST_PROJECT_ID = "vibrant";
+  private static final String TEST_TIME = "2026-11-24T19:00:01Z";
+  private static final String TEST_SHA256 =
+      "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
+
+  private static Bundle uufiBundle(Envelope envelope, Object message) {
+    Bundle bundle = new Bundle(envelope, message);
+    bundle.uufiChannel = true;
+    return bundle;
+  }
+
+  private static Bundle uufiBundle(Envelope envelope, Object message, String uufiTopic) {
+    Bundle bundle = new Bundle(envelope, message);
+    bundle.uufiChannel = true;
+    bundle.uufiTopic = uufiTopic;
+    return bundle;
+  }
+
+  private static Map<String, Object> withMqttHeaders(Map<String, Object> map) {
+    Map<String, Object> copy = new HashMap<>(map);
+    copy.putIfAbsent("projectId", TEST_PROJECT_ID);
+    copy.putIfAbsent("publishTime", TEST_TIME);
+    copy.putIfAbsent("source", TEST_PRINCIPAL);
+    copy.putIfAbsent("principal", TEST_PRINCIPAL);
+    return copy;
+  }
 
   private static Map<String, Object> queryControlPayload() {
     return Map.of(
         "version", TEST_VERSION,
-        "timestamp", "2026-11-24T19:00:01Z",
+        "timestamp", TEST_TIME,
         "control", Map.of("action", "query"));
   }
 
@@ -96,13 +123,19 @@ public class UufiProcessorTest extends ProcessorTestBase {
     envelope.subFolder = SubFolder.UDMI;
     envelope.source = "test-client";
     envelope.transactionId = "test-txn";
-    envelope.gatewayId = "uufi";
 
-    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(envelope, state)));
+    Map<String, Object> wrapper = withMqttHeaders(Map.of(
+        "subType", "state",
+        "subFolder", "udmi",
+        "transactionId", "test-txn",
+        "payload", toMap(state)));
+
+    activeTestInstance(() -> getReverseDispatcher().publish(uufiBundle(envelope, wrapper)));
 
     assertEquals(1, captured.size(), "captured message count");
     @SuppressWarnings("unchecked")
     Map<String, Object> capturedMap = (Map<String, Object>) captured.get(0);
+    assertEquals(TEST_PROJECT_ID, capturedMap.get("projectId"));
     UdmiConfig config = convertTo(UdmiConfig.class, capturedMap.get("payload"));
 
     assertEquals(FUNCTIONS_VERSION_MIN, config.setup.functions_min);
@@ -121,16 +154,16 @@ public class UufiProcessorTest extends ProcessorTestBase {
     innerEnvelope.deviceId = "dev-1";
     innerEnvelope.deviceRegistryId = "reg-1";
     innerEnvelope.principal = TEST_PRINCIPAL;
+    innerEnvelope.transactionId = "UUFI:ev-1";
 
-    Map<String, Object> uufiWrapper = toMap(innerEnvelope);
+    Map<String, Object> uufiWrapper = withMqttHeaders(toMap(innerEnvelope));
     uufiWrapper.put("payload", Map.of("points", Map.of("temp", 22)));
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
 
     activeTestInstance(() -> getReverseDispatcher().publish(
-        new Bundle(transportEnvelope, uufiWrapper)));
+        uufiBundle(transportEnvelope, uufiWrapper)));
 
     assertEquals(1, captured.size(), "captured message count");
     Map<String, Object> unwrapped = toMap(captured.get(0));
@@ -139,7 +172,8 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
   /**
    * Test that inbound UUFI-wrapped config messages with subFolder are merged via processConfig
-   * and emit a same-channel Success Ack preserving principal and transactionId.
+   * and emit a single same-channel Success Ack preserving principal, transactionId, and
+   * configVersion (without double-publishing directly to device MQTT config).
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -157,19 +191,18 @@ public class UufiProcessorTest extends ProcessorTestBase {
     innerEnvelope.principal = TEST_PRINCIPAL;
     innerEnvelope.transactionId = "UUFI:cfg-1";
 
-    Map<String, Object> uufiWrapper = toMap(innerEnvelope);
+    Map<String, Object> uufiWrapper = withMqttHeaders(toMap(innerEnvelope));
     Map<String, Object> innerPayload = Map.of(
-        "version", "1.5.2",
+        "version", TEST_VERSION,
         "timestamp", "2026-07-28T00:00:00Z",
-        "points", Map.of("temp", 22));
+        "points", Map.of("temp", Map.of("set_value", 22)));
     uufiWrapper.put("payload", innerPayload);
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
 
     activeTestInstance(() -> getReverseDispatcher().publish(
-        new Bundle(transportEnvelope, uufiWrapper)));
+        uufiBundle(transportEnvelope, uufiWrapper)));
 
     ArgumentCaptor<Function<Entry<Long, String>, String>> configCaptor =
         ArgumentCaptor.forClass(Function.class);
@@ -184,28 +217,18 @@ public class UufiProcessorTest extends ProcessorTestBase {
     Map<String, Object> pointsetMap = (Map<String, Object>) unwrapped.get("pointset");
     assertNotNull(pointsetMap.get("points"));
 
-    // Verify 2 publications: internal bus config forward + same-channel UUFI Success Ack
-    assertEquals(2, captured.size(), "expected internal forward + UUFI Success Ack");
-    int ackIdx = -1;
-    for (int i = 0; i < capturedEnvelopes.size(); i++) {
-      if ("uufi".equals(capturedEnvelopes.get(i).gatewayId)) {
-        ackIdx = i;
-        break;
-      }
-    }
-    assertTrue(ackIdx >= 0, "expected UUFI Success Ack envelope");
-    Envelope ackEnv = capturedEnvelopes.get(ackIdx);
-    assertEquals("uufi", ackEnv.gatewayId);
+    // On MQTT, only the single same-channel UUFI Success Ack is published (no duplicate bus send)
+    assertEquals(1, captured.size(), "expected single UUFI Success Ack on MQTT");
+    Envelope ackEnv = capturedEnvelopes.get(0);
+    assertNull(ackEnv.gatewayId, "UUFI reply must not set synthetic gatewayId=uufi");
     assertEquals("udmis", ackEnv.source);
     assertEquals(TEST_PRINCIPAL, ackEnv.principal);
     assertEquals("UUFI:cfg-1", ackEnv.transactionId);
+    assertEquals("1", ackEnv.configVersion);
     assertEquals(SubType.CONFIG, ackEnv.subType);
     assertEquals(SubFolder.POINTSET, ackEnv.subFolder);
-    Map<String, Object> ackWrapper = captured.stream()
-        .map(com.google.udmi.util.JsonUtil::toMap)
-        .filter(m -> "udmis".equals(m.get("source")) && m.containsKey("payload"))
-        .findFirst()
-        .orElseThrow();
+    Map<String, Object> ackWrapper = toMap(captured.get(0));
+    assertEquals("1", ackWrapper.get("configVersion"));
     Map<String, Object> ackPayload = (Map<String, Object>) ackWrapper.get("payload");
     assertEquals(TEST_VERSION, ackPayload.get("version"));
     assertNotNull(ackPayload.get("timestamp"));
@@ -225,20 +248,19 @@ public class UufiProcessorTest extends ProcessorTestBase {
     writeEnv.transactionId = "UUFI:no-principal-1";
 
     Map<String, Object> writeWrapper = toMap(writeEnv);
-    writeWrapper.put("payload", Map.of("points", Map.of("temp", 22)));
+    writeWrapper.put("payload", Map.of("points", Map.of("temp", Map.of("set_value", 22))));
 
     Map<String, Object> queryWrapper = toMap(writeEnv);
     queryWrapper.put("payload", queryControlPayload());
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
     transportEnvelope.subType = SubType.CONFIG;
     transportEnvelope.subFolder = SubFolder.POINTSET;
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transportEnvelope, writeWrapper));
-      getReverseDispatcher().publish(new Bundle(transportEnvelope, queryWrapper));
+      getReverseDispatcher().publish(uufiBundle(transportEnvelope, writeWrapper));
+      getReverseDispatcher().publish(uufiBundle(transportEnvelope, queryWrapper));
     });
 
     assertEquals(0, captured.size(), "Messages without principal must be dropped without reply");
@@ -258,7 +280,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     innerEnvelope.principal = TEST_PRINCIPAL;
     innerEnvelope.transactionId = "UUFI:ctrl-loop-status";
 
-    Map<String, Object> statusWrapper = toMap(innerEnvelope);
+    Map<String, Object> statusWrapper = withMqttHeaders(toMap(innerEnvelope));
     statusWrapper.put("payload", Map.of(
         "version", TEST_VERSION,
         "timestamp", "2026-11-24T19:00:01Z",
@@ -269,7 +291,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
             "timestamp", "2026-11-24T19:00:01Z"
         ))));
 
-    Map<String, Object> resultWrapper = toMap(innerEnvelope);
+    Map<String, Object> resultWrapper = withMqttHeaders(toMap(innerEnvelope));
     resultWrapper.put("transactionId", "UUFI:ctrl-loop-result");
     resultWrapper.put("payload", Map.of(
         "version", TEST_VERSION,
@@ -278,13 +300,12 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
     transportEnvelope.subType = SubType.CONFIG;
     transportEnvelope.subFolder = SubFolder.POINTSET;
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transportEnvelope, statusWrapper));
-      getReverseDispatcher().publish(new Bundle(transportEnvelope, resultWrapper));
+      getReverseDispatcher().publish(uufiBundle(transportEnvelope, statusWrapper));
+      getReverseDispatcher().publish(uufiBundle(transportEnvelope, resultWrapper));
     });
 
     assertEquals(0, captured.size(),
@@ -319,17 +340,15 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
 
-    Map<String, Object> configQuery = new HashMap<>();
-    configQuery.put("subType", "config");
-    configQuery.put("subFolder", "pointset");
-    configQuery.put("deviceRegistryId", "reg-1");
-    configQuery.put("deviceId", "dev-1");
-    configQuery.put("principal", TEST_PRINCIPAL);
-    configQuery.put("transactionId", "UUFI:q-cfg");
-    configQuery.put("payload", queryControlPayload());
+    Map<String, Object> configQuery = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:q-cfg",
+        "payload", queryControlPayload()));
 
     Map<String, Object> stateQuery = new HashMap<>(configQuery);
     stateQuery.put("subType", "state");
@@ -346,10 +365,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
     missingQuery.put("transactionId", "UUFI:q-missing");
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transport, configQuery));
-      getReverseDispatcher().publish(new Bundle(transport, stateQuery));
-      getReverseDispatcher().publish(new Bundle(transport, modelQuery));
-      getReverseDispatcher().publish(new Bundle(transport, missingQuery));
+      getReverseDispatcher().publish(uufiBundle(transport, configQuery));
+      getReverseDispatcher().publish(uufiBundle(transport, stateQuery));
+      getReverseDispatcher().publish(uufiBundle(transport, modelQuery));
+      getReverseDispatcher().publish(uufiBundle(transport, missingQuery));
     });
 
     assertEquals(4, captured.size(), "expected 4 query replies");
@@ -364,6 +383,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertEquals(TEST_PRINCIPAL, cfgReply.get("principal"));
     assertEquals("config", cfgReply.get("subType"));
     assertEquals("pointset", cfgReply.get("subFolder"));
+    assertEquals("1", cfgReply.get("configVersion"));
     assertNotNull(((Map<String, Object>) cfgReply.get("payload")).get("points"));
 
     Map<String, Object> stateReply = byTxn.get("UUFI:q-state");
@@ -394,18 +414,16 @@ public class UufiProcessorTest extends ProcessorTestBase {
   public void inboundInvalidPayloadAndRetiredQueryReturnControlErrorTest() {
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
 
-    Map<String, Object> bareString = new HashMap<>();
-    bareString.put("subType", "config");
-    bareString.put("subFolder", "pointset");
-    bareString.put("deviceRegistryId", "reg-1");
-    bareString.put("deviceId", "dev-1");
-    bareString.put("principal", TEST_PRINCIPAL);
-    bareString.put("transactionId", "UUFI:bare-string");
-    bareString.put("payload", "bogus_token");
+    Map<String, Object> bareString = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:bare-string",
+        "payload", "bogus_token"));
 
     Map<String, Object> badAction = new HashMap<>(bareString);
     badAction.put("transactionId", "UUFI:bad-action");
@@ -432,11 +450,11 @@ public class UufiProcessorTest extends ProcessorTestBase {
     retiredQuery.put("payload", Map.of());
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transport, bareString));
-      getReverseDispatcher().publish(new Bundle(transport, badAction));
-      getReverseDispatcher().publish(new Bundle(transport, deleteWithoutKey));
-      getReverseDispatcher().publish(new Bundle(transport, nullPayload));
-      getReverseDispatcher().publish(new Bundle(transport, retiredQuery));
+      getReverseDispatcher().publish(uufiBundle(transport, bareString));
+      getReverseDispatcher().publish(uufiBundle(transport, badAction));
+      getReverseDispatcher().publish(uufiBundle(transport, deleteWithoutKey));
+      getReverseDispatcher().publish(uufiBundle(transport, nullPayload));
+      getReverseDispatcher().publish(uufiBundle(transport, retiredQuery));
     });
 
     assertEquals(5, captured.size(), "expected 5 control error replies");
@@ -470,23 +488,22 @@ public class UufiProcessorTest extends ProcessorTestBase {
     outboundErrorsType.deviceId = "dev-1";
 
     Envelope inboundErrorFolder = new Envelope();
-    inboundErrorFolder.gatewayId = "uufi";
     inboundErrorFolder.source = "client-1";
     inboundErrorFolder.subType = SubType.EVENTS;
     inboundErrorFolder.subFolder = SubFolder.ERROR;
 
-    Map<String, Object> inboundWrapper = Map.of(
+    Map<String, Object> inboundWrapper = withMqttHeaders(Map.of(
         "subType", "events",
         "subFolder", "error",
         "deviceRegistryId", "reg-1",
         "deviceId", "dev-1",
-        "principal", TEST_PRINCIPAL,
-        "payload", Map.of("message", "bad"));
+        "transactionId", "UUFI:err-chan",
+        "payload", Map.of("message", "bad")));
 
     activeTestInstance(() -> {
       getReverseDispatcher().publish(new Bundle(outboundErrorFolder, Map.of("error", "boom")));
       getReverseDispatcher().publish(new Bundle(outboundErrorsType, Map.of("error", "boom")));
-      getReverseDispatcher().publish(new Bundle(inboundErrorFolder, inboundWrapper));
+      getReverseDispatcher().publish(uufiBundle(inboundErrorFolder, inboundWrapper));
     });
 
     assertEquals(0, captured.size(), "Error channels must be excluded from UUFI");
@@ -534,7 +551,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     innerEnvelope.deviceId = null;
     innerEnvelope.deviceRegistryId = null;
 
-    Map<String, Object> uufiWrapper = toMap(innerEnvelope);
+    Map<String, Object> uufiWrapper = withMqttHeaders(toMap(innerEnvelope));
     uufiWrapper.put("payload", Map.of(
         "points", Map.of(),
         "version", "1",
@@ -543,7 +560,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
     transportEnvelope.deviceId = "dev-1";
     transportEnvelope.deviceRegistryId = "reg-1";
     transportEnvelope.subType = SubType.EVENTS;
@@ -556,7 +572,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     });
 
     activeTestInstance(() -> getReverseDispatcher().publish(
-        new Bundle(transportEnvelope, uufiWrapper)));
+        uufiBundle(transportEnvelope, uufiWrapper)));
 
     assertEquals(0, forwardedEvents.size(), "invalid message must not forward to internal bus");
     assertEquals(1, captured.size(), "expected UufiControl error reply");
@@ -572,18 +588,16 @@ public class UufiProcessorTest extends ProcessorTestBase {
    */
   @Test
   public void inboundRoutingSubTypeRedundancyTest() {
-    Map<String, Object> uufiWrapper = new HashMap<>();
-    uufiWrapper.put("principal", TEST_PRINCIPAL);
-    uufiWrapper.put("transactionId", "UUFI:err-sub");
-    uufiWrapper.put("payload", Map.of(
-        "points", Map.of(),
-        "version", "1",
-        "timestamp", "2026-07-17T12:00:00Z"
-    ));
+    final Map<String, Object> uufiWrapper = withMqttHeaders(Map.of(
+        "transactionId", "UUFI:err-sub",
+        "payload", Map.of(
+            "points", Map.of(),
+            "version", "1",
+            "timestamp", "2026-07-17T12:00:00Z"
+        )));
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
     transportEnvelope.deviceId = "dev-1";
     transportEnvelope.deviceRegistryId = "reg-1";
     transportEnvelope.subType = SubType.EVENTS;
@@ -596,7 +610,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     });
 
     activeTestInstance(() -> getReverseDispatcher().publish(
-        new Bundle(transportEnvelope, uufiWrapper)));
+        uufiBundle(transportEnvelope, uufiWrapper)));
 
     assertEquals(0, forwardedEvents.size(), "invalid message must not forward to internal bus");
     assertEquals(1, captured.size(), "expected UufiControl error reply");
@@ -618,7 +632,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     innerEnvelope.principal = TEST_PRINCIPAL;
     innerEnvelope.transactionId = "UUFI:err-mismatch";
 
-    Map<String, Object> uufiWrapper = toMap(innerEnvelope);
+    Map<String, Object> uufiWrapper = withMqttHeaders(toMap(innerEnvelope));
     uufiWrapper.put("payload", Map.of(
         "version", "1",
         "timestamp", "2026-07-17T12:00:00Z"
@@ -626,7 +640,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transportEnvelope = new Envelope();
     transportEnvelope.source = "test-client";
-    transportEnvelope.gatewayId = "uufi";
     transportEnvelope.deviceId = "dev-1";
     transportEnvelope.deviceRegistryId = "reg-1";
     transportEnvelope.subType = SubType.EVENTS;
@@ -639,7 +652,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     });
 
     activeTestInstance(() -> getReverseDispatcher().publish(
-        new Bundle(transportEnvelope, uufiWrapper)));
+        uufiBundle(transportEnvelope, uufiWrapper)));
 
     assertEquals(0, forwardedEvents.size(), "mismatched message must not forward");
     assertEquals(1, captured.size(), "expected UufiControl error reply");
@@ -799,7 +812,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
     queryEnv.transactionId = "UUFI:ps-q1";
     mainPeer.publish(new Bundle(queryEnv, queryControlPayload()));
 
-    // 3. Valid CONFIG write -> internal forward on mainPeer + unwrapped Success Ack on sidecar
+    // 3. Valid CONFIG write -> internal forward (UPDATE) + unwrapped Success Ack on sidecar
     Envelope cfgEnv = new Envelope();
     cfgEnv.subType = SubType.CONFIG;
     cfgEnv.subFolder = SubFolder.POINTSET;
@@ -808,7 +821,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
     cfgEnv.source = "pubsub+app";
     cfgEnv.principal = "app@";
     cfgEnv.transactionId = "UUFI:ps-cfg1";
-    mainPeer.publish(new Bundle(cfgEnv, Map.of("points", Map.of("temp", Map.of("set_value", 23)))));
+    mainPeer.publish(uufiBundle(cfgEnv, Map.of(
+        "version", TEST_VERSION,
+        "timestamp", TEST_TIME,
+        "points", Map.of("temp", Map.of("set_value", 23)))));
 
     // 4. Unsupported control action write -> unwrapped UufiControl result=error on sidecar
     Envelope badCtrlEnv = new Envelope();
@@ -946,7 +962,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
     cfgEnv.source = "pubsub+app";
     cfgEnv.principal = "app@";
     cfgEnv.transactionId = "UUFI:topo-cfg";
-    inPeer.publish(new Bundle(cfgEnv, Map.of("points", Map.of("temp", Map.of("set_value", 21)))));
+    inPeer.publish(uufiBundle(cfgEnv, Map.of(
+        "version", TEST_VERSION,
+        "timestamp", TEST_TIME,
+        "points", Map.of("temp", Map.of("set_value", 21)))));
 
     // 2. Inbound model/system write -> single level-500 Control Ack (not forwarded to target)
     Envelope modelWriteEnv = new Envelope();
@@ -1019,27 +1038,25 @@ public class UufiProcessorTest extends ProcessorTestBase {
   public void inboundModelWriteRejectedWithControlErrorTest() {
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
     transport.subType = SubType.MODEL;
     transport.subFolder = SubFolder.SYSTEM;
 
-    Map<String, Object> wrapper = new HashMap<>();
-    wrapper.put("subType", "model");
-    wrapper.put("subFolder", "system");
-    wrapper.put("deviceRegistryId", "reg-1");
-    wrapper.put("deviceId", "dev-1");
-    wrapper.put("principal", TEST_PRINCIPAL);
-    wrapper.put("transactionId", "UUFI:model-write");
-    wrapper.put("payload", Map.of("software", Map.of("system", "2.0.0")));
+    Map<String, Object> wrapper = withMqttHeaders(Map.of(
+        "subType", "model",
+        "subFolder", "system",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:model-write",
+        "payload", Map.of("software", Map.of("system", "2.0.0"))));
 
-    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, wrapper)));
+    activeTestInstance(() -> getReverseDispatcher().publish(uufiBundle(transport, wrapper)));
 
     assertEquals(1, captured.size(),
         "Inbound model write must emit only a Control Ack without forwarding to internal bus");
     Envelope ackEnv = capturedEnvelopes.get(0);
-    assertEquals("uufi", ackEnv.gatewayId);
+    assertNull(ackEnv.gatewayId);
     assertEquals(TEST_PRINCIPAL, ackEnv.principal);
     assertEquals("UUFI:model-write", ackEnv.transactionId);
     UufiControl ctrl = convertTo(UufiControl.class, toMap(captured.get(0)).get("payload"));
@@ -1074,22 +1091,20 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
     transport.subType = SubType.MODEL;
     transport.subFolder = SubFolder.CLOUD;
 
-    Map<String, Object> queryWrapper = new HashMap<>();
-    queryWrapper.put("subType", "model");
-    queryWrapper.put("subFolder", "cloud");
-    queryWrapper.put("deviceRegistryId", "reg-1");
-    queryWrapper.put("deviceId", "dev-1");
-    queryWrapper.put("principal", TEST_PRINCIPAL);
-    queryWrapper.put("transactionId", "UUFI:q-cloud");
-    queryWrapper.put("payload", queryControlPayload());
+    Map<String, Object> queryWrapper = withMqttHeaders(Map.of(
+        "subType", "model",
+        "subFolder", "cloud",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:q-cloud",
+        "payload", queryControlPayload()));
 
-    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, queryWrapper)));
+    activeTestInstance(() -> getReverseDispatcher().publish(uufiBundle(transport, queryWrapper)));
 
     assertEquals(1, captured.size(), "expected a single scrubbed model/cloud Success Ack");
     String rawReply = stringify(captured.get(0));
@@ -1130,23 +1145,24 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.subType = SubType.CONFIG;
     transport.subFolder = SubFolder.POINTSET;
     // Simulates /uufi/c/config/pointset where topic has no registry/device segments.
     transport.deviceRegistryId = null;
     transport.deviceId = null;
 
-    Map<String, Object> wrapper = new HashMap<>();
-    wrapper.put("subType", "config");
-    wrapper.put("subFolder", "pointset");
-    wrapper.put("deviceRegistryId", "reg-restricted");
-    wrapper.put("deviceId", "dev-1");
-    wrapper.put("principal", TEST_PRINCIPAL);
-    wrapper.put("transactionId", "UUFI:acl-bypass");
-    wrapper.put("payload", Map.of("points", Map.of("temp", Map.of("set_value", 99))));
+    Map<String, Object> wrapper = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-restricted",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:acl-bypass",
+        "payload", Map.of(
+            "version", TEST_VERSION,
+            "timestamp", TEST_TIME,
+            "points", Map.of("temp", Map.of("set_value", 99)))));
 
-    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, wrapper)));
+    activeTestInstance(() -> getReverseDispatcher().publish(uufiBundle(transport, wrapper)));
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
     assertEquals(1, captured.size(), "expected UufiControl error reply for coordinate mismatch");
@@ -1166,22 +1182,20 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
     transport.subType = SubType.CONFIG;
     transport.subFolder = SubFolder.POINTSET;
 
-    Map<String, Object> wrapper = new HashMap<>();
-    wrapper.put("subType", "config");
-    wrapper.put("subFolder", "pointset");
-    wrapper.put("deviceRegistryId", "reg-1");
-    wrapper.put("deviceId", "dev-1");
-    wrapper.put("principal", TEST_PRINCIPAL);
-    wrapper.put("transactionId", "UUFI:bad-cfg-type");
-    wrapper.put("payload", 123);
+    Map<String, Object> wrapper = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:bad-cfg-type",
+        "payload", 123));
 
-    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, wrapper)));
+    activeTestInstance(() -> getReverseDispatcher().publish(uufiBundle(transport, wrapper)));
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
     assertEquals(1, captured.size(), "expected level 500 Control Ack instead of silent drop");
@@ -1285,22 +1299,20 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
     transport.subType = SubType.CONFIG;
     transport.subFolder = SubFolder.POINTSET;
 
-    Map<String, Object> wrapper = new HashMap<>();
-    wrapper.put("subType", "config");
-    wrapper.put("subFolder", "pointset");
-    wrapper.put("deviceRegistryId", "reg-1");
-    wrapper.put("deviceId", "dev-1");
-    wrapper.put("principal", TEST_PRINCIPAL);
-    wrapper.put("transactionId", "UUFI:b64-sentinel");
-    wrapper.put("payload", "e30=");
+    Map<String, Object> wrapper = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:b64-sentinel",
+        "payload", "e30="));
 
-    activeTestInstance(() -> getReverseDispatcher().publish(new Bundle(transport, wrapper)));
+    activeTestInstance(() -> getReverseDispatcher().publish(uufiBundle(transport, wrapper)));
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any(Function.class));
     assertEquals(1, captured.size(), "expected error Control Ack for bare string payload");
@@ -1318,10 +1330,11 @@ public class UufiProcessorTest extends ProcessorTestBase {
   @Test
   public void inboundMalformedBundleExceptionReturnsControlAckWithoutReflectingTest() {
     Bundle malformedBundle = new Bundle();
+    malformedBundle.uufiChannel = true;
+    malformedBundle.uufiTopic = "/uufi/r/reg-1/d/dev-1/c/config/pointset";
     malformedBundle.message = "While parsing json object";
     malformedBundle.payload = "{not-json";
     malformedBundle.attributesMap = new HashMap<>(Map.of(
-        "gatewayId", "uufi",
         "deviceRegistryId", "reg-1",
         "deviceId", "dev-1",
         "subType", "config",
@@ -1390,8 +1403,9 @@ public class UufiProcessorTest extends ProcessorTestBase {
     });
     sidePeer.activate();
 
-    // 1. PubSub malformed BundleException carrying only minimal principal + transactionId
+    // 1. PubSub malformed BundleException missing subType/subFolder must be dropped (unroutable)
     Bundle malformedBundle = new Bundle();
+    malformedBundle.uufiChannel = true;
     malformedBundle.message = "While parsing json object";
     malformedBundle.payload = "{not-json";
     malformedBundle.attributesMap = new HashMap<>(Map.of(
@@ -1399,8 +1413,9 @@ public class UufiProcessorTest extends ProcessorTestBase {
         "transactionId", "UUFI:ps-bad-json"));
     inPeer.publish(malformedBundle);
 
-    // 2. PubSub non-object ("null") Layer 1 handshake BundleException with principal
+    // 2. PubSub non-object ("null") Layer 1 handshake BundleException with subType/subFolder
     Bundle nullHandshakeBundle = new Bundle();
+    nullHandshakeBundle.uufiChannel = true;
     nullHandshakeBundle.message = "UUFI payload must be a JSON object";
     nullHandshakeBundle.payload = "null";
     nullHandshakeBundle.attributesMap = new HashMap<>(Map.of(
@@ -1417,21 +1432,12 @@ public class UufiProcessorTest extends ProcessorTestBase {
     psProcessor.shutdown();
 
     verify(provider, never()).sendCommand(any(Envelope.class), any(SubFolder.class), any());
-    assertEquals(2, sideMessages.size(),
-        "Expected Control Acks for malformed bundle (minimal principal) and null handshake");
-    Map<String, Entry<Envelope, Object>> byTxn = new HashMap<>();
-    for (Entry<Envelope, Object> entry : sideMessages) {
-      byTxn.put(entry.getKey().transactionId, entry);
-      assertEquals("app@", entry.getKey().principal);
-    }
-    UufiControl badJsonCtrl =
-        convertTo(UufiControl.class, byTxn.get("UUFI:ps-bad-json").getValue());
-    assertNotNull(badJsonCtrl.control);
-    assertEquals(Result.ERROR, badJsonCtrl.control.result);
-    assertEquals(Level.ERROR.value(), badJsonCtrl.control.status.level);
-
+    assertEquals(1, sideMessages.size(),
+        "Expected Control Ack only for routable null handshake (unroutable bundle dropped)");
+    assertEquals("UUFI:ps-null-hs", sideMessages.get(0).getKey().transactionId);
+    assertEquals("app@", sideMessages.get(0).getKey().principal);
     UufiControl nullHsCtrl =
-        convertTo(UufiControl.class, byTxn.get("UUFI:ps-null-hs").getValue());
+        convertTo(UufiControl.class, sideMessages.get(0).getValue());
     assertNotNull(nullHsCtrl.control);
     assertEquals(Result.ERROR, nullHsCtrl.control.result);
     assertEquals(Level.ERROR.value(), nullHsCtrl.control.status.level);
@@ -1581,44 +1587,40 @@ public class UufiProcessorTest extends ProcessorTestBase {
   public void mqttReplyPreservesProviderIdAndSubSetKeyTest() {
     Envelope deviceTransport = new Envelope();
     deviceTransport.source = "app-1";
-    deviceTransport.gatewayId = "uufi";
     deviceTransport.deviceRegistryId = "reg-1";
     deviceTransport.deviceId = "dev-1";
     deviceTransport.subType = SubType.CONFIG;
     deviceTransport.subFolder = SubFolder.POINTSET;
     deviceTransport.subSetKey = "zone_temp";
 
-    Map<String, Object> subsetWrapper = new HashMap<>();
-    subsetWrapper.put("subType", "config");
-    subsetWrapper.put("subFolder", "pointset");
-    subsetWrapper.put("deviceRegistryId", "reg-1");
-    subsetWrapper.put("deviceId", "dev-1");
-    subsetWrapper.put("subSetKey", "zone_temp");
-    subsetWrapper.put("principal", TEST_PRINCIPAL);
-    subsetWrapper.put("transactionId", "UUFI:mqtt-subset-err");
-    subsetWrapper.put("payload", "bogus_token");
+    final Map<String, Object> subsetWrapper = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "zone_temp",
+        "transactionId", "UUFI:mqtt-subset-err",
+        "payload", "bogus_token"));
 
     Envelope providerTransport = new Envelope();
     providerTransport.source = "app-1";
-    providerTransport.gatewayId = "uufi";
     providerTransport.deviceRegistryId = "reg-1";
     providerTransport.subType = SubType.CONFIG;
     providerTransport.subFolder = SubFolder.DISCOVERY;
     providerTransport.subSetKey = "model";
 
-    Map<String, Object> providerWrapper = new HashMap<>();
-    providerWrapper.put("subType", "config");
-    providerWrapper.put("subFolder", "discovery");
-    providerWrapper.put("deviceRegistryId", "reg-1");
-    providerWrapper.put("providerId", "zanzara");
-    providerWrapper.put("subSetKey", "model");
-    providerWrapper.put("principal", TEST_PRINCIPAL);
-    providerWrapper.put("transactionId", "UUFI:mqtt-provider-err");
-    providerWrapper.put("payload", Map.of("families", Map.of("iot", Map.of())));
+    Map<String, Object> providerWrapper = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "discovery",
+        "deviceRegistryId", "reg-1",
+        "providerId", "zanzara",
+        "subSetKey", "model",
+        "transactionId", "UUFI:mqtt-provider-err",
+        "payload", Map.of("families", Map.of("iot", Map.of()))));
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(deviceTransport, subsetWrapper));
-      getReverseDispatcher().publish(new Bundle(providerTransport, providerWrapper));
+      getReverseDispatcher().publish(uufiBundle(deviceTransport, subsetWrapper));
+      getReverseDispatcher().publish(uufiBundle(providerTransport, providerWrapper));
     });
 
     assertEquals(2, captured.size(), "expected 2 MQTT Control Error replies");
@@ -1716,65 +1718,64 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope ptTransport = new Envelope();
     ptTransport.source = "app-1";
-    ptTransport.gatewayId = "uufi";
     ptTransport.deviceRegistryId = "reg-1";
     ptTransport.deviceId = "dev-1";
     ptTransport.subType = SubType.CONFIG;
     ptTransport.subFolder = SubFolder.POINTSET;
     ptTransport.subSetKey = "zone_temp";
 
-    Map<String, Object> ptReq = new HashMap<>();
-    ptReq.put("subType", "config");
-    ptReq.put("subFolder", "pointset");
-    ptReq.put("deviceRegistryId", "reg-1");
-    ptReq.put("deviceId", "dev-1");
-    ptReq.put("subSetKey", "zone_temp");
-    ptReq.put("principal", TEST_PRINCIPAL);
-    ptReq.put("transactionId", "UUFI:sub-pt");
-    ptReq.put("payload", Map.of("set_value", 22.5));
+    final Map<String, Object> ptReq = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "zone_temp",
+        "transactionId", "UUFI:sub-pt",
+        "payload", Map.of("set_value", 22.5)));
 
     Envelope discTransport = new Envelope();
     discTransport.source = "app-1";
-    discTransport.gatewayId = "uufi";
     discTransport.deviceRegistryId = "reg-1";
     discTransport.deviceId = "dev-1";
     discTransport.subType = SubType.CONFIG;
     discTransport.subFolder = SubFolder.DISCOVERY;
     discTransport.subSetKey = "bacnet_nightly";
 
-    Map<String, Object> discReq = new HashMap<>();
-    discReq.put("subType", "config");
-    discReq.put("subFolder", "discovery");
-    discReq.put("deviceRegistryId", "reg-1");
-    discReq.put("deviceId", "dev-1");
-    discReq.put("subSetKey", "bacnet_nightly");
-    discReq.put("principal", TEST_PRINCIPAL);
-    discReq.put("transactionId", "UUFI:sub-disc");
-    discReq.put("payload", Map.of("family", "bacnet", "scan_duration_sec", 60));
+    final Map<String, Object> discReq = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "discovery",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "bacnet_nightly",
+        "transactionId", "UUFI:sub-disc",
+        "payload", Map.of("family", "bacnet", "scan_duration_sec", 60)));
 
     Envelope blobTransport = new Envelope();
     blobTransport.source = "app-1";
-    blobTransport.gatewayId = "uufi";
     blobTransport.deviceRegistryId = "reg-1";
     blobTransport.deviceId = "dev-1";
     blobTransport.subType = SubType.CONFIG;
     blobTransport.subFolder = SubFolder.BLOBSET;
     blobTransport.subSetKey = "_iot_endpoint_config";
 
-    Map<String, Object> blobReq = new HashMap<>();
-    blobReq.put("subType", "config");
-    blobReq.put("subFolder", "blobset");
-    blobReq.put("deviceRegistryId", "reg-1");
-    blobReq.put("deviceId", "dev-1");
-    blobReq.put("subSetKey", "_iot_endpoint_config");
-    blobReq.put("principal", TEST_PRINCIPAL);
-    blobReq.put("transactionId", "UUFI:sub-blob");
-    blobReq.put("payload", Map.of("phase", "final", "generation", "2026-11-30T00:00:00Z"));
+    Map<String, Object> blobEntry = Map.of(
+        "phase", "final",
+        "url", "https://example.com/iot_endpoint.json",
+        "sha256", TEST_SHA256,
+        "generation", "2026-11-30T00:00:00Z");
+    Map<String, Object> blobReq = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "blobset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "_iot_endpoint_config",
+        "transactionId", "UUFI:sub-blob",
+        "payload", blobEntry));
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(ptTransport, ptReq));
-      getReverseDispatcher().publish(new Bundle(discTransport, discReq));
-      getReverseDispatcher().publish(new Bundle(blobTransport, blobReq));
+      getReverseDispatcher().publish(uufiBundle(ptTransport, ptReq));
+      getReverseDispatcher().publish(uufiBundle(discTransport, discReq));
+      getReverseDispatcher().publish(uufiBundle(blobTransport, blobReq));
     });
 
     Map<String, Object> finalConfig = toMap(storedConfig[0]);
@@ -1795,31 +1796,25 @@ public class UufiProcessorTest extends ProcessorTestBase {
     Map<String, Object> blobset = (Map<String, Object>) finalConfig.get("blobset");
     Map<String, Object> blobs = (Map<String, Object>) blobset.get("blobs");
     assertEquals(Map.of("phase", "final"), blobs.get("existing_blob"));
-    assertEquals(Map.of("phase", "final", "generation", "2026-11-30T00:00:00Z"),
-        blobs.get("_iot_endpoint_config"));
+    assertEquals(blobEntry, blobs.get("_iot_endpoint_config"));
 
-    // Verify UUFI Acks return value-only entry payloads (no version/timestamp) and internal bus
-    // publishes clear subSetKey.
+    // On MQTT, only the 3 UUFI value-only Acks are published (no duplicate internal bus publish)
+    assertEquals(3, captured.size(), "Expected 3 UUFI value-only Acks on MQTT");
     Map<String, Map<String, Object>> uufiAcks = new HashMap<>();
-    int busCount = 0;
     for (int i = 0; i < captured.size(); i++) {
       Envelope env = capturedEnvelopes.get(i);
-      if ("uufi".equals(env.gatewayId)) {
-        uufiAcks.put(env.transactionId, toMap(captured.get(i)));
-      } else {
-        busCount++;
-        assertNull(env.subFolder, "Internal bus config publish must have null subFolder");
-        assertNull(env.subSetKey, "Internal bus config publish must clear subSetKey");
-      }
+      assertNull(env.gatewayId);
+      assertEquals(TEST_VERSION, env.schemaVersion);
+      assertNotNull(env.configVersion);
+      uufiAcks.put(env.transactionId, toMap(captured.get(i)));
     }
-    assertEquals(3, busCount, "Expected 3 internal bus config forwards");
-    assertEquals(3, uufiAcks.size(), "Expected 3 UUFI value-only Acks");
 
     Map<String, Object> ptAck = (Map<String, Object>) uufiAcks.get("UUFI:sub-pt").get("payload");
     assertEquals(Map.of("set_value", 22.5), ptAck);
     assertFalse(ptAck.containsKey("version"));
     assertFalse(ptAck.containsKey("timestamp"));
     assertEquals("zone_temp", uufiAcks.get("UUFI:sub-pt").get("subSetKey"));
+    assertEquals(TEST_VERSION, uufiAcks.get("UUFI:sub-pt").get("schemaVersion"));
 
     Map<String, Object> discAck =
         (Map<String, Object>) uufiAcks.get("UUFI:sub-disc").get("payload");
@@ -1828,7 +1823,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Map<String, Object> blobAck =
         (Map<String, Object>) uufiAcks.get("UUFI:sub-blob").get("payload");
-    assertEquals(Map.of("phase", "final", "generation", "2026-11-30T00:00:00Z"), blobAck);
+    assertEquals(blobEntry, blobAck);
     assertEquals("_iot_endpoint_config", uufiAcks.get("UUFI:sub-blob").get("subSetKey"));
 
     // Verify UDMI-REFLECT config/update messages cleared subSetKey
@@ -1872,7 +1867,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
     transport.subType = SubType.CONFIG;
@@ -1884,21 +1878,20 @@ public class UufiProcessorTest extends ProcessorTestBase {
         "timestamp", "2026-11-24T19:00:01Z",
         "control", Map.of("action", "delete"));
 
-    Map<String, Object> del1 = new HashMap<>();
-    del1.put("subType", "config");
-    del1.put("subFolder", "pointset");
-    del1.put("deviceRegistryId", "reg-1");
-    del1.put("deviceId", "dev-1");
-    del1.put("subSetKey", "drop_pt");
-    del1.put("principal", TEST_PRINCIPAL);
-    del1.put("transactionId", "UUFI:del-1");
-    del1.put("payload", deletePayload);
+    Map<String, Object> del1 = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "drop_pt",
+        "transactionId", "UUFI:del-1",
+        "payload", deletePayload));
 
     Map<String, Object> del2 = new HashMap<>(del1);
     del2.put("transactionId", "UUFI:del-2");
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transport, del1));
+      getReverseDispatcher().publish(uufiBundle(transport, del1));
       // Wait for first delete to complete before sending second delete
       long deadline = System.currentTimeMillis() + 5000;
       while (persistCount[0] == 0 && System.currentTimeMillis() < deadline) {
@@ -1909,7 +1902,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
           break;
         }
       }
-      getReverseDispatcher().publish(new Bundle(transport, del2));
+      getReverseDispatcher().publish(uufiBundle(transport, del2));
     });
 
     assertEquals(1, persistCount[0], "Second delete of absent key must skip config write");
@@ -1918,18 +1911,14 @@ public class UufiProcessorTest extends ProcessorTestBase {
     assertEquals(Map.of("set_value", 1), points.get("keep_pt"));
     assertFalse(points.containsKey("drop_pt"), "drop_pt must be removed");
 
+    assertEquals(2, captured.size(), "Expected 2 UUFI delete replies on MQTT");
     Map<String, Map<String, Object>> uufiReplies = new HashMap<>();
-    int busCount = 0;
     for (int i = 0; i < captured.size(); i++) {
       Envelope env = capturedEnvelopes.get(i);
-      if ("uufi".equals(env.gatewayId)) {
-        uufiReplies.put(env.transactionId, toMap(captured.get(i)));
-      } else {
-        busCount++;
-        assertNull(env.subSetKey);
-      }
+      assertNull(env.gatewayId);
+      uufiReplies.put(env.transactionId, toMap(captured.get(i)));
     }
-    assertEquals(1, busCount, "Only the mutating delete should publish to internal bus");
+    assertEquals("2", uufiReplies.get("UUFI:del-1").get("configVersion"));
     UufiControl del1Ctrl =
         convertTo(UufiControl.class, uufiReplies.get("UUFI:del-1").get("payload"));
     assertNotNull(del1Ctrl.control);
@@ -1962,26 +1951,23 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope ptPresentT = new Envelope();
     ptPresentT.source = "app-1";
-    ptPresentT.gatewayId = "uufi";
     ptPresentT.deviceRegistryId = "reg-1";
     ptPresentT.deviceId = "dev-1";
     ptPresentT.subType = SubType.CONFIG;
     ptPresentT.subFolder = SubFolder.POINTSET;
     ptPresentT.subSetKey = "zone_temp";
 
-    Map<String, Object> queryPresent = new HashMap<>();
-    queryPresent.put("subType", "config");
-    queryPresent.put("subFolder", "pointset");
-    queryPresent.put("deviceRegistryId", "reg-1");
-    queryPresent.put("deviceId", "dev-1");
-    queryPresent.put("subSetKey", "zone_temp");
-    queryPresent.put("principal", TEST_PRINCIPAL);
-    queryPresent.put("transactionId", "UUFI:q-present");
-    queryPresent.put("payload", queryControlPayload());
+    final Map<String, Object> queryPresent = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "zone_temp",
+        "transactionId", "UUFI:q-present",
+        "payload", queryControlPayload()));
 
     Envelope ptAbsentT = new Envelope();
     ptAbsentT.source = "app-1";
-    ptAbsentT.gatewayId = "uufi";
     ptAbsentT.deviceRegistryId = "reg-1";
     ptAbsentT.deviceId = "dev-1";
     ptAbsentT.subType = SubType.CONFIG;
@@ -1994,7 +1980,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope blobT = new Envelope();
     blobT.source = "app-1";
-    blobT.gatewayId = "uufi";
     blobT.deviceRegistryId = "reg-1";
     blobT.deviceId = "dev-1";
     blobT.subType = SubType.CONFIG;
@@ -2008,7 +1993,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     Envelope stateT = new Envelope();
     stateT.source = "app-1";
-    stateT.gatewayId = "uufi";
     stateT.deviceRegistryId = "reg-1";
     stateT.deviceId = "dev-1";
     stateT.subType = SubType.STATE;
@@ -2020,10 +2004,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
     queryStateErr.put("transactionId", "UUFI:q-state-err");
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(ptPresentT, queryPresent));
-      getReverseDispatcher().publish(new Bundle(ptAbsentT, queryAbsent));
-      getReverseDispatcher().publish(new Bundle(blobT, queryBlob));
-      getReverseDispatcher().publish(new Bundle(stateT, queryStateErr));
+      getReverseDispatcher().publish(uufiBundle(ptPresentT, queryPresent));
+      getReverseDispatcher().publish(uufiBundle(ptAbsentT, queryAbsent));
+      getReverseDispatcher().publish(uufiBundle(blobT, queryBlob));
+      getReverseDispatcher().publish(uufiBundle(stateT, queryStateErr));
     });
 
     assertEquals(4, captured.size(), "Expected 4 query replies");
@@ -2062,26 +2046,23 @@ public class UufiProcessorTest extends ProcessorTestBase {
     // 1. Unsupported subFolder (config/system/foo)
     Envelope sysT = new Envelope();
     sysT.source = "app-1";
-    sysT.gatewayId = "uufi";
     sysT.deviceRegistryId = "reg-1";
     sysT.deviceId = "dev-1";
     sysT.subType = SubType.CONFIG;
     sysT.subFolder = SubFolder.SYSTEM;
     sysT.subSetKey = "foo";
-    Map<String, Object> sysReq = new HashMap<>();
-    sysReq.put("subType", "config");
-    sysReq.put("subFolder", "system");
-    sysReq.put("deviceRegistryId", "reg-1");
-    sysReq.put("deviceId", "dev-1");
-    sysReq.put("subSetKey", "foo");
-    sysReq.put("principal", TEST_PRINCIPAL);
-    sysReq.put("transactionId", "UUFI:err-sys");
-    sysReq.put("payload", Map.of("min_loglevel", 200));
+    final Map<String, Object> sysReq = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "system",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "subSetKey", "foo",
+        "transactionId", "UUFI:err-sys",
+        "payload", Map.of("min_loglevel", 200)));
 
     // 2. Leading underscore rejected on pointset
     Envelope leadT = new Envelope();
     leadT.source = "app-1";
-    leadT.gatewayId = "uufi";
     leadT.deviceRegistryId = "reg-1";
     leadT.deviceId = "dev-1";
     leadT.subType = SubType.CONFIG;
@@ -2096,7 +2077,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
     // 3. Bare string payload ("delete") rejected now that string sentinels are removed
     Envelope sentT = new Envelope();
     sentT.source = "app-1";
-    sentT.gatewayId = "uufi";
     sentT.deviceRegistryId = "reg-1";
     sentT.deviceId = "dev-1";
     sentT.subType = SubType.CONFIG;
@@ -2124,7 +2104,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
     // 6. Topic has no subSetKey, wrapper includes subSetKey
     Envelope noKeyT = new Envelope();
     noKeyT.source = "app-1";
-    noKeyT.gatewayId = "uufi";
     noKeyT.deviceRegistryId = "reg-1";
     noKeyT.deviceId = "dev-1";
     noKeyT.subType = SubType.CONFIG;
@@ -2140,13 +2119,13 @@ public class UufiProcessorTest extends ProcessorTestBase {
     mismatchReq.put("payload", Map.of("set_value", 1));
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(sysT, sysReq));
-      getReverseDispatcher().publish(new Bundle(leadT, leadReq));
-      getReverseDispatcher().publish(new Bundle(sentT, bareStrReq));
-      getReverseDispatcher().publish(new Bundle(sentT, conflictCtrlReq));
-      getReverseDispatcher().publish(new Bundle(sentT, omitReq));
-      getReverseDispatcher().publish(new Bundle(noKeyT, extraKeyReq));
-      getReverseDispatcher().publish(new Bundle(sentT, mismatchReq));
+      getReverseDispatcher().publish(uufiBundle(sysT, sysReq));
+      getReverseDispatcher().publish(uufiBundle(leadT, leadReq));
+      getReverseDispatcher().publish(uufiBundle(sentT, bareStrReq));
+      getReverseDispatcher().publish(uufiBundle(sentT, conflictCtrlReq));
+      getReverseDispatcher().publish(uufiBundle(sentT, omitReq));
+      getReverseDispatcher().publish(uufiBundle(noKeyT, extraKeyReq));
+      getReverseDispatcher().publish(uufiBundle(sentT, mismatchReq));
     });
 
     verify(provider, never()).modifyConfig(any(Envelope.class), any());
@@ -2389,21 +2368,19 @@ public class UufiProcessorTest extends ProcessorTestBase {
   public void controlSchemaRequiredFieldsStateWritesAndBundleExceptionLoopbackGuardTest() {
     Envelope transport = new Envelope();
     transport.source = "app-1";
-    transport.gatewayId = "uufi";
     transport.deviceRegistryId = "reg-1";
     transport.deviceId = "dev-1";
     transport.subType = SubType.CONFIG;
     transport.subFolder = SubFolder.POINTSET;
 
     // 1. UufiControl missing version/timestamp
-    Map<String, Object> missingMeta = new HashMap<>();
-    missingMeta.put("subType", "config");
-    missingMeta.put("subFolder", "pointset");
-    missingMeta.put("deviceRegistryId", "reg-1");
-    missingMeta.put("deviceId", "dev-1");
-    missingMeta.put("principal", TEST_PRINCIPAL);
-    missingMeta.put("transactionId", "UUFI:missing-meta");
-    missingMeta.put("payload", Map.of("control", Map.of("action", "query")));
+    Map<String, Object> missingMeta = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:missing-meta",
+        "payload", Map.of("control", Map.of("action", "query"))));
 
     // 2. UufiControl with malformed timestamp
     Map<String, Object> badTimestamp = new HashMap<>(missingMeta);
@@ -2416,7 +2393,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
     // 3. Client STATE write rejected
     Envelope stateTransport = new Envelope();
     stateTransport.source = "app-1";
-    stateTransport.gatewayId = "uufi";
     stateTransport.deviceRegistryId = "reg-1";
     stateTransport.deviceId = "dev-1";
     stateTransport.subType = SubType.STATE;
@@ -2430,7 +2406,6 @@ public class UufiProcessorTest extends ProcessorTestBase {
     // 4. Client EVENTS write with subSetKey rejected
     Envelope eventSubTransport = new Envelope();
     eventSubTransport.source = "app-1";
-    eventSubTransport.gatewayId = "uufi";
     eventSubTransport.deviceRegistryId = "reg-1";
     eventSubTransport.deviceId = "dev-1";
     eventSubTransport.subType = SubType.EVENTS;
@@ -2445,6 +2420,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     // 5. System-source BundleException must drop silently (no loopback error reply)
     Bundle sysLoopbackErr = new Bundle();
+    sysLoopbackErr.uufiChannel = true;
     sysLoopbackErr.message = "UUFI payload must be a JSON object";
     sysLoopbackErr.payload = "null";
     sysLoopbackErr.attributesMap = new HashMap<>(Map.of(
@@ -2456,6 +2432,7 @@ public class UufiProcessorTest extends ProcessorTestBase {
 
     // 6. Excluded error-channel BundleException must drop silently
     Bundle errChanBundle = new Bundle();
+    errChanBundle.uufiChannel = true;
     errChanBundle.message = "UUFI payload must be a JSON object";
     errChanBundle.payload = "null";
     errChanBundle.attributesMap = new HashMap<>(Map.of(
@@ -2466,10 +2443,10 @@ public class UufiProcessorTest extends ProcessorTestBase {
         "transactionId", "UUFI:err-chan-bundle"));
 
     activeTestInstance(() -> {
-      getReverseDispatcher().publish(new Bundle(transport, missingMeta));
-      getReverseDispatcher().publish(new Bundle(transport, badTimestamp));
-      getReverseDispatcher().publish(new Bundle(stateTransport, stateWrite));
-      getReverseDispatcher().publish(new Bundle(eventSubTransport, eventSubWrite));
+      getReverseDispatcher().publish(uufiBundle(transport, missingMeta));
+      getReverseDispatcher().publish(uufiBundle(transport, badTimestamp));
+      getReverseDispatcher().publish(uufiBundle(stateTransport, stateWrite));
+      getReverseDispatcher().publish(uufiBundle(eventSubTransport, eventSubWrite));
       getReverseDispatcher().publish(sysLoopbackErr);
       getReverseDispatcher().publish(errChanBundle);
     });
@@ -2483,6 +2460,366 @@ public class UufiProcessorTest extends ProcessorTestBase {
       assertEquals(Result.ERROR, ctrl.control.result);
       assertEquals(Level.ERROR.value(), ctrl.control.status.level);
     }
+  }
+
+  /**
+   * Test schema rejection, disallowed config subFolders, extra_field backdoor blocking,
+   * and strict subSetKey entry validation on UUFI config writes.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void uufiConfigRejectsSchemaViolationsAndExtraFieldBackdoorsTest() {
+    Envelope ptT = new Envelope();
+    ptT.deviceRegistryId = "reg-1";
+    ptT.deviceId = "dev-1";
+    ptT.subType = SubType.CONFIG;
+    ptT.subFolder = SubFolder.POINTSET;
+
+    final Map<String, Object> badSchemaWhole = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:bad-schema-whole",
+        "payload", Map.of(
+            "version", TEST_VERSION,
+            "timestamp", TEST_TIME,
+            "points", Map.of("zone_temp", 22))));
+
+    Envelope monT = new Envelope();
+    monT.deviceRegistryId = "reg-1";
+    monT.deviceId = "dev-1";
+    monT.subType = SubType.CONFIG;
+    monT.subFolder = SubFolder.MONITORING;
+
+    final Map<String, Object> badFolder = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "monitoring",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:bad-folder",
+        "payload", Map.of("version", TEST_VERSION, "timestamp", TEST_TIME)));
+
+    Envelope sysT = new Envelope();
+    sysT.deviceRegistryId = "reg-1";
+    sysT.deviceId = "dev-1";
+    sysT.subType = SubType.CONFIG;
+    sysT.subFolder = SubFolder.SYSTEM;
+
+    final Map<String, Object> breakJson = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "system",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:break-json",
+        "payload", Map.of(
+            "version", TEST_VERSION,
+            "timestamp", TEST_TIME,
+            "extra_field", "break_json")));
+
+    Envelope subT = new Envelope();
+    subT.deviceRegistryId = "reg-1";
+    subT.deviceId = "dev-1";
+    subT.subType = SubType.CONFIG;
+    subT.subFolder = SubFolder.POINTSET;
+    subT.subSetKey = "zone_temp";
+
+    Map<String, Object> versionOnSub = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "subSetKey", "zone_temp",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:ver-on-sub",
+        "payload", Map.of("version", TEST_VERSION, "set_value", 22.5)));
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(uufiBundle(ptT, badSchemaWhole));
+      getReverseDispatcher().publish(uufiBundle(monT, badFolder));
+      getReverseDispatcher().publish(uufiBundle(sysT, breakJson));
+      getReverseDispatcher().publish(uufiBundle(subT, versionOnSub));
+    });
+
+    verify(provider, never()).modifyConfig(any(Envelope.class), any());
+    assertEquals(4, captured.size());
+    for (Object item : captured) {
+      UufiControl ctrl = convertTo(UufiControl.class, toMap(item).get("payload"));
+      assertEquals(Result.ERROR, ctrl.control.result);
+      assertEquals(Level.ERROR.value(), ctrl.control.status.level);
+    }
+  }
+
+  /**
+   * Test optimistic concurrency (configVersion) match/conflict, safeMunge exception propagation on
+   * DELETE (never returning Result.MISSING on server crash), and 5-min transactionId deduplication.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void uufiConfigVersionConflictDeleteErrorAndDeduplicationTest() {
+    final int[] modifyCalls = {0};
+    final String[] storedConfig = {
+        stringify(Map.of(
+            "version", TEST_VERSION,
+            "timestamp", TEST_TIME,
+            "pointset", Map.of("points", Map.of("zone_temp", Map.of("set_value", 19)))))
+    };
+    final long[] currentVer = {4L};
+
+    when(provider.modifyConfig(any(Envelope.class), any(Function.class))).thenAnswer(inv -> {
+      Envelope env = inv.getArgument(0);
+      if ("UUFI:del-crash".equals(env.transactionId)) {
+        throw new AbortLoopException("corrupt config", new IllegalStateException("boom"));
+      }
+      modifyCalls[0]++;
+      Function<Entry<Long, String>, String> munger = inv.getArgument(1);
+      String updated = munger.apply(new SimpleEntry<>(currentVer[0], storedConfig[0]));
+      if (updated != null) {
+        storedConfig[0] = updated;
+        currentVer[0]++;
+      }
+      return updated;
+    });
+
+    Envelope subT = new Envelope();
+    subT.deviceRegistryId = "reg-1";
+    subT.deviceId = "dev-1";
+    subT.subType = SubType.CONFIG;
+    subT.subFolder = SubFolder.POINTSET;
+    subT.subSetKey = "zone_temp";
+
+    // 1. Stale configVersion -> error (Category.SYSTEM_CONFIG_APPLY)
+    Map<String, Object> staleWrite = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "subSetKey", "zone_temp",
+        "configVersion", "3",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:stale-ver",
+        "payload", Map.of("set_value", 25)));
+
+    // 2. Matching configVersion=4 -> succeeds (becomes version 5); duplicate txn replays cached Ack
+    Map<String, Object> okWrite = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "subSetKey", "zone_temp",
+        "configVersion", "4",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:dedup-write",
+        "payload", Map.of("set_value", 22.5)));
+
+    // 3. DELETE with AbortLoopException from munger -> Result.ERROR (NOT Result.MISSING)
+    Map<String, Object> crashDelete = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "subSetKey", "zone_temp",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:del-crash",
+        "payload", Map.of(
+            "version", TEST_VERSION,
+            "timestamp", TEST_TIME,
+            "control", Map.of("action", "delete"))));
+
+    // 4. DELETE succeeding + duplicate txn replay -> both receive Result.DELETED
+    Map<String, Object> okDelete = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "pointset",
+        "subSetKey", "zone_temp",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:dedup-del",
+        "payload", Map.of(
+            "version", TEST_VERSION,
+            "timestamp", TEST_TIME,
+            "control", Map.of("action", "delete"))));
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(uufiBundle(subT, staleWrite));
+      getReverseDispatcher().publish(uufiBundle(subT, okWrite));
+      getReverseDispatcher().publish(uufiBundle(subT, okWrite));
+      getReverseDispatcher().publish(uufiBundle(subT, crashDelete));
+      getReverseDispatcher().publish(uufiBundle(subT, okDelete));
+      getReverseDispatcher().publish(uufiBundle(subT, okDelete));
+    });
+
+    // staleWrite (1 modifyConfig attempt throwing ConfigConflictException), okWrite (1 call, 2nd
+    // replayed from dedup cache), okDelete (1 call, 2nd replayed from dedup cache) -> 3 total!
+    assertEquals(3, modifyCalls[0], "Deduplicated retries must not re-invoke modifyConfig");
+    assertEquals(6, captured.size());
+
+    Map<String, List<Map<String, Object>>> byTxn = new HashMap<>();
+    for (Object item : captured) {
+      Map<String, Object> m = toMap(item);
+      byTxn.computeIfAbsent((String) m.get("transactionId"), k -> new ArrayList<>()).add(m);
+    }
+
+    UufiControl staleCtrl = convertTo(UufiControl.class,
+        byTxn.get("UUFI:stale-ver").get(0).get("payload"));
+    assertEquals(Result.ERROR, staleCtrl.control.result);
+    assertEquals(Category.SYSTEM_CONFIG_APPLY, staleCtrl.control.status.category);
+
+    List<Map<String, Object>> writeReplies = byTxn.get("UUFI:dedup-write");
+    assertEquals(2, writeReplies.size());
+    assertEquals("5", writeReplies.get(0).get("configVersion"));
+    assertEquals("5", writeReplies.get(1).get("configVersion"));
+
+    UufiControl crashCtrl = convertTo(UufiControl.class,
+        byTxn.get("UUFI:del-crash").get(0).get("payload"));
+    assertEquals(Result.ERROR, crashCtrl.control.result,
+        "Backend exception on DELETE must return control.result='error', never 'missing'");
+
+    List<Map<String, Object>> delReplies = byTxn.get("UUFI:dedup-del");
+    assertEquals(2, delReplies.size());
+    assertEquals(Result.DELETED,
+        convertTo(UufiControl.class, delReplies.get(0).get("payload")).control.result);
+    assertEquals(Result.DELETED,
+        convertTo(UufiControl.class, delReplies.get(1).get("payload")).control.result);
+  }
+
+  /**
+   * Test unsupported inbound subTypes, invalid query subFolders, empty config/update returning
+   * missing, corrupt udmi_metadata returning error, unwrapped handshake rejection, and outbound
+   * gatewayId preservation + CloudModel credential scrubbing.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void uufiEdgeCasesOutboundGatewayAndCloudScrubTest() {
+    when(provider.fetchConfig("reg-1", "dev-empty")).thenReturn(new SimpleEntry<>(0L, "{}"));
+    CloudModel corruptModel = new CloudModel();
+    corruptModel.metadata = Map.of("udmi_metadata", "{not-valid-json");
+    when(provider.fetchDevice("reg-1", "dev-corrupt")).thenReturn(corruptModel);
+
+    // 1. Unsupported subType COMMANDS -> error
+    Envelope cmdT = new Envelope();
+    cmdT.deviceRegistryId = "reg-1";
+    cmdT.deviceId = "dev-1";
+    cmdT.subType = SubType.COMMANDS;
+    cmdT.subFolder = SubFolder.SYSTEM;
+    final Map<String, Object> cmdReq = withMqttHeaders(Map.of(
+        "subType", "commands",
+        "subFolder", "system",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:bad-subtype",
+        "payload", Map.of("version", TEST_VERSION)));
+
+    // 2. Invalid query subFolder config/monitoring -> error (not missing)
+    Envelope badQryT = new Envelope();
+    badQryT.deviceRegistryId = "reg-1";
+    badQryT.deviceId = "dev-1";
+    badQryT.subType = SubType.CONFIG;
+    badQryT.subFolder = SubFolder.MONITORING;
+    final Map<String, Object> badQry = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "monitoring",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-1",
+        "transactionId", "UUFI:bad-qry-folder",
+        "payload", queryControlPayload()));
+
+    // 3. config/update on empty "{}" -> Result.MISSING
+    Envelope emptyUpdT = new Envelope();
+    emptyUpdT.deviceRegistryId = "reg-1";
+    emptyUpdT.deviceId = "dev-empty";
+    emptyUpdT.subType = SubType.CONFIG;
+    emptyUpdT.subFolder = SubFolder.UPDATE;
+    final Map<String, Object> emptyUpdQry = withMqttHeaders(Map.of(
+        "subType", "config",
+        "subFolder", "update",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-empty",
+        "transactionId", "UUFI:empty-update",
+        "payload", queryControlPayload()));
+
+    // 4. model/system with corrupt udmi_metadata -> Result.ERROR (not MISSING)
+    Envelope corruptT = new Envelope();
+    corruptT.deviceRegistryId = "reg-1";
+    corruptT.deviceId = "dev-corrupt";
+    corruptT.subType = SubType.MODEL;
+    corruptT.subFolder = SubFolder.SYSTEM;
+    final Map<String, Object> corruptQry = withMqttHeaders(Map.of(
+        "subType", "model",
+        "subFolder", "system",
+        "deviceRegistryId", "reg-1",
+        "deviceId", "dev-corrupt",
+        "transactionId", "UUFI:corrupt-meta",
+        "payload", queryControlPayload()));
+
+    // 5. Unwrapped MQTT handshake -> Result.ERROR
+    Envelope hsT = new Envelope();
+    hsT.subType = SubType.STATE;
+    hsT.subFolder = SubFolder.UDMI;
+    hsT.principal = TEST_PRINCIPAL;
+    hsT.transactionId = "UUFI:unwrapped-hs";
+    final Map<String, Object> unwrappedHs = Map.of(
+        "subType", "state",
+        "subFolder", "udmi",
+        "principal", TEST_PRINCIPAL,
+        "transactionId", "UUFI:unwrapped-hs",
+        "setup", Map.of("functions_ver", 9));
+
+    // 6. Outbound proxied event preserves real gatewayId
+    Envelope proxiedOut = new Envelope();
+    proxiedOut.subType = SubType.EVENTS;
+    proxiedOut.subFolder = SubFolder.POINTSET;
+    proxiedOut.deviceRegistryId = "reg-1";
+    proxiedOut.deviceId = "AHU-1";
+    proxiedOut.gatewayId = "GAT-1";
+    proxiedOut.transactionId = "OUT:proxied-gw";
+
+    // 7. Outbound model/cloud scrubs password/credentials
+    Envelope cloudOut = new Envelope();
+    cloudOut.subType = SubType.MODEL;
+    cloudOut.subFolder = SubFolder.CLOUD;
+    cloudOut.deviceRegistryId = "reg-1";
+    cloudOut.deviceId = "AHU-1";
+    cloudOut.transactionId = "OUT:cloud-scrub";
+    CloudModel secretOut = new CloudModel();
+    secretOut.num_id = "12345";
+    secretOut.password = "must-not-leak";
+
+    activeTestInstance(() -> {
+      getReverseDispatcher().publish(uufiBundle(cmdT, cmdReq));
+      getReverseDispatcher().publish(uufiBundle(badQryT, badQry));
+      getReverseDispatcher().publish(uufiBundle(emptyUpdT, emptyUpdQry));
+      getReverseDispatcher().publish(uufiBundle(corruptT, corruptQry));
+      getReverseDispatcher().publish(uufiBundle(hsT, unwrappedHs));
+      getReverseDispatcher().publish(new Bundle(proxiedOut, Map.of("points", Map.of())));
+      getReverseDispatcher().publish(new Bundle(cloudOut, secretOut));
+    });
+
+    assertEquals(7, captured.size());
+    Map<String, Map<String, Object>> byTxn = new HashMap<>();
+    Map<String, Envelope> envByTxn = new HashMap<>();
+    for (int i = 0; i < captured.size(); i++) {
+      Envelope env = capturedEnvelopes.get(i);
+      envByTxn.put(env.transactionId, env);
+      byTxn.put(env.transactionId, toMap(captured.get(i)));
+    }
+
+    assertEquals(Result.ERROR,
+        convertTo(UufiControl.class, byTxn.get("UUFI:bad-subtype").get("payload")).control.result);
+    assertEquals(Result.ERROR,
+        convertTo(UufiControl.class,
+            byTxn.get("UUFI:bad-qry-folder").get("payload")).control.result);
+    assertEquals(Result.MISSING,
+        convertTo(UufiControl.class, byTxn.get("UUFI:empty-update").get("payload")).control.result);
+    assertEquals(Result.ERROR,
+        convertTo(UufiControl.class, byTxn.get("UUFI:corrupt-meta").get("payload")).control.result);
+    assertEquals(Result.ERROR,
+        convertTo(UufiControl.class, byTxn.get("UUFI:unwrapped-hs").get("payload")).control.result);
+
+    assertEquals("GAT-1", envByTxn.get("OUT:proxied-gw").gatewayId,
+        "Proxied device gatewayId must be preserved on UUFI outbound");
+    assertEquals("GAT-1", byTxn.get("OUT:proxied-gw").get("gatewayId"));
+
+    Map<String, Object> scrubbedCloud = (Map<String, Object>)
+        byTxn.get("OUT:cloud-scrub").get("payload");
+    assertEquals("12345", scrubbedCloud.get("num_id"));
+    assertNull(scrubbedCloud.get("password"),
+        "Outbound model/cloud must scrub password");
   }
 
   private UufiProcessor getProcessor() {

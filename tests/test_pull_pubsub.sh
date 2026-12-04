@@ -60,7 +60,9 @@ echo '[
         "deviceRegistryId": "test-registry",
         "subFolder": "pointset",
         "subType": "config",
-        "subSetKey": "zone_temp"
+        "subSetKey": "zone_temp",
+        "schemaVersion": "1.5.7",
+        "configVersion": "4"
       },
       "publishTime": "2026-07-16T12:00:00Z",
       "data": "eyJzZXRfdmFsdWUiOjIyLjV9"
@@ -121,10 +123,12 @@ fi
 # Verify subSetKey in line 4 is "zone_temp" and omitted in line 1
 sub1=$(echo "$line1" | jq -r '.envelope | has("subSetKey")')
 sub4=$(echo "$line4" | jq -r '.envelope.subSetKey')
-if [[ $sub1 == "false" && $sub4 == "zone_temp" ]]; then
-    echo "PASS: Line 4 subSetKey is 'zone_temp' and omitted when absent"
+sv4=$(echo "$line4" | jq -r '.envelope.schemaVersion')
+cv4=$(echo "$line4" | jq -r '.envelope.configVersion')
+if [[ $sub1 == "false" && $sub4 == "zone_temp" && $sv4 == "1.5.7" && $cv4 == "4" ]]; then
+    echo "PASS: Line 4 subSetKey/schemaVersion/configVersion extracted and omitted when absent"
 else
-    echo "FAIL: Unexpected subSetKey extraction (line1 has=$sub1, line4=$sub4)"
+    echo "FAIL: Unexpected extraction (line1 has=$sub1, line4 sub=$sub4 sv=$sv4 cv=$cv4)"
     exit 1
 fi
 

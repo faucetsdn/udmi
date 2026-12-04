@@ -86,6 +86,21 @@ public interface IotAccessProvider extends UdmiComponent {
     return true;
   }
 
+  /**
+   * Returns true if this provider persists sticky device configs (required for read-modify-write
+   * partial subSetKey updates).
+   */
+  default boolean supportsStickyConfig() {
+    return true;
+  }
+
+  /**
+   * Returns true if the resolved provider for the given envelope supports sticky device configs.
+   */
+  default boolean supportsStickyConfig(Envelope envelope) {
+    return supportsStickyConfig();
+  }
+
   default void syncRegistries() {
   }
 

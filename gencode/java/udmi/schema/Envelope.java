@@ -76,6 +76,20 @@ public class Envelope {
     @JsonProperty("updateFrom")
     @JsonPropertyDescription("Timestamp of the base model message this update or proposal is derived from")
     public String updateFrom;
+    /**
+     * UDMI schema version for payload interpretation, required for version-less value-only subSetKey payloads
+     * 
+     */
+    @JsonProperty("schemaVersion")
+    @JsonPropertyDescription("UDMI schema version for payload interpretation, required for version-less value-only subSetKey payloads")
+    public String schemaVersion;
+    /**
+     * Monotonic device configuration version for optimistic concurrency preconditions and Ack reporting
+     * 
+     */
+    @JsonProperty("configVersion")
+    @JsonPropertyDescription("Monotonic device configuration version for optimistic concurrency preconditions and Ack reporting")
+    public String configVersion;
     @JsonProperty("rawFolder")
     public String rawFolder;
     @JsonProperty("subFolder")
@@ -89,6 +103,8 @@ public class Envelope {
         result = ((result* 31)+((this.deviceRegistryLocation == null)? 0 :this.deviceRegistryLocation.hashCode()));
         result = ((result* 31)+((this.publishTime == null)? 0 :this.publishTime.hashCode()));
         result = ((result* 31)+((this.subFolder == null)? 0 :this.subFolder.hashCode()));
+        result = ((result* 31)+((this.schemaVersion == null)? 0 :this.schemaVersion.hashCode()));
+        result = ((result* 31)+((this.configVersion == null)? 0 :this.configVersion.hashCode()));
         result = ((result* 31)+((this.updateFrom == null)? 0 :this.updateFrom.hashCode()));
         result = ((result* 31)+((this.rawFolder == null)? 0 :this.rawFolder.hashCode()));
         result = ((result* 31)+((this.source == null)? 0 :this.source.hashCode()));
@@ -116,7 +132,7 @@ public class Envelope {
             return false;
         }
         Envelope rhs = ((Envelope) other);
-        return (((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
+        return (((((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.schemaVersion == rhs.schemaVersion)||((this.schemaVersion!= null)&&this.schemaVersion.equals(rhs.schemaVersion))))&&((this.configVersion == rhs.configVersion)||((this.configVersion!= null)&&this.configVersion.equals(rhs.configVersion))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
     }
 
     public enum SubFolder {

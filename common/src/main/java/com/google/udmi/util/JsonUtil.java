@@ -372,12 +372,38 @@ public abstract class JsonUtil {
    */
   public static Object parseJson(String message) {
     try {
-      if (message != null && message.startsWith(JSON_OBJECT_LEADER)) {
-        return OBJECT_MAPPER.readTree(message);
+      String trimmed = message == null ? null : message.trim();
+      if (trimmed != null && trimmed.startsWith(JSON_OBJECT_LEADER)) {
+        return OBJECT_MAPPER.readTree(trimmed);
       }
       return message;
     } catch (Exception e) {
       throw new RuntimeException("While parsing json object", e);
+    }
+  }
+
+  /**
+   * Parse a JSON object strictly, trimming surrounding whitespace and rejecting non-objects or
+   * trailing tokens.
+   */
+  public static JsonNode parseJsonObjectStrict(String message) {
+    String trimmed = message == null ? null : message.trim();
+    if (trimmed == null || !trimmed.startsWith(JSON_OBJECT_LEADER)) {
+      throw new IllegalArgumentException("UUFI payload must be a JSON object");
+    }
+    try {
+      JsonNode node = OBJECT_MAPPER.reader()
+          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .readTree(trimmed);
+      if (node == null || !node.isObject()) {
+        throw new IllegalArgumentException("UUFI payload must be a JSON object");
+      }
+      return node;
+    } catch (IllegalArgumentException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new IllegalArgumentException("Invalid JSON object: " + Common.getExceptionMessage(e),
+          e);
     }
   }
 

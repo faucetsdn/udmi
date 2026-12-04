@@ -110,7 +110,9 @@ uufi_handshake() {
     sleep 2
 
     echo "Sending UUFI handshake Step 1 (State Declaration)... (txn: $TXN_ID)"
-    handshake_state="{\"subType\":\"state\",\"subFolder\":\"udmi\",\"version\":\"1.5.7\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"setup\":{\"functions_ver\":9,\"transaction_id\":\"$TXN_ID\",\"msg_source\":\"$CLIENT_ID\"}}"
+    local now_ts
+    now_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    handshake_state="{\"subType\":\"state\",\"subFolder\":\"udmi\",\"projectId\":\"vibrant\",\"transactionId\":\"$TXN_ID\",\"publishTime\":\"$now_ts\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$now_ts\",\"setup\":{\"functions_ver\":9,\"transaction_id\":\"$TXN_ID\",\"msg_source\":\"$CLIENT_ID\"}}}"
     echo "Handshake payload: $handshake_state"
     mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_hs_pub" -t "/uufi/c/state/udmi" -m "$handshake_state"
 

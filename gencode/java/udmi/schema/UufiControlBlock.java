@@ -115,7 +115,6 @@ public class UufiControlBlock {
      */
     public enum Result {
 
-        OK("ok"),
         DELETED("deleted"),
         MISSING("missing"),
         ERROR("error");

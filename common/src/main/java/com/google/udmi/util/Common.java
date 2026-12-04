@@ -57,6 +57,9 @@ public abstract class Common {
   public static final String DEVICE_ID_KEY = "deviceId";
   public static final String PROVIDER_ID_KEY = "providerId";
   public static final String SUBSET_KEY = "subSetKey";
+  public static final String SCHEMA_VERSION_KEY = "schemaVersion";
+  public static final String CONFIG_VERSION_KEY = "configVersion";
+  public static final String PRINCIPAL_KEY = "principal";
   public static final String DEVICE_GUID_KEY = "deviceGuid";
   public static final String DEVICE_NUM_KEY = "deviceNumId";
   public static final String GATEWAY_ID_KEY = "gatewayId";
@@ -209,8 +212,10 @@ public abstract class Common {
   public static Class<?> classForSchema(String schemaName) {
     try {
       String[] parts = schemaName.split("_");
-      String className = ifTrueGet(parts.length > 1, () -> capitalize(parts[1]), "")
-          + capitalize(parts[0]);
+      StringBuilder className = new StringBuilder();
+      for (int i = parts.length - 1; i >= 0; i--) {
+        className.append(capitalize(parts[i]));
+      }
       String fullName = State.class.getPackageName() + "." + className;
       return Class.forName(fullName);
     } catch (Exception e) {

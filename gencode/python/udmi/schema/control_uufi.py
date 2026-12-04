@@ -25,7 +25,6 @@ class Result(Enum):
     System-originated terminal outcome closing the transaction; absence indicates a non-terminal message
     """
 
-    ok = 'ok'
     deleted = 'deleted'
     missing = 'missing'
     error = 'error'

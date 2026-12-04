@@ -48,23 +48,22 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
 
         readarray -d '/' -t array <<< "${topic}/"
 
-        # Dynamically scan the array to identify key specifiers (uufi, r, d, c) in standard or UUFI formats
+        # Determine if this is a UUFI topic: starts with /, first segment is not r/devices,
+        # and contains a "uufi" root segment (supporting multi-segment prefixes).
         uufi_idx=-1
-        r_idx=-1
-        d_idx=-1
-        c_idx=-1
-        for i in "${!array[@]}"; do
-            part=$(echo "${array[i]}" | xargs)
-            if [[ $part == "uufi" && $uufi_idx -lt 0 ]]; then
-                uufi_idx=$i
-            elif [[ $part == "r" ]]; then
-                r_idx=$i
-            elif [[ $part == "d" ]]; then
-                d_idx=$i
-            elif [[ $part == "c" ]]; then
-                c_idx=$i
-            fi
-        done
+        if [[ ${array[0]} == "" && ${array[1]:-} != "r" && ${array[1]:-} != "devices" ]]; then
+            for i in "${!array[@]}"; do
+                (( i == 0 )) && continue
+                part=$(echo "${array[i]}" | xargs)
+                if [[ -z $part ]]; then
+                    break
+                fi
+                if [[ $part == "uufi" ]]; then
+                    uufi_idx=$i
+                    break
+                fi
+            done
+        fi
 
         registryId=""
         deviceId=""
@@ -72,21 +71,46 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
         subFolder=""
         subSetKey=""
 
-        if [[ $r_idx -ge 0 ]]; then
-            registryId=${array[r_idx+1]:-}
-        fi
-        if [[ $d_idx -ge 0 ]]; then
-            deviceId=${array[d_idx+1]:-}
-        fi
-
-        if [[ $c_idx -ge 0 ]]; then
-            subType=${array[c_idx+1]:-}
-            subFolder=${array[c_idx+2]:-}
-            if [[ $uufi_idx -ge 0 && ( $r_idx -lt 0 || $uufi_idx -lt $r_idx ) && $c_idx -gt $uufi_idx ]]; then
-                subSetKey=${array[c_idx+3]:-}
+        if [[ $uufi_idx -ge 0 ]]; then
+            base=$((uufi_idx + 1))
+            if [[ ${array[base]:-} == "r" ]]; then
+                registryId=${array[base+1]:-}
+                base=$((base + 2))
+                if [[ ${array[base]:-} == "d" ]]; then
+                    deviceId=${array[base+1]:-}
+                    base=$((base + 2))
+                fi
+            fi
+            if [[ ${array[base]:-} == "c" ]]; then
+                subType=${array[base+1]:-}
+                subFolder=${array[base+2]:-}
+                subSetKey=${array[base+3]:-}
             fi
         else
+            # Standard implicit UDMI topic: /r/REG/d/DEV/[c/SRC/]TYPE[/FOLDER]
+            r_idx=-1
+            d_idx=-1
+            c_idx=-1
+            for i in "${!array[@]}"; do
+                part=$(echo "${array[i]}" | xargs)
+                if [[ $part == "r" && $r_idx -lt 0 ]]; then
+                    r_idx=$i
+                elif [[ $part == "d" && $d_idx -lt 0 ]]; then
+                    d_idx=$i
+                elif [[ $part == "c" && $c_idx -lt 0 ]]; then
+                    c_idx=$i
+                fi
+            done
+            if [[ $r_idx -ge 0 ]]; then
+                registryId=${array[r_idx+1]:-}
+            fi
             if [[ $d_idx -ge 0 ]]; then
+                deviceId=${array[d_idx+1]:-}
+            fi
+            if [[ $c_idx -ge 0 ]]; then
+                subType=${array[c_idx+1]:-}
+                subFolder=${array[c_idx+2]:-}
+            elif [[ $d_idx -ge 0 ]]; then
                 subType=${array[d_idx+2]:-}
                 subFolder=${array[d_idx+3]:-}
             elif [[ $r_idx -ge 0 ]]; then

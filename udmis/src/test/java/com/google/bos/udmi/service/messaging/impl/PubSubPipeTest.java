@@ -71,7 +71,7 @@ public class PubSubPipeTest extends MessagePipeTestBase {
     };
 
     try {
-      // 1. Publish UufiControl(action=query) with gatewayId="uufi" -> stripped from attributes
+      // 1. Publish UufiControl(action=query) with uufiChannel=true (no synthetic gatewayId)
       Envelope uufiEnv = new Envelope();
       uufiEnv.subType = SubType.STATE;
       uufiEnv.subFolder = SubFolder.POINTSET;
@@ -79,7 +79,6 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       uufiEnv.deviceId = "dev-1";
       uufiEnv.transactionId = "UUFI:txn-1";
       uufiEnv.principal = "app@";
-      uufiEnv.gatewayId = "uufi";
 
       UufiControl queryControl = new UufiControl();
       queryControl.version = "1.5.7";
@@ -87,7 +86,9 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       queryControl.control = new UufiControlBlock();
       queryControl.control.action = Action.QUERY;
 
-      pipe.publish(new Bundle(uufiEnv, queryControl));
+      Bundle queryBundle = new Bundle(uufiEnv, queryControl);
+      queryBundle.uufiChannel = true;
+      pipe.publish(queryBundle);
 
       // 2. Publish UufiControl(result=missing) -> JSON object with control.result="missing"
       Envelope controlEnv = new Envelope();
@@ -172,6 +173,36 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       assertNotNull(polledNullStr.message, "Null messageString must produce an error bundle");
       assertEquals("", polledNullStr.payload,
           "receiveException must normalize null messageString to empty string");
+
+      // 3c. Leading whitespace on valid JSON object succeeds; trailing tokens fail fast
+      PubsubMessage inboundWhitespace = PubsubMessage.newBuilder()
+          .setMessageId("101b")
+          .setPublishTime(Timestamp.newBuilder().setSeconds(1700000001L).build())
+          .putAttributes("subType", "config")
+          .putAttributes("subFolder", "pointset")
+          .putAttributes("source", "client-a")
+          .putAttributes("principal", "client-a@")
+          .setData(ByteString.copyFromUtf8("\n  {\"set_value\": 22.5}  "))
+          .build();
+      pipe.receiveMessage(inboundWhitespace, ack);
+      Bundle polledWs = pipe.poll();
+      assertNull(polledWs.payload, "Valid JSON with leading whitespace must not produce error");
+      assertNotNull(polledWs.message);
+      assertEquals(true, polledWs.uufiChannel);
+
+      PubsubMessage inboundTrailing = PubsubMessage.newBuilder()
+          .setMessageId("101c")
+          .setPublishTime(Timestamp.newBuilder().setSeconds(1700000001L).build())
+          .putAttributes("subType", "config")
+          .putAttributes("subFolder", "pointset")
+          .putAttributes("source", "client-a")
+          .putAttributes("principal", "client-a@")
+          .setData(ByteString.copyFromUtf8("{\"set_value\": 22.5} garbage"))
+          .build();
+      pipe.receiveMessage(inboundTrailing, ack);
+      Bundle polledTrailing = pipe.poll();
+      assertNotNull(polledTrailing.payload, "Trailing tokens after JSON object must fail");
+      assertNotNull(polledTrailing.message);
 
       // 4. Non-UUFI pipe preserves raw empty JSON string as message
       EndpointConfiguration targetConfig = new EndpointConfiguration();

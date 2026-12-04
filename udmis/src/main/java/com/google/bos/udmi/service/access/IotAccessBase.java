@@ -18,6 +18,7 @@ import com.google.bos.udmi.service.pod.SimpleHandler;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.MapMaker;
+import com.google.udmi.util.Common;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -196,9 +197,12 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
     } catch (PreviousParseException e) {
       error("Exception parsing previous config: " + friendlyStackTrace(e));
       throw e;
+    } catch (AbortLoopException e) {
+      error("Aborting config munge: " + friendlyStackTrace(e));
+      throw e;
     } catch (Exception e) {
       error("Exception munging config: " + friendlyStackTrace(e));
-      return null;
+      throw new AbortLoopException("While munging config: " + Common.getExceptionMessage(e), e);
     }
   }
 
@@ -340,9 +344,26 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
     }
   }
 
-  private static class AbortLoopException extends RuntimeException {
+  /**
+   * Exception signaling a non-retryable config modification failure (e.g., oversize or conflict).
+   */
+  public static class AbortLoopException extends RuntimeException {
 
     public AbortLoopException(String message) {
+      super(message);
+    }
+
+    public AbortLoopException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  /**
+   * Exception signaling an optimistic concurrency conflict on configVersion precondition.
+   */
+  public static class ConfigConflictException extends AbortLoopException {
+
+    public ConfigConflictException(String message) {
       super(message);
     }
   }
