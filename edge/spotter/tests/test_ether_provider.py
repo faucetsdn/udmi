@@ -184,6 +184,10 @@ class TestEtherProviderParity(unittest.TestCase):
 
     self.assertIn("-O", captured_cmd)
     self.assertNotIn("-sV", captured_cmd)
+    self.assertIn("--max-hostgroup", captured_cmd)
+    self.assertEqual(
+        captured_cmd[captured_cmd.index("--max-hostgroup") + 1], "32"
+    )
     self.assertIn("--stats-every", captured_cmd)
     self.assertIn("60s", captured_cmd)
     xml_path = captured_cmd[captured_cmd.index("-oX") + 1]
@@ -606,18 +610,49 @@ class TestEtherProviderParity(unittest.TestCase):
     finally:
       os.unlink(xml_path)
 
-  def test_incremental_xml_reader_parse_error_warns_once_and_stops(self):
-    """ET.ParseError logs one warning and short-circuits subsequent polls."""
+  def test_incremental_xml_reader_final_flushes_dangling_utf8_byte(self):
+    """final=True flushes a trailing incomplete UTF-8 byte as U+FFFD."""
     with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
       xml_path = tmp.name
     try:
       reader = _IncrementalNmapXmlReader(xml_path)
       with open(xml_path, "wb") as f:
-        f.write(b'<?xml version="1.0"?><nmaprun><host>\x01</host>')
+        f.write(
+            b'<?xml version="1.0"?><nmaprun><host><status state="up"/>'
+            b'<address addr="10.0.0.73" addrtype="ipv4"/><ports>'
+            b'<port protocol="tcp" portid="80"><state state="open"/>'
+            b'<script id="banner" output="hi\xc3'
+        )
+      self.assertEqual(reader.read_completed(), [])
+      self.assertEqual(reader._decoder.getstate()[0], b"\xc3")
+
+      with patch.object(
+          reader._parser, "feed", wraps=reader._parser.feed
+      ) as mock_feed:
+        self.assertEqual(reader.read_completed(final=True), [])
+        mock_feed.assert_called_once_with("\ufffd")
+      self.assertEqual(reader._decoder.getstate()[0], b"")
+    finally:
+      os.unlink(xml_path)
+
+  def test_incremental_xml_reader_parse_error_warns_once_and_stops(self):
+    """Returns prior valid hosts, warns once on ET.ParseError, and stops."""
+    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
+      xml_path = tmp.name
+    try:
+      reader = _IncrementalNmapXmlReader(xml_path)
+      with open(xml_path, "wb") as f:
+        f.write(
+            b'<?xml version="1.0"?><nmaprun>'
+            b'<host><status state="up"/>'
+            b'<address addr="10.0.0.74" addrtype="ipv4"/></host>'
+            b"<host>\x01</host>"
+        )
       with self.assertLogs(
           "edge.spotter.src.providers.ether", level="WARNING"
       ) as logs:
-        self.assertEqual(reader.read_completed(), [])
+        hosts = reader.read_completed()
+      self.assertEqual([h.ip for h in hosts], ["10.0.0.74"])
       self.assertEqual(len(logs.output), 1)
       self.assertTrue(reader._stopped)
 

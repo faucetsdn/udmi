@@ -555,7 +555,15 @@ class EtherFamilyProvider(FamilyProvider):
     cmd = ["/usr/bin/nmap", "-O"]
     if depth in _NMAP_SERVICE_DEPTHS:
       cmd.extend(["--script", "banner", "-sV", "-p-"])
-    cmd.extend(["-T3", "--stats-every", "60s", "-oX", xml_path])
+    cmd.extend([
+        "-T3",
+        "--max-hostgroup",
+        "32",
+        "--stats-every",
+        "60s",
+        "-oX",
+        xml_path,
+    ])
     cmd.extend(targets)
 
     error_tail: Deque[str] = collections.deque(maxlen=20)
