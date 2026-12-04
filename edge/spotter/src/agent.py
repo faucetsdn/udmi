@@ -112,6 +112,8 @@ def load_config(config_file: str) -> Dict[str, Any]:
   return config
 
 
+# TODO: Remove legacy depth translation once Discovery Node is completely
+# replaced.
 LEGACY_DEPTH_MAP: Dict[str, str] = {
     "ping": "entries",
     "ports": "details",
