@@ -36,6 +36,7 @@ from .dimension import *
 from .discovery_family import *
 from .discovery_feature import *
 from .discovery_ref import *
+from .download_blobset import *
 from .entry import *
 from .envelope import *
 from .equipment_translation import *
@@ -103,3 +104,4 @@ from .state_validation_capability import *
 from .state_validation_feature import *
 from .state_validation_schema import *
 from .state_validation_sequence import *
+from .upload_discovery import *

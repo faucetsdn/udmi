@@ -1,0 +1,2 @@
+1 schema violations found
+  $.blobs: property 'BAD-KEY' is not defined in the schema and the schema does not allow additional properties

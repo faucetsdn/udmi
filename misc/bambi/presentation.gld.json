@@ -447,6 +447,27 @@
       "section": "cloud_iot_config",
       "type": "string"
     },
+    "reflector_endpoint.auth_provider.mtls.private_key": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "PEM-encoded client private key"
+    },
+    "reflector_endpoint.auth_provider.mtls.certificate": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "PEM-encoded client certificate"
+    },
+    "reflector_endpoint.auth_provider.mtls.ca_certificate": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "PEM-encoded CA certificate chain"
+    },
     "reflector_endpoint.ca_file": {
       "display": "show",
       "style": "bold",
@@ -476,6 +497,16 @@
       "description": "The timestamp of the endpoint generation",
       "examples": [
         "2019-01-17T14:02:29.364Z"
+      ]
+    },
+    "reflector_endpoint.expiry": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "RFC 3339 UTC timestamp after which an ephemeral endpoint credential expires",
+      "examples": [
+        "2026-09-22T08:10:00Z"
       ]
     },
     "device_endpoint.name": {
@@ -627,6 +658,27 @@
       "section": "cloud_iot_config",
       "type": "string"
     },
+    "device_endpoint.auth_provider.mtls.private_key": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "PEM-encoded client private key"
+    },
+    "device_endpoint.auth_provider.mtls.certificate": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "PEM-encoded client certificate"
+    },
+    "device_endpoint.auth_provider.mtls.ca_certificate": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "PEM-encoded CA certificate chain"
+    },
     "device_endpoint.ca_file": {
       "display": "show",
       "style": "bold",
@@ -656,6 +708,16 @@
       "description": "The timestamp of the endpoint generation",
       "examples": [
         "2019-01-17T14:02:29.364Z"
+      ]
+    },
+    "device_endpoint.expiry": {
+      "display": "show",
+      "style": "bold",
+      "section": "cloud_iot_config",
+      "type": "string",
+      "description": "RFC 3339 UTC timestamp after which an ephemeral endpoint credential expires",
+      "examples": [
+        "2026-09-22T08:10:00Z"
       ]
     },
     "project_id": {

@@ -1,0 +1,19 @@
+{
+  "timestamp": "2026-09-22T08:00:00Z",
+  "version": "1.5.7",
+  "blobs": {
+    "_discovery_auth": {
+      "protocol": "local",
+      "hostname": "localhost",
+      "client_id": "vendor_api",
+      "generation": "2026-09-22T08:00:00Z",
+      "expiry": "2026-09-22T08:10:00Z",
+      "auth_provider": {
+        "basic": {
+          "username": "discovery-svc",
+          "password": "ephemeral-secret-value"
+        }
+      }
+    }
+  }
+}
