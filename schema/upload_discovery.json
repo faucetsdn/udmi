@@ -38,7 +38,7 @@
       "type": "integer"
     },
     "data": {
-      "description": "Base64-encoded binary chunk payload (required when `event_no > 0`, omitted when `event_no <= 0`)",
+      "description": "Standard RFC 4648 Base64-encoded binary chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)",
       "type": "string",
       "minLength": 1
     },
@@ -100,6 +100,23 @@
       },
       {
         "required": [
+          "event_no",
+          "status"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "sha256",
+          "status"
+        ]
+      },
+      {
+        "required": [
           "event_no"
         ],
         "properties": {
@@ -125,6 +142,6 @@
     ]
   },
   "message": {
-    "not": "data is required iff event_no > 0, sha256 is only allowed on terminal event_no < 0, and terminal event_no < 0 requires sha256 or status"
+    "not": "data is required iff event_no > 0, sha256 and status are only allowed on terminal event_no < 0, and terminal event_no < 0 requires exactly one of sha256 or status"
   }
 }

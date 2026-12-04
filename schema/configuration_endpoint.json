@@ -241,6 +241,10 @@
           "type": "object",
           "additionalProperties": false,
           "minProperties": 1,
+          "dependencies": {
+            "private_key": ["certificate"],
+            "certificate": ["private_key"]
+          },
           "properties": {
             "private_key": {
               "description": "PEM-encoded client private key",

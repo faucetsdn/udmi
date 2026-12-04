@@ -57,11 +57,11 @@ public class BlobsetDownload {
     @JsonPropertyDescription("Optional chunk sequence number: omitted for whole single-message blobs; for chunked transfers, `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)")
     public Integer event_no;
     /**
-     * Base64-encoded opaque blob payload (or chunk payload when `event_no > 0`)
+     * Standard RFC 4648 Base64-encoded opaque blob payload without line breaks or spaces (or chunk payload when `event_no > 0`)
      * 
      */
     @JsonProperty("data")
-    @JsonPropertyDescription("Base64-encoded opaque blob payload (or chunk payload when `event_no > 0`)")
+    @JsonPropertyDescription("Standard RFC 4648 Base64-encoded opaque blob payload without line breaks or spaces (or chunk payload when `event_no > 0`)")
     public String data;
     /**
      * Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (required on whole blobs and terminal `event_no < 0` EOF markers)
@@ -71,11 +71,11 @@ public class BlobsetDownload {
     @JsonPropertyDescription("Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (required on whole blobs and terminal `event_no < 0` EOF markers)")
     public String sha256;
     /**
-     * Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires
+     * Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires (allowed only on whole blobs and terminal `event_no < 0` EOF markers with `sha256`)
      * 
      */
     @JsonProperty("expiry")
-    @JsonPropertyDescription("Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires")
+    @JsonPropertyDescription("Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires (allowed only on whole blobs and terminal `event_no < 0` EOF markers with `sha256`)")
     public Date expiry;
     /**
      * Entry
