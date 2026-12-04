@@ -1,0 +1,2 @@
+1 schema violations found
+  $.auth_provider.mtls.private_key: must be at least 1 characters long
