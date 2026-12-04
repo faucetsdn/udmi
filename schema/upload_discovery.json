@@ -1,0 +1,147 @@
+{
+  "$udmi_version": "1.5.7",
+  "title": "Discovery Upload",
+  "description": "Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Upload/Download Specification](../docs/specs/upload_download.md)",
+  "$section": "Messages",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "timestamp": {
+      "description": "RFC 3339 UTC timestamp the upload chunk or marker was emitted",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:00:02Z"]
+    },
+    "version": {
+      "description": "Version of the UDMI schema",
+      "type": "string"
+    },
+    "generation": {
+      "description": "Trigger timestamp / session generation ID matching `config.discovery` and `state.discovery`",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:00:00Z"]
+    },
+    "family": {
+      "description": "Protocol family identifier for this discovery upload (e.g. `bacnet`, `ipv4`, `ethmac`)",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+    },
+    "scan": {
+      "description": "Optional name of the configured scan in `config.discovery.scans` that produced this upload",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+    },
+    "event_no": {
+      "description": "Chunk sequence number: `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)",
+      "type": "integer"
+    },
+    "data": {
+      "description": "Standard RFC 4648 Base64-encoded binary chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)",
+      "type": "string",
+      "minLength": 1
+    },
+    "sha256": {
+      "description": "Expected SHA-256 lowercase hex digest of the complete unencoded payload (present on terminal `event_no < 0` EOF marker)",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "status": {
+      "description": "Optional status entry reporting an error or abort condition for the upload",
+      "$ref": "file:entry.json"
+    }
+  },
+  "required": [
+    "timestamp",
+    "version",
+    "generation",
+    "family",
+    "event_no"
+  ],
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "event_no"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 1
+          }
+        },
+        "not": {
+          "required": [
+            "data"
+          ]
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "data"
+        ],
+        "properties": {
+          "event_no": {
+            "maximum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "sha256"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "status"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "sha256",
+          "status"
+        ]
+      },
+      {
+        "required": [
+          "event_no"
+        ],
+        "properties": {
+          "event_no": {
+            "maximum": -1
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "sha256"
+              ]
+            },
+            {
+              "required": [
+                "status"
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "message": {
+    "not": "data is required iff event_no > 0, sha256 and status are only allowed on terminal event_no < 0, and terminal event_no < 0 requires exactly one of sha256 or status"
+  }
+}

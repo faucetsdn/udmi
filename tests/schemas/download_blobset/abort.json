@@ -1,0 +1,13 @@
+{
+  "timestamp": "2026-09-22T08:00:02Z",
+  "version": "1.5.7",
+  "generation": "2026-09-22T08:00:00Z",
+  "blob": "firmware_patch",
+  "event_no": -1,
+  "status": {
+    "message": "Blob source unavailable",
+    "category": "blobset.blob.fetch",
+    "timestamp": "2026-09-22T08:00:02Z",
+    "level": 500
+  }
+}

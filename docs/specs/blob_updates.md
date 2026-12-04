@@ -18,7 +18,7 @@ The [`blobset` block in configuration](../../schema/config_blobset.json) contain
 
 * **`phase`**: The desired management phase of the blob. Supported value:
   * `final`: The cloud expects the device to fully download, verify, and apply this blob version.
-* **`url`**: The location from which the device can fetch the blob payload. This could be an external URL (HTTP/HTTPS), a cloud storage URI, or inline base64 data encoded via a data URI schema (e.g., `data:application/json;base64,...`).
+* **`url`**: The location from which the device can fetch the blob payload. This could be an external URL (HTTP/HTTPS), a cloud storage URI, inline base64 data encoded via a data URI schema (e.g., `data:application/json;base64,...`), or an ephemeral MQTT download reference (`download://blobset/<key>`, see [Upload/Download Channels](upload_download.md)) for secret-bearing payloads that must not be stored in `config`.
 * **`sha256`**: A 64-character lowercase hexadecimal string representing the expected SHA-256 cryptographic checksum of the unencoded blob payload. This ensures tamper protection and validation.
 * **`generation`**: An RFC 3339 UTC timestamp indicating when this version of the blob was generated. This serves as a unique version identifier.
 

@@ -1,0 +1,192 @@
+{
+  "$udmi_version": "1.5.7",
+  "title": "Blobset Download",
+  "description": "Ephemeral cloud-to-device blob delivery (whole or chunked opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)",
+  "$section": "Messages",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "timestamp": {
+      "description": "RFC 3339 UTC timestamp the download payload or marker was generated",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:00:00Z"]
+    },
+    "version": {
+      "description": "Version of the UDMI schema",
+      "type": "string"
+    },
+    "generation": {
+      "description": "Generation timestamp matching `config.blobset.blobs.<blob>.generation`",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:00:00Z"]
+    },
+    "blob": {
+      "description": "Target blob key matching `config.blobset.blobs.<blob>` (leading underscore for universal system blobs)",
+      "type": "string",
+      "pattern": "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+    },
+    "event_no": {
+      "description": "Optional chunk sequence number: omitted for whole single-message blobs; for chunked transfers, `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)",
+      "type": "integer"
+    },
+    "data": {
+      "description": "Standard RFC 4648 Base64-encoded opaque blob payload without line breaks or spaces (or chunk payload when `event_no > 0`)",
+      "type": "string",
+      "minLength": 1
+    },
+    "sha256": {
+      "description": "Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (required on whole blobs and terminal `event_no < 0` EOF markers)",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expiry": {
+      "description": "Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires (allowed only on whole blobs and terminal `event_no < 0` EOF markers with `sha256`)",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:10:00Z"]
+    },
+    "status": {
+      "description": "Optional status entry reporting an error or abort condition on a terminal `event_no < 0` marker",
+      "$ref": "file:entry.json"
+    }
+  },
+  "required": [
+    "timestamp",
+    "version",
+    "generation",
+    "blob"
+  ],
+  "not": {
+    "anyOf": [
+      {
+        "not": {
+          "required": [
+            "event_no"
+          ]
+        },
+        "anyOf": [
+          {
+            "not": {
+              "required": [
+                "data"
+              ]
+            }
+          },
+          {
+            "not": {
+              "required": [
+                "sha256"
+              ]
+            }
+          },
+          {
+            "required": [
+              "status"
+            ]
+          }
+        ]
+      },
+      {
+        "required": [
+          "event_no"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 1
+          }
+        },
+        "not": {
+          "required": [
+            "data"
+          ]
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "data"
+        ],
+        "properties": {
+          "event_no": {
+            "maximum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "sha256"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "status"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "event_no",
+          "expiry"
+        ],
+        "properties": {
+          "event_no": {
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "required": [
+          "sha256",
+          "status"
+        ]
+      },
+      {
+        "required": [
+          "expiry",
+          "status"
+        ]
+      },
+      {
+        "required": [
+          "event_no"
+        ],
+        "properties": {
+          "event_no": {
+            "maximum": -1
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "sha256"
+              ]
+            },
+            {
+              "required": [
+                "status"
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "message": {
+    "not": "whole blobs (event_no omitted) require data and sha256 without status; chunked blobs require data iff event_no > 0, forbid sha256, status, and expiry when event_no >= 0, forbid expiry with status, and require exactly one of sha256 or status when event_no < 0"
+  }
+}

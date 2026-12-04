@@ -1,0 +1,10 @@
+{
+  "protocol": "mqtt",
+  "hostname": "mqtt.example.com",
+  "client_id": "/r/ZZ-TRI-FECTA/d/AHU-1",
+  "auth_provider": {
+    "mtls": {
+      "private_key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----"
+    }
+  }
+}

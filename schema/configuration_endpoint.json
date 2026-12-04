@@ -228,6 +228,38 @@
                 "display": "show",
                 "style": "bold"
               }
+            },
+            "token": {
+              "description": "Short-lived bearer token or JWT for ephemeral authentication",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "mtls": {
+          "description": "Inline PEM-encoded mTLS credentials for ephemeral download delivery",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "dependencies": {
+            "private_key": ["certificate"],
+            "certificate": ["private_key"]
+          },
+          "properties": {
+            "private_key": {
+              "description": "PEM-encoded client private key",
+              "type": "string",
+              "minLength": 1
+            },
+            "certificate": {
+              "description": "PEM-encoded client certificate",
+              "type": "string",
+              "minLength": 1
+            },
+            "ca_certificate": {
+              "description": "PEM-encoded CA certificate chain",
+              "type": "string",
+              "minLength": 1
             }
           }
         }
@@ -266,6 +298,12 @@
         "display": "show",
         "style": "bold"
       }
+    },
+    "expiry": {
+      "description": "RFC 3339 UTC timestamp after which an ephemeral endpoint credential expires",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2026-09-22T08:10:00Z"]
     }
   },
   "required": [
