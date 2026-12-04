@@ -1,5 +1,6 @@
 """Ethernet Protocol Family Provider for UDMI Spotter."""
 
+import codecs
 import collections
 import concurrent.futures
 import dataclasses
@@ -152,80 +153,139 @@ class HostInfo:
   ports: List[PortInfo] = dataclasses.field(default_factory=list)
 
 
+def _parse_host_elem(host_elem: ET.Element) -> Optional[HostInfo]:
+  """Parses a single <host> XML element into HostInfo if host is up."""
+  status_elem = host_elem.find("status")
+  if status_elem is not None and status_elem.get("state") != "up":
+    return None
+
+  address_elem = host_elem.find("address[@addrtype='ipv4']")
+  if address_elem is None:
+    return None
+  ip = (address_elem.get("addr") or "").strip()
+  if not ip:
+    return None
+
+  mac_elem = host_elem.find("address[@addrtype='mac']")
+  mac = (
+      mac_elem.get("addr").lower()
+      if mac_elem is not None and mac_elem.get("addr")
+      else None
+  )
+
+  osmatch_elem = host_elem.find("os/osmatch")
+  os_name = osmatch_elem.get("name") if osmatch_elem is not None else None
+
+  ports = []
+  ports_elem = host_elem.find("ports")
+  if ports_elem is not None:
+    for port_elem in ports_elem.findall("port"):
+      raw_port_id = port_elem.get("portid")
+      try:
+        port_id = int(raw_port_id)
+      except (TypeError, ValueError):
+        LOGGER.debug("Skipping malformed nmap portid: %r", raw_port_id)
+        continue
+      protocol = port_elem.get("protocol") or "unknown"
+      state_elem = port_elem.find("state")
+      state = (
+          state_elem.get("state")
+          if state_elem is not None
+          else "unknown"
+      )
+
+      service_elem = port_elem.find("service")
+      service_name = None
+      product = None
+      version = None
+      if service_elem is not None:
+        service_name = service_elem.get("name")
+        product = service_elem.get("product")
+        version = service_elem.get("version")
+
+      banner = None
+      script_elem = port_elem.find("script[@id='banner']")
+      if script_elem is not None:
+        banner = script_elem.get("output")
+
+      ports.append(
+          PortInfo(
+              port_number=port_id,
+              protocol=protocol,
+              state=state,
+              service_name=service_name,
+              product=product,
+              version=version,
+              banner=banner,
+          )
+      )
+  return HostInfo(ip=ip, mac=mac, os_name=os_name, ports=ports)
+
+
 def parse_nmap_xml(xml_content: str) -> List[HostInfo]:
   """Parses nmap XML output into structured HostInfo dataclasses."""
   hosts = []
   try:
     root = ET.fromstring(xml_content)
     for host_elem in root.findall("host"):
-      status_elem = host_elem.find("status")
-      if status_elem is not None and status_elem.get("state") != "up":
-        continue
-
-      address_elem = host_elem.find("address[@addrtype='ipv4']")
-      if address_elem is None:
-        continue
-      ip = (address_elem.get("addr") or "").strip()
-      if not ip:
-        continue
-
-      mac_elem = host_elem.find("address[@addrtype='mac']")
-      mac = (
-          mac_elem.get("addr").lower()
-          if mac_elem is not None and mac_elem.get("addr")
-          else None
-      )
-
-      osmatch_elem = host_elem.find("os/osmatch")
-      os_name = osmatch_elem.get("name") if osmatch_elem is not None else None
-
-      ports = []
-      ports_elem = host_elem.find("ports")
-      if ports_elem is not None:
-        for port_elem in ports_elem.findall("port"):
-          raw_port_id = port_elem.get("portid")
-          try:
-            port_id = int(raw_port_id)
-          except (TypeError, ValueError):
-            LOGGER.debug("Skipping malformed nmap portid: %r", raw_port_id)
-            continue
-          protocol = port_elem.get("protocol") or "unknown"
-          state_elem = port_elem.find("state")
-          state = (
-              state_elem.get("state")
-              if state_elem is not None
-              else "unknown"
-          )
-
-          service_elem = port_elem.find("service")
-          service_name = None
-          product = None
-          version = None
-          if service_elem is not None:
-            service_name = service_elem.get("name")
-            product = service_elem.get("product")
-            version = service_elem.get("version")
-
-          banner = None
-          script_elem = port_elem.find("script[@id='banner']")
-          if script_elem is not None:
-            banner = script_elem.get("output")
-
-          ports.append(
-              PortInfo(
-                  port_number=port_id,
-                  protocol=protocol,
-                  state=state,
-                  service_name=service_name,
-                  product=product,
-                  version=version,
-                  banner=banner,
-              )
-          )
-      hosts.append(HostInfo(ip=ip, mac=mac, os_name=os_name, ports=ports))
+      host = _parse_host_elem(host_elem)
+      if host is not None:
+        hosts.append(host)
   except Exception as err:  # pylint: disable=broad-exception-caught
     LOGGER.error("Failed to parse nmap XML: %s", err)
   return hosts
+
+
+class _IncrementalNmapXmlReader:
+  """Streams completed <host> entries from an active nmap -oX XML file."""
+
+  def __init__(self, xml_path: str) -> None:
+    self._xml_path = xml_path
+    self._offset = 0
+    self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    self._parser = ET.XMLPullParser(events=("start", "end"))
+    self._root: Optional[ET.Element] = None
+
+  def _drain_events(self, hosts: List[HostInfo]) -> None:
+    """Collects completed <host> entries currently buffered in XMLPullParser."""
+    for event_type, elem in self._parser.read_events():
+      if event_type == "start":
+        if elem.tag == "nmaprun":
+          self._root = elem
+        continue
+      if elem.tag == "host":
+        host = _parse_host_elem(elem)
+        if host is not None:
+          hosts.append(host)
+        elem.clear()
+        if self._root is not None:
+          self._root.clear()
+
+  def read_completed(self, *, final: bool = False) -> List[HostInfo]:
+    """Reads newly appended bytes and returns newly completed HostInfo items."""
+    hosts: List[HostInfo] = []
+    try:
+      if os.path.exists(self._xml_path):
+        if os.path.getsize(self._xml_path) > self._offset:
+          with open(self._xml_path, "rb") as xml_file:
+            xml_file.seek(self._offset)
+            while True:
+              chunk = xml_file.read(65536)
+              if not chunk:
+                break
+              self._offset += len(chunk)
+              text = self._decoder.decode(chunk, final=False)
+              if text:
+                self._parser.feed(text)
+                self._drain_events(hosts)
+      if final:
+        tail = self._decoder.decode(b"", final=True)
+        if tail:
+          self._parser.feed(tail)
+          self._drain_events(hosts)
+    except (OSError, ET.ParseError) as err:
+      LOGGER.debug("Incremental nmap XML read stopped: %s", err)
+    return hosts
 
 
 def get_mac_for_ip(ip: str, arp_file: str = "/proc/net/arp") -> Optional[str]:
@@ -493,6 +553,7 @@ class EtherFamilyProvider(FamilyProvider):
     cmd.extend(targets)
 
     error_tail: Deque[str] = collections.deque(maxlen=20)
+    xml_reader = _IncrementalNmapXmlReader(xml_path)
     try:
       with self._lock:
         if self._cancelled.is_set():
@@ -529,6 +590,11 @@ class EtherFamilyProvider(FamilyProvider):
               _process_nmap_output(buf, error_tail)
             break
 
+          for host in xml_reader.read_completed():
+            if self._cancelled.is_set():
+              break
+            self._publish_nmap_host(host, depth, generation, publish_func)
+
           wait_sec = (
               min(1.0, max(0.0, deadline - time.time())) if deadline else 1.0
           )
@@ -542,6 +608,9 @@ class EtherFamilyProvider(FamilyProvider):
               proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
               _signal_process_group(proc, signal.SIGKILL)
+            if not cancelled and not self._cancelled.is_set():
+              for host in xml_reader.read_completed(final=True):
+                self._publish_nmap_host(host, depth, generation, publish_func)
             return
 
         if self._cancelled.is_set():
@@ -554,58 +623,8 @@ class EtherFamilyProvider(FamilyProvider):
             msg = f"{msg}: {detail}"
           raise RuntimeError(msg)
 
-        xml_content = ""
-        if os.path.exists(xml_path):
-          with open(xml_path, "r", encoding="utf-8") as xml_file:
-            xml_content = xml_file.read()
-
-        if xml_content:
-          hosts = parse_nmap_xml(xml_content)
-          for host in hosts:
-            refs = {}
-            if depth in _NMAP_SERVICE_DEPTHS:
-              for p in host.ports:
-                adjunct = {
-                    "port_number": str(p.port_number),
-                    "protocol": str(p.protocol),
-                    "state": str(p.state),
-                }
-                if p.service_name:
-                  adjunct["service"] = str(p.service_name)
-                if p.product:
-                  adjunct["product"] = str(p.product)
-                if p.version:
-                  adjunct["version"] = str(p.version)
-                if p.banner:
-                  adjunct["banner"] = str(p.banner)
-
-                refs[f"{p.port_number}"] = RefDiscovery(
-                    name=f"port_{p.port_number}",
-                    description=(
-                        f"{p.protocol} service"
-                        f' {p.service_name or "unknown"}'
-                    ),
-                    adjunct=adjunct,
-                )
-            mac = host.mac or get_mac_for_ip(host.ip)
-            system_info = (
-                System(ancillary={"os": host.os_name})
-                if host.os_name
-                else None
-            )
-            with self._event_lock:
-              self._event_count += 1
-              event_no = self._event_count
-            event = DiscoveryEvents(
-                generation=generation,
-                family="ether",
-                addr=mac,
-                families={"ipv4": FamilyDiscovery(addr=host.ip)},
-                system=system_info,
-                refs=refs if refs else None,
-                event_no=event_no,
-            )
-            publish_func(host.ip, event)
+        for host in xml_reader.read_completed(final=True):
+          self._publish_nmap_host(host, depth, generation, publish_func)
 
     except FileNotFoundError as err:
       LOGGER.error("nmap binary not found at /usr/bin/nmap: %s", err)
@@ -621,6 +640,59 @@ class EtherFamilyProvider(FamilyProvider):
           os.unlink(xml_path)
         except OSError:
           pass
+
+  def _publish_nmap_host(
+      self,
+      host: HostInfo,
+      depth: str,
+      generation: Any,
+      publish_func: Callable[[str, DiscoveryEvents], None],
+  ) -> None:
+    """Formats and publishes a single parsed nmap HostInfo discovery event."""
+    refs = {}
+    if depth in _NMAP_SERVICE_DEPTHS:
+      for p in host.ports:
+        adjunct = {
+            "port_number": str(p.port_number),
+            "protocol": str(p.protocol),
+            "state": str(p.state),
+        }
+        if p.service_name:
+          adjunct["service"] = str(p.service_name)
+        if p.product:
+          adjunct["product"] = str(p.product)
+        if p.version:
+          adjunct["version"] = str(p.version)
+        if p.banner:
+          adjunct["banner"] = str(p.banner)
+
+        refs[f"{p.port_number}"] = RefDiscovery(
+            name=f"port_{p.port_number}",
+            description=(
+                f"{p.protocol} service"
+                f' {p.service_name or "unknown"}'
+            ),
+            adjunct=adjunct,
+        )
+    mac = host.mac or get_mac_for_ip(host.ip)
+    system_info = (
+        System(ancillary={"os": host.os_name})
+        if host.os_name
+        else None
+    )
+    with self._event_lock:
+      self._event_count += 1
+      event_no = self._event_count
+    event = DiscoveryEvents(
+        generation=generation,
+        family="ether",
+        addr=mac,
+        families={"ipv4": FamilyDiscovery(addr=host.ip)},
+        system=system_info,
+        refs=refs if refs else None,
+        event_no=event_no,
+    )
+    publish_func(host.ip, event)
 
   def enumerate_refs(self, addr: str) -> Dict[str, RefDiscovery]:
     """Enumerates references for target address (unused for ether)."""

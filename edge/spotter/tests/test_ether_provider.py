@@ -486,6 +486,89 @@ class TestEtherProviderParity(unittest.TestCase):
         [(c.args[1:], c.kwargs) for c in mock_shutdown.call_args_list],
     )
 
+  @patch("subprocess.Popen")
+  def test_nmap_non_utf8_banner_bytes_replaced(self, mock_popen):
+    """Non-UTF-8 bytes in XML banners are replaced instead of aborting scan."""
+    real_exists = os.path.exists
+    bad_xml = (
+        b'<?xml version="1.0"?><nmaprun><host><status state="up"/>'
+        b'<address addr="10.0.0.50" addrtype="ipv4"/><ports>'
+        b'<port protocol="tcp" portid="23"><state state="open"/>'
+        b'<service name="telnet"/><script id="banner" output="hi\xff"/>'
+        b"</port></ports></host></nmaprun>"
+    )
+
+    def fake_popen(cmd, **kwargs):
+      del kwargs
+      xml_path = cmd[cmd.index("-oX") + 1]
+      with open(xml_path, "wb") as f:
+        f.write(bad_xml)
+      return _make_fake_proc(b"", returncode=0)
+
+    mock_popen.side_effect = fake_popen
+    published = []
+    provider = EtherFamilyProvider()
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-03T00:00:00Z",
+        depth=Depth.parts,
+        addrs=["10.0.0.50"],
+    )
+    with patch(
+        "os.path.exists",
+        side_effect=lambda p: True if p == "/usr/bin/nmap" else real_exists(p),
+    ):
+      provider.start_scan(cfg, lambda addr, ev: published.append((addr, ev)))
+
+    self.assertEqual(len(published), 3)
+    host_ev = published[1][1]
+    self.assertEqual(host_ev.families["ipv4"].addr, "10.0.0.50")
+    self.assertEqual(host_ev.refs["23"].adjunct["banner"], "hi\ufffd")
+
+  @patch("subprocess.Popen")
+  def test_nmap_timeout_preserves_completed_hosts_from_partial_xml(
+      self, mock_popen
+  ):
+    """Timeout flushes completed <host> entries even without </nmaprun>."""
+    real_exists = os.path.exists
+    partial_xml = (
+        '<?xml version="1.0"?><nmaprun>'
+        '<host><status state="up"/>'
+        '<address addr="10.0.0.60" addrtype="ipv4"/></host>'
+        '<host><status state="up"/><address addr="10.0.0.61"'
+    )
+
+    def fake_popen(cmd, **kwargs):
+      del kwargs
+      xml_path = cmd[cmd.index("-oX") + 1]
+      with open(xml_path, "w", encoding="utf-8") as f:
+        f.write(partial_xml)
+      proc = MagicMock()
+      proc.__enter__.return_value = proc
+      proc.__exit__.return_value = False
+      proc.pid = 55557
+      proc.poll.return_value = None
+      proc.stdout = io.BytesIO(b"")
+      proc.wait.return_value = -15
+      return proc
+
+    mock_popen.side_effect = fake_popen
+    published = []
+    provider = EtherFamilyProvider()
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-03T00:00:00Z",
+        depth=Depth.system,
+        addrs=["10.0.0.0/24"],
+        scan_duration_sec=0.001,
+    )
+    with patch(
+        "os.path.exists",
+        side_effect=lambda p: True if p == "/usr/bin/nmap" else real_exists(p),
+    ), patch("edge.spotter.src.providers.ether._signal_process_group"):
+      provider.start_scan(cfg, lambda addr, ev: published.append((addr, ev)))
+
+    self.assertEqual([ev.event_no for _, ev in published], [0, 1, -2])
+    self.assertEqual(published[1][1].families["ipv4"].addr, "10.0.0.60")
+
 
 if __name__ == "__main__":
   unittest.main()
