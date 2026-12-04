@@ -19,6 +19,7 @@ import static com.google.udmi.util.SiteModel.MOCK_CLEAN;
 import static com.google.udmi.util.SiteModel.MOCK_PROJECT;
 import static java.lang.Boolean.TRUE;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -27,11 +28,14 @@ import static org.junit.Assert.fail;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.daq.mqtt.util.CloudDeviceSettings;
+import com.google.daq.mqtt.util.CloudIotManager;
 import com.google.daq.mqtt.util.IotMockProvider;
 import com.google.daq.mqtt.util.IotMockProvider.ActionType;
 import com.google.daq.mqtt.util.IotMockProvider.MockAction;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
+import com.google.udmi.util.MetadataMapKeys;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -556,6 +560,55 @@ public class RegistrarTest {
         1, pushedModels.get(0).credentials.size());
     assertEquals("Pushed CloudModel credential format should be ES256",
         Key_format.ES_256, pushedModels.get(0).credentials.get(0).key_format);
+  }
+
+  @Test
+  public void privateKeyNotUploadedToCloudMetadataTest() {
+    List<MockAction> mockActions = executeRegistrarPopulated(ImmutableList.of());
+    List<MockAction> deviceWrites = mockActions.stream()
+        .filter(action -> action.action == UPDATE_DEVICE_ACTION
+            || action.action == CREATE_DEVICE_ACTION)
+        .toList();
+    assertFalse("Expected device create/update actions", deviceWrites.isEmpty());
+
+    for (MockAction action : deviceWrites) {
+      CloudModel model = (CloudModel) action.data;
+      assertNotNull("CloudModel metadata should not be null for " + action.deviceId,
+          model.metadata);
+      assertFalse("Private key_bytes must not be uploaded for " + action.deviceId,
+          model.metadata.containsKey(MetadataMapKeys.KEY_BYTES_KEY));
+      assertFalse("Private key_algorithm must not be uploaded for " + action.deviceId,
+          model.metadata.containsKey(MetadataMapKeys.KEY_ALGORITHM_KEY));
+    }
+
+    CloudModel gatewayModel = deviceWrites.stream()
+        .filter(action -> GATEWAY_ID.equals(action.deviceId))
+        .map(action -> (CloudModel) action.data)
+        .findFirst()
+        .orElseThrow();
+    assertEquals("Gateway public key credentials must still be uploaded",
+        1, gatewayModel.credentials.size());
+    assertEquals("Gateway credential format should be ES256",
+        Key_format.ES_256, gatewayModel.credentials.get(0).key_format);
+
+    CloudIotManager manager = new CloudIotManager(MOCK_PROJECT, new File(MOCK_SITE),
+        null, null, null, "test");
+    CloudModel existingDevice = new CloudModel();
+    existingDevice.metadata = new HashMap<>(Map.of(
+        MetadataMapKeys.KEY_BYTES_KEY, "LEGACY_PRIVATE_KEY_BASE64",
+        MetadataMapKeys.KEY_ALGORITHM_KEY, "RS256"));
+    CloudDeviceSettings settings = new CloudDeviceSettings();
+    manager.updateDevice(DEVICE_ID, settings, existingDevice);
+    CloudModel scrubbed = (CloudModel) manager.getMockActions().stream()
+        .map(MockAction.class::cast)
+        .filter(action -> action.action == UPDATE_DEVICE_ACTION
+            && DEVICE_ID.equals(action.deviceId))
+        .findFirst()
+        .orElseThrow().data;
+    assertFalse("Stale key_bytes must be removed on update",
+        scrubbed.metadata.containsKey(MetadataMapKeys.KEY_BYTES_KEY));
+    assertFalse("Stale key_algorithm must be removed on update",
+        scrubbed.metadata.containsKey(MetadataMapKeys.KEY_ALGORITHM_KEY));
   }
 
   private Boolean isNotBlocking(MockAction action) {
