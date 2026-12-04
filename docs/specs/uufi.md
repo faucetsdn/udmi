@@ -305,7 +305,7 @@ To report a device's actual or currently running software subsystem version, imp
 
 ### Idempotency
 - **Transaction ID:** MUST use a unique `transactionId` for each distinct mutation or query request.
-- **Deduplication:** The System caches terminal mutation replies (`config` writes and `subSetKey` deletes) per `(principal, transactionId)` for 5 minutes and replays the cached Ack on redelivery without re-executing the mutation.
+- **Deduplication:** The System caches terminal mutation replies (`config` writes and `subSetKey` deletes) per `(principal, transactionId)` for 5 minutes and replays the cached Ack on duplicate delivery without re-executing the mutation.
 
 ## 8. Payload and Formatting Rules
 
