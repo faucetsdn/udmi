@@ -138,7 +138,11 @@ is framed by `config.blobset` and `state.blobset`:
    * The cloud publishes `config.blobset.blobs.<key>` containing only non-secret metadata:
      * `phase`: `"final"`
      * `generation`: RFC 3339 UTC timestamp uniquely identifying this blob version
-     * `sha256`: 64-character lowercase hex digest of the unencoded `EndpointConfiguration` payload
+     * `sha256`: 64-character lowercase hex SHA-256 digest of the canonical UTF-8 JSON
+       serialization of the `blobs.<key>` `EndpointConfiguration` object (RFC 8785 JCS: compact
+       JSON with lexicographically sorted object keys, no insignificant whitespace, and `null`
+       fields omitted) so cloud publishers and device clients compute identical digests across
+       languages
      * `url`: `"download://blobset/<key>"`
 2. **Device Request & Crash Recovery (`state.blobset`)**:
    * When the device sees a `download://` URL whose `generation` is not yet applied (or needs to be
@@ -151,8 +155,9 @@ is framed by `config.blobset` and `state.blobset`:
    * If a QoS 0 message is dropped in flight or the device restarts, the device's `phase: "apply"`
      state report triggers redelivery.
 4. **Verification & Completion (`state.blobset`)**:
-   * The device verifies the payload's `generation` and `sha256` against
-     `config.blobset.blobs.<key>`, applies the configuration, and reports
+   * The device verifies the payload's `generation` and compares the SHA-256 digest of the
+     canonically serialized `blobs.<key>` object (RFC 8785 JCS, matching step 1) against
+     `config.blobset.blobs.<key>.sha256`, applies the configuration, and reports
      `state.blobset.blobs.<key> = { "phase": "final", "generation": "<T>" }`.
 
 ### Transport Security Guarantees

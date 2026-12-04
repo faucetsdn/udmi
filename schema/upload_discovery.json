@@ -56,11 +56,15 @@
     "timestamp",
     "version",
     "generation",
+    "family",
     "event_no"
   ],
   "not": {
     "anyOf": [
       {
+        "required": [
+          "event_no"
+        ],
         "properties": {
           "event_no": {
             "minimum": 1
@@ -73,26 +77,31 @@
         }
       },
       {
+        "required": [
+          "event_no",
+          "data"
+        ],
         "properties": {
           "event_no": {
             "maximum": 0
           }
-        },
-        "required": [
-          "data"
-        ]
+        }
       },
       {
+        "required": [
+          "event_no",
+          "sha256"
+        ],
         "properties": {
           "event_no": {
             "minimum": 0
           }
-        },
-        "required": [
-          "sha256"
-        ]
+        }
       },
       {
+        "required": [
+          "event_no"
+        ],
         "properties": {
           "event_no": {
             "maximum": -1
