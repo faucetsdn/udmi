@@ -56,8 +56,8 @@ import com.google.udmi.util.SiteModel.MetadataException;
 import com.google.udmi.util.ValidationError;
 import com.google.udmi.util.ValidationException;
 import com.google.udmi.util.ValidationWarning;
-import com.networknt.schema.JsonSchema;
-import com.networknt.schema.ValidationMessage;
+import com.networknt.schema.Error;
+import com.networknt.schema.Schema;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileWriter;
@@ -187,7 +187,7 @@ class LocalDevice implements SiteDevice {
   private static final Set<String> ALL_CERT_FILES = ImmutableSet.of(RSA_CERT_PEM, ES_CERT_PEM);
   private static final int MAX_JSON_LENGTH = 32767;
   private final String deviceId;
-  private final Map<String, JsonSchema> schemas;
+  private final Map<String, Schema> schemas;
   private final File deviceDir;
   private final File outDir;
   private final DeviceKind deviceKind;
@@ -210,7 +210,7 @@ class LocalDevice implements SiteDevice {
   private Instant lastUpdated;
 
   LocalDevice(
-      SiteModel siteModel, String deviceId, Map<String, JsonSchema> schemas,
+      SiteModel siteModel, String deviceId, Map<String, Schema> schemas,
       String generation, DeviceKind kind) {
     try {
       this.deviceId = deviceId;
@@ -337,7 +337,7 @@ class LocalDevice implements SiteDevice {
     }
   }
 
-  public static void parseMetadataValidateProcessingReport(Set<ValidationMessage> report)
+  public static void parseMetadataValidateProcessingReport(List<Error> report)
       throws ValidationException {
     if (report.isEmpty()) {
       return;
@@ -404,7 +404,7 @@ class LocalDevice implements SiteDevice {
     try {
       extraValidation(metadata);  // Do this first so it will always be called.
       JsonNode metadataObject = JsonUtil.convertTo(JsonNode.class, metadata);
-      Set<ValidationMessage> report = schemas.get(METADATA_SCHEMA_JSON).validate(metadataObject);
+      List<Error> report = schemas.get(METADATA_SCHEMA_JSON).validate(metadataObject);
       parseMetadataValidateProcessingReport(report);
     } catch (ValidationException e) {
       exceptionMap.put(ExceptionCategory.validation, e);
@@ -810,7 +810,7 @@ class LocalDevice implements SiteDevice {
       envelope.deviceNumId = makeNumId(envelope);
       envelope.deviceGuid = getDeviceGuid();
       String envelopeJson = OBJECT_MAPPER_STRICT.writeValueAsString(envelope);
-      Set<ValidationMessage> processingReport = schemas.get(ENVELOPE_SCHEMA_JSON)
+      List<Error> processingReport = schemas.get(ENVELOPE_SCHEMA_JSON)
           .validate(OBJECT_MAPPER.readTree(envelopeJson));
       if (!processingReport.isEmpty()) {
         throw new RuntimeException("Against envelope schema",
