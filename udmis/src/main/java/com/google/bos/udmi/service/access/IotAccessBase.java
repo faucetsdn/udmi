@@ -55,6 +55,7 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
   final Map<String, String> options;
   private final IotProvider provider;
   final Map<Entry<String, String>, Object> configLocks = new MapMaker().weakValues().makeMap();
+  long configUpdateBackoffMs = CONFIG_UPDATE_BACKOFF_MS;
   private final AtomicReference<Instant> lastRegistryFetch =
       new AtomicReference<>(Instant.ofEpochSecond(0));
   private CompletableFuture<Map<String, String>> registryRegions;
@@ -302,10 +303,9 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
                   friendlyStackTrace(e));
               throw e;
             }
-            warn(
-                format("Error modifying config for %s/%s, remaining retries %d...", registryId,
-                    deviceId, --retryCount));
-            safeSleep(CONFIG_UPDATE_BACKOFF_MS);
+            warn("Error modifying config for %s/%s, remaining retries %d: %s", registryId,
+                deviceId, --retryCount, friendlyStackTrace(e));
+            safeSleep(configUpdateBackoffMs);
           }
         }
       } catch (AbortLoopException e) {

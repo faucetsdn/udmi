@@ -24,10 +24,13 @@ import com.google.bos.udmi.service.support.IotDataProvider;
 import com.google.bos.udmi.service.support.MosquittoBroker;
 import com.google.bos.udmi.service.support.QueueFullException;
 import java.lang.reflect.Field;
+import java.util.AbstractMap.SimpleEntry;
+import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +44,7 @@ import udmi.schema.Credential;
 import udmi.schema.Credential.Key_format;
 import udmi.schema.Envelope;
 import udmi.schema.IotAccess;
+import udmi.schema.Level;
 
 class ZanzaraIotAccessProviderTest {
 
@@ -644,6 +648,149 @@ class ZanzaraIotAccessProviderTest {
         () -> provider.updateConfig(env, "{\"version\":\"1.5.7\",\"stale\":true}", null));
     assertTrue(ex.getCause() instanceof ConcurrentModificationException,
         "Expected ConcurrentModificationException cause, got: " + ex.getCause());
+  }
+
+  private ZanzaraIotAccessProvider createLogCapturingProvider(List<Entry<Level, String>> logs) {
+    IotAccess iotAccess = new IotAccess();
+    iotAccess.options = "enable, use_password=" + TEST_PASSWORD + ", disable_logging=true";
+    ZanzaraIotAccessProvider capturingProvider = new ZanzaraIotAccessProvider(iotAccess) {
+      @Override
+      public void output(Level level, String message) {
+        logs.add(new SimpleEntry<>(level, message));
+        super.output(level, message);
+      }
+    };
+    capturingProvider.configUpdateBackoffMs = 0;
+    capturingProvider.activate();
+    return capturingProvider;
+  }
+
+  private Envelope makeTestConfigEnvelope() {
+    Envelope envelope = new Envelope();
+    envelope.deviceRegistryId = TEST_REGISTRY;
+    envelope.deviceId = TEST_DEVICE;
+    return envelope;
+  }
+
+  @Test
+  void testModifyConfigLogsReasonOnTransientLowLevelError() {
+    List<Entry<Level, String>> logs = new ArrayList<>();
+    ZanzaraIotAccessProvider capturingProvider = createLogCapturingProvider(logs);
+    try {
+      AtomicInteger attempts = new AtomicInteger();
+      when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+        @Override
+        public boolean updateIfMatch(String matchKey, String expectedValue,
+            Map<String, String> puts, Set<String> deletes) {
+          if (attempts.getAndIncrement() == 0) {
+            throw new IllegalStateException("Simulated etcd leader election");
+          }
+          return super.updateIfMatch(matchKey, expectedValue, puts, deletes);
+        }
+      });
+
+      String result = capturingProvider.modifyConfig(
+          makeTestConfigEnvelope(), prev -> "{\"version\":1}");
+
+      assertEquals("{\"version\":1}", result);
+      assertEquals(2, attempts.get());
+      List<String> warnings = logs.stream()
+          .filter(e -> e.getKey() == Level.WARNING)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(1, warnings.size());
+      assertTrue(warnings.get(0).contains("Error modifying config for test-reg/test-dev"));
+      assertTrue(warnings.get(0).contains("remaining retries 9"));
+      assertTrue(warnings.get(0).contains("Simulated etcd leader election"));
+      assertTrue(logs.stream().noneMatch(e -> e.getKey() == Level.ERROR));
+    } finally {
+      capturingProvider.shutdown();
+    }
+  }
+
+  @Test
+  void testModifyConfigLogsReasonOnPersistentLowLevelError() {
+    List<Entry<Level, String>> logs = new ArrayList<>();
+    ZanzaraIotAccessProvider capturingProvider = createLogCapturingProvider(logs);
+    try {
+      when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+        @Override
+        public boolean updateIfMatch(String matchKey, String expectedValue,
+            Map<String, String> puts, Set<String> deletes) {
+          throw new IllegalStateException("Simulated etcd storage quota exceeded");
+        }
+      });
+
+      RuntimeException ex = assertThrows(RuntimeException.class,
+          () -> capturingProvider.modifyConfig(makeTestConfigEnvelope(), prev -> "{}"));
+
+      assertTrue(ex.getMessage().contains("Maximum config retry count exceeded"));
+      assertNotNull(ex.getCause());
+      assertNotNull(ex.getCause().getCause());
+      assertEquals("Simulated etcd storage quota exceeded", ex.getCause().getCause().getMessage());
+
+      List<String> warnings = logs.stream()
+          .filter(e -> e.getKey() == Level.WARNING)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(10, warnings.size());
+      assertTrue(warnings.stream().allMatch(
+          msg -> msg.contains("Error modifying config for test-reg/test-dev")
+              && msg.contains("Simulated etcd storage quota exceeded")));
+
+      List<String> errors = logs.stream()
+          .filter(e -> e.getKey() == Level.ERROR)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(1, errors.size());
+      assertTrue(errors.get(0).contains("Failed modifying config for test-reg/test-dev"));
+      assertTrue(errors.get(0).contains("Simulated etcd storage quota exceeded"));
+    } finally {
+      capturingProvider.shutdown();
+    }
+  }
+
+  @Test
+  void testModifyConfigLogsReasonOnCasConflictAndFetchError() {
+    List<Entry<Level, String>> logs = new ArrayList<>();
+    ZanzaraIotAccessProvider capturingProvider = createLogCapturingProvider(logs);
+    try {
+      AtomicInteger fetchAttempts = new AtomicInteger();
+      AtomicInteger casAttempts = new AtomicInteger();
+      when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+        @Override
+        public Map<String, String> entries() {
+          if (fetchAttempts.getAndIncrement() == 0) {
+            throw new IllegalStateException("Simulated etcd connection refused");
+          }
+          return super.entries();
+        }
+
+        @Override
+        public boolean updateIfMatch(String matchKey, String expectedValue,
+            Map<String, String> puts, Set<String> deletes) {
+          if (casAttempts.getAndIncrement() == 0) {
+            return false;
+          }
+          return super.updateIfMatch(matchKey, expectedValue, puts, deletes);
+        }
+      });
+
+      String result = capturingProvider.modifyConfig(
+          makeTestConfigEnvelope(), prev -> "{\"ok\":true}");
+
+      assertEquals("{\"ok\":true}", result);
+      List<String> warnings = logs.stream()
+          .filter(e -> e.getKey() == Level.WARNING)
+          .map(Entry::getValue)
+          .toList();
+      assertEquals(2, warnings.size());
+      assertTrue(warnings.get(0).contains("While handling fetchConfig test-reg/test-dev"));
+      assertTrue(warnings.get(0).contains("Simulated etcd connection refused"));
+      assertTrue(warnings.get(1).contains("Concurrent modification of config version"));
+    } finally {
+      capturingProvider.shutdown();
+    }
   }
 
 
