@@ -24,6 +24,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -63,6 +65,13 @@ public class MessageValidator {
           value == null ? null : value.replaceFirst("\\+0000$", "Z"));
     }
   };
+  // Strict RFC 3339 UTC-only date-time format (requires trailing 'Z') for UUFI ingress.
+  private static final DateTimeFormat STRICT_UTC_DATE_TIME_FORMAT = new DateTimeFormat() {
+    @Override
+    public boolean matches(ExecutionContext executionContext, String value) {
+      return value != null && value.endsWith("Z") && super.matches(executionContext, value);
+    }
+  };
   private static final JsonMetaSchema V4_META_SCHEMA = JsonMetaSchema.builder(
       JsonMetaSchema.getV4().getUri(), JsonMetaSchema.getV4())
       .addKeywords(NON_VALIDATION_KEYWORDS)
@@ -73,10 +82,21 @@ public class MessageValidator {
       .addKeywords(NON_VALIDATION_KEYWORDS)
       .addFormat(DATE_TIME_FORMAT)
       .build();
+  private static final JsonMetaSchema STRICT_V4_META_SCHEMA = JsonMetaSchema.builder(
+      JsonMetaSchema.getV4().getUri(), JsonMetaSchema.getV4())
+      .addKeywords(NON_VALIDATION_KEYWORDS)
+      .addFormat(STRICT_UTC_DATE_TIME_FORMAT)
+      .build();
+  private static final JsonMetaSchema STRICT_V7_META_SCHEMA = JsonMetaSchema.builder(
+      JsonMetaSchema.getV7().getUri(), JsonMetaSchema.getV7())
+      .addKeywords(NON_VALIDATION_KEYWORDS)
+      .addFormat(STRICT_UTC_DATE_TIME_FORMAT)
+      .build();
 
   private final Map<String, JsonSchema> schemaMap = Maps.newConcurrentMap();
   private final File schemaRoot;
   private final String classpathPrefix;
+  private final boolean strictMode;
 
   /**
    * Create a message validator for the given schema root path.
@@ -84,18 +104,38 @@ public class MessageValidator {
    * @param schemaRootPath path to schema
    */
   public MessageValidator(String schemaRootPath) {
-    schemaRoot = new File(schemaRootPath);
+    this(new File(schemaRootPath), false);
+  }
+
+  private MessageValidator(File schemaRootDir, boolean strictMode) {
+    schemaRoot = schemaRootDir;
     classpathPrefix = null;
+    this.strictMode = strictMode;
     if (!schemaRoot.isDirectory()) {
       throw new IllegalStateException(
           "Could not find schema directory " + schemaRoot.getAbsolutePath());
     }
   }
 
-  private MessageValidator(String classpathPrefix, boolean fromClasspath) {
-    checkArgument(fromClasspath, "Internal classpath constructor requires fromClasspath=true");
+  /**
+   * Return true iff {@code value} is a valid RFC 3339 / ISO-8601 UTC date-time ending with 'Z'.
+   */
+  public static boolean isStrictUtcDateTime(String value) {
+    if (value == null || !value.endsWith("Z")) {
+      return false;
+    }
+    try {
+      Instant.parse(value);
+      return true;
+    } catch (DateTimeParseException e) {
+      return false;
+    }
+  }
+
+  private MessageValidator(String classpathPrefix, boolean strictMode) {
     this.schemaRoot = null;
     this.classpathPrefix = classpathPrefix.replaceAll("^/+|/+$", "");
+    this.strictMode = strictMode;
   }
 
   /**
@@ -105,6 +145,21 @@ public class MessageValidator {
    * @return configured MessageValidator
    */
   public static MessageValidator fromClasspath(String resourcePrefix) {
+    return new MessageValidator(resourcePrefix, false);
+  }
+
+  static MessageValidator strictFromDirectory(String schemaRootPath) {
+    return new MessageValidator(new File(schemaRootPath), true);
+  }
+
+  /**
+   * Create a strict classpath schema validator with no legacy ignore list and UTC 'Z'-only
+   * RFC 3339 date-time validation (leaving default UDMI/Reflector validation untouched).
+   *
+   * @param resourcePrefix classpath resource directory prefix (e.g., "schema")
+   * @return configured strict MessageValidator
+   */
+  public static MessageValidator strictFromClasspath(String resourcePrefix) {
     return new MessageValidator(resourcePrefix, true);
   }
 
@@ -115,6 +170,11 @@ public class MessageValidator {
    * @return Converted exception.
    */
   public static ValidationException fromProcessingReport(Set<ValidationMessage> report) {
+    return fromProcessingReport(report, false);
+  }
+
+  private static ValidationException fromProcessingReport(
+      Set<ValidationMessage> report, boolean strict) {
     checkArgument(!report.isEmpty(), "Report must not be empty");
     Set<String> failedOneOfPrefixes = report.stream()
         .filter(msg -> "oneOf".equals(msg.getType()))
@@ -123,7 +183,7 @@ public class MessageValidator {
     ImmutableList<ValidationException> causingExceptions =
         report.stream()
             .filter(msg -> isNotPrunedByOneOf(msg, failedOneOfPrefixes))
-            .filter(MessageValidator::notOnIgnoreList)
+            .filter(msg -> strict || notOnIgnoreList(msg))
             .map(MessageValidator::convertMessage).collect(toImmutableList());
     return causingExceptions.isEmpty() ? null : new ValidationException(
         format("%d schema violations found", causingExceptions.size()), causingExceptions);
@@ -174,6 +234,17 @@ public class MessageValidator {
     return validateNode(schemaName, OBJECT_MAPPER.valueToTree(payload));
   }
 
+  /**
+   * Validate a raw Jackson {@link JsonNode} directly without POJO/Map coercion.
+   *
+   * @param schemaName schema base name (without .json)
+   * @param node raw JSON node
+   * @return list of validation messages (empty if valid)
+   */
+  public List<String> validateJsonNode(String schemaName, JsonNode node) {
+    return validateNode(schemaName, node);
+  }
+
   private List<String> validateNode(String schemaName, JsonNode node) {
     JsonSchema schema = schemaMap.computeIfAbsent(schemaName, this::getSchema);
     try {
@@ -181,7 +252,7 @@ public class MessageValidator {
       if (report.isEmpty()) {
         return ImmutableList.of();
       }
-      ValidationException exception = fromProcessingReport(report);
+      ValidationException exception = fromProcessingReport(report, strictMode);
       if (exception == null) {
         return ImmutableList.of();
       }
@@ -193,21 +264,35 @@ public class MessageValidator {
 
   private JsonSchema getSchema(String subFolder) {
     if (classpathPrefix != null) {
-      return getClasspathSchema(classpathPrefix, subFolder + ".json");
+      return getClasspathSchema(classpathPrefix, subFolder + ".json", strictMode);
     }
-    return getSchema(new File(schemaRoot, subFolder + ".json"));
+    return getSchema(new File(schemaRoot, subFolder + ".json"), strictMode);
   }
 
-  private static JsonSchema getClasspathSchema(String prefix, String resourceFile) {
+  private static JsonSchema getClasspathSchema(
+      String prefix, String resourceFile, boolean strict) {
     String path = prefix + "/" + resourceFile;
     ClassLoader loader = MessageValidator.class.getClassLoader();
     try (InputStream schemaStream = loader.getResourceAsStream(path)) {
       checkState(schemaStream != null, "Could not find classpath schema resource " + path);
       JsonNode rawSchema = OBJECT_MAPPER.readTree(schemaStream);
-      return getSchemaFactory(new ClasspathSchemaLoader(prefix, loader)).getSchema(rawSchema);
+      ClasspathSchemaLoader schemaLoader = new ClasspathSchemaLoader(prefix, loader);
+      JsonSchemaFactory factory = strict
+          ? getStrictSchemaFactory(schemaLoader)
+          : getSchemaFactory(schemaLoader);
+      return factory.getSchema(rawSchema);
     } catch (Exception e) {
       throw new RuntimeException("While loading classpath schema " + path, e);
     }
+  }
+
+  private static JsonSchemaFactory getStrictSchemaFactory(SchemaLoader schemaLoader) {
+    return JsonSchemaFactory.builder()
+        .defaultMetaSchemaURI(STRICT_V7_META_SCHEMA.getUri())
+        .addMetaSchema(STRICT_V4_META_SCHEMA)
+        .addMetaSchema(STRICT_V7_META_SCHEMA)
+        .schemaLoaders(schemaLoaders -> schemaLoaders.add(schemaLoader))
+        .build();
   }
 
   /**
@@ -232,10 +317,18 @@ public class MessageValidator {
    * @return compiled JsonSchema
    */
   public static JsonSchema getSchema(File schemaFile) {
+    return getSchema(schemaFile, false);
+  }
+
+  private static JsonSchema getSchema(File schemaFile, boolean strict) {
     File baseDir = ofNullable(schemaFile.getParentFile()).orElse(new File("."));
     try (InputStream schemaStream = Files.newInputStream(schemaFile.toPath())) {
       JsonNode rawSchema = OBJECT_MAPPER.readTree(schemaStream);
-      return getSchemaFactory(new RelativeDownloader(baseDir)).getSchema(rawSchema);
+      RelativeDownloader loader = new RelativeDownloader(baseDir);
+      JsonSchemaFactory factory = strict
+          ? getStrictSchemaFactory(loader)
+          : getSchemaFactory(loader);
+      return factory.getSchema(rawSchema);
     } catch (Exception e) {
       throw new RuntimeException("While loading schema " + schemaFile.getAbsolutePath(), e);
     }

@@ -382,29 +382,54 @@ public abstract class JsonUtil {
     }
   }
 
+  private static final ObjectMapper STRICT_JSON_TREE_MAPPER = new ObjectMapper()
+      .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
   /**
-   * Parse a JSON object strictly, trimming surrounding whitespace and rejecting non-objects or
-   * trailing tokens.
+   * Parse a JSON object strictly, trimming surrounding whitespace and rejecting non-objects,
+   * non-numeric numbers (NaN/Infinity), or trailing tokens.
    */
-  public static JsonNode parseJsonObjectStrict(String message) {
+  public static com.fasterxml.jackson.databind.node.ObjectNode parseJsonObjectStrict(
+      String message) {
     String trimmed = message == null ? null : message.trim();
     if (trimmed == null || !trimmed.startsWith(JSON_OBJECT_LEADER)) {
-      throw new IllegalArgumentException("UUFI payload must be a JSON object");
+      throw new IllegalArgumentException("Payload must be a JSON object");
     }
     try {
-      JsonNode node = OBJECT_MAPPER.reader()
-          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-          .readTree(trimmed);
-      if (node == null || !node.isObject()) {
-        throw new IllegalArgumentException("UUFI payload must be a JSON object");
+      JsonNode node = STRICT_JSON_TREE_MAPPER.readTree(trimmed);
+      if (!(node instanceof com.fasterxml.jackson.databind.node.ObjectNode objectNode)) {
+        throw new IllegalArgumentException("Payload must be a JSON object");
       }
-      return node;
+      return objectNode;
     } catch (IllegalArgumentException e) {
       throw e;
     } catch (Exception e) {
       throw new IllegalArgumentException("Invalid JSON object: " + Common.getExceptionMessage(e),
           e);
     }
+  }
+
+  /**
+   * Recursively return a copy of {@code node} with explicit JSON {@code null} object properties
+   * removed (treating {@code null} object fields as absent while preserving array elements).
+   */
+  public static JsonNode stripNullObjectFields(JsonNode node) {
+    if (node instanceof com.fasterxml.jackson.databind.node.ObjectNode obj) {
+      com.fasterxml.jackson.databind.node.ObjectNode copy = obj.objectNode();
+      obj.fields().forEachRemaining(entry -> {
+        JsonNode val = entry.getValue();
+        if (val != null && !val.isNull()) {
+          copy.set(entry.getKey(), stripNullObjectFields(val));
+        }
+      });
+      return copy;
+    }
+    if (node instanceof com.fasterxml.jackson.databind.node.ArrayNode arr) {
+      com.fasterxml.jackson.databind.node.ArrayNode copy = arr.arrayNode();
+      arr.forEach(item -> copy.add(stripNullObjectFields(item)));
+      return copy;
+    }
+    return node;
   }
 
   /**

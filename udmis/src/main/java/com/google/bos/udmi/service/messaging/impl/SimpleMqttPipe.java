@@ -2,11 +2,14 @@ package com.google.bos.udmi.service.messaging.impl;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.udmi.util.Common.PLANE_KEY;
 import static com.google.udmi.util.Common.PRINCIPAL_KEY;
 import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.SOURCE_KEY;
 import static com.google.udmi.util.Common.TRANSACTION_KEY;
+import static com.google.udmi.util.Common.UPDATE_FROM_KEY;
 import static com.google.udmi.util.GeneralUtils.catchToElse;
+import static com.google.udmi.util.GeneralUtils.catchToNull;
 import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
 import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
@@ -20,6 +23,8 @@ import static com.google.udmi.util.JsonUtil.toStringMap;
 import static java.lang.String.format;
 import static java.util.Optional.ofNullable;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.bos.udmi.service.messaging.MessagePipe;
 import com.google.common.base.Strings;
 import com.google.udmi.util.CertManager;
@@ -47,6 +52,7 @@ import udmi.schema.Basic;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Transport;
 import udmi.schema.Envelope;
+import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.IotAccess.IotProvider;
@@ -239,8 +245,22 @@ public class SimpleMqttPipe extends MessageBase {
     checkState(!parts[base + 2].isEmpty(), "empty subFolder in topic: " + topic);
     final String rawType = parts[base + 1];
     final String rawFolder = parts[base + 2];
-    envelope.subType = catchToElse(() -> SubType.fromValue(rawType), SubType.INVALID);
-    envelope.subFolder = catchToElse(() -> SubFolder.fromValue(rawFolder), SubFolder.INVALID);
+    final SubType parsedType;
+    final SubFolder parsedFolder;
+    try {
+      parsedType = SubType.fromValue(rawType);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Unrecognized UUFI subType in topic: " + rawType, e);
+    }
+    try {
+      parsedFolder = SubFolder.fromValue(rawFolder);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Unrecognized UUFI subFolder in topic: " + rawFolder, e);
+    }
+    checkState(parsedType != SubType.INVALID && parsedFolder != SubFolder.INVALID,
+        "invalid UUFI subType/subFolder in topic: " + topic);
+    envelope.subType = parsedType;
+    envelope.subFolder = parsedFolder;
     if (parts.length == base + 4) {
       checkState(!parts[base + 3].isEmpty(), "empty subSetKey in topic: " + topic);
       envelope.subSetKey = parts[base + 3];
@@ -306,9 +326,13 @@ public class SimpleMqttPipe extends MessageBase {
     }
   }
 
+  private static boolean isUufiBundle(Bundle bundle) {
+    return bundle != null && bundle.envelope != null && bundle.envelope.plane != null;
+  }
+
   @Override
   public void publishRaw(Bundle bundle) {
-    if (endpoint.send_id == null && !bundle.uufiChannel) {
+    if (endpoint.send_id == null && !isUufiBundle(bundle)) {
       trace("Dropping message because no send_id");
       return;
     }
@@ -414,31 +438,57 @@ public class SimpleMqttPipe extends MessageBase {
   }
 
   private String makeMqttTopic(Bundle bundle) {
-    if (bundle.uufiChannel) {
-      if (isNotEmpty(bundle.uufiTopic)) {
-        return bundle.uufiTopic;
-      }
+    if (isUufiBundle(bundle)) {
       return makeUufiTopic(namespace, bundle.envelope);
     }
     Envelope envelope = bundle.envelope;
     return envelope == null ? makeTopic(EXCEPTION_ENVELOPE) : makeTopic(envelope);
   }
 
+  private static void validateUufiSegment(String name, String value) {
+    checkState(isNotEmpty(value), "UUFI topic segment '%s' must not be empty", name);
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      checkState(c != '/' && c != '\\' && c != '+' && c != '#' && !Character.isWhitespace(c),
+          "Invalid character in UUFI topic segment '%s': %s", name, value);
+    }
+  }
+
   static String makeUufiTopic(String topicNamespace, Envelope envelope) {
+    checkNotNull(envelope, "UUFI envelope must not be null");
+    checkNotNull(envelope.subType, "UUFI topic requires subType");
+    checkNotNull(envelope.subFolder, "UUFI topic requires subFolder");
     String cleanNs = normalizeUufiPrefix(topicNamespace);
-    String topic = isNotEmpty(cleanNs) ? "/" + cleanNs : "";
-    topic += "/uufi";
-    if (envelope.deviceRegistryId != null) {
-      topic += "/r/" + envelope.deviceRegistryId;
-      if (envelope.deviceId != null) {
-        topic += "/d/" + envelope.deviceId;
+    StringBuilder topic = new StringBuilder();
+    if (isNotEmpty(cleanNs)) {
+      for (String nsSegment : cleanNs.split("/", -1)) {
+        validateUufiSegment("prefix", nsSegment);
+        topic.append('/').append(nsSegment);
       }
     }
-    topic += "/c/" + envelope.subType + "/" + envelope.subFolder;
-    if (isNotEmpty(envelope.subSetKey)) {
-      topic += "/" + envelope.subSetKey;
+    topic.append("/uufi");
+    if (envelope.deviceId != null) {
+      checkState(isNotEmpty(envelope.deviceRegistryId),
+          "UUFI topic deviceId requires deviceRegistryId");
     }
-    return topic;
+    if (envelope.deviceRegistryId != null) {
+      validateUufiSegment("deviceRegistryId", envelope.deviceRegistryId);
+      topic.append("/r/").append(envelope.deviceRegistryId);
+      if (envelope.deviceId != null) {
+        validateUufiSegment("deviceId", envelope.deviceId);
+        topic.append("/d/").append(envelope.deviceId);
+      }
+    }
+    String subTypeValue = envelope.subType.value();
+    String subFolderValue = envelope.subFolder.value();
+    validateUufiSegment("subType", subTypeValue);
+    validateUufiSegment("subFolder", subFolderValue);
+    topic.append("/c/").append(subTypeValue).append('/').append(subFolderValue);
+    if (envelope.subSetKey != null) {
+      validateUufiSegment("subSetKey", envelope.subSetKey);
+      topic.append('/').append(envelope.subSetKey);
+    }
+    return topic.toString();
   }
 
   private String makeTopic(Envelope envelope) {
@@ -469,10 +519,16 @@ public class SimpleMqttPipe extends MessageBase {
     }
   }
 
+  private static String textField(ObjectNode node, String fieldKey) {
+    JsonNode field = node.get(fieldKey);
+    return (field != null && field.isTextual() && !field.asText().isEmpty())
+        ? field.asText() : null;
+  }
+
   static boolean shouldRetainMessage(Bundle bundle) {
     return bundle.envelope != null
         && bundle.envelope.subType == SubType.CONFIG
-        && !bundle.uufiChannel;
+        && bundle.envelope.plane == null;
   }
 
   private void subscribeToMessages() {
@@ -563,31 +619,45 @@ public class SimpleMqttPipe extends MessageBase {
                 expectedPrefix, topic);
             return;
           }
+          final Map<String, String> envelopeMap;
+          try {
+            envelopeMap = parseUufiTopic(topic);
+          } catch (Exception e) {
+            warn("Dropping invalid UUFI MQTT topic %s: %s", topic, friendlyStackTrace(e));
+            return;
+          }
+          final ObjectNode parsedBody;
+          try {
+            parsedBody = JsonUtil.parseJsonObjectStrict(payload);
+          } catch (Exception e) {
+            warn("Dropping malformed UUFI MQTT payload on %s: %s", topic, friendlyStackTrace(e));
+            return;
+          }
+          ifNotNullThen(textField(parsedBody, TRANSACTION_KEY),
+              v -> envelopeMap.put(TRANSACTION_KEY, v));
+          ifNotNullThen(textField(parsedBody, PRINCIPAL_KEY),
+              v -> envelopeMap.put(PRINCIPAL_KEY, v));
+          ifNotNullThen(textField(parsedBody, SOURCE_KEY),
+              v -> envelopeMap.put(SOURCE_KEY, v));
+          ifNotNullThen(textField(parsedBody, UPDATE_FROM_KEY),
+              v -> envelopeMap.put(UPDATE_FROM_KEY, v));
+          String rawPlane = textField(parsedBody, PLANE_KEY);
+          if (rawPlane != null && catchToNull(() -> Plane.fromValue(rawPlane)) != null) {
+            envelopeMap.put(PLANE_KEY, rawPlane);
+          }
+          receiveValidatedRawObject(envelopeMap, payload);
+          return;
         }
         Map<String, String> envelopeMap = parseEnvelopeTopic(topic);
         envelopeMap.put(PUBLISH_TIME_KEY, isoConvert());
 
         String transactionId = extractStringField(payload, TRANSACTION_KEY);
-        if (transactionId == null && !isUufi) {
+        if (transactionId == null) {
           transactionId = makeTransactionId();
         }
-        if (transactionId != null) {
-          envelopeMap.put(TRANSACTION_KEY, transactionId);
-        }
-        if (isUufi) {
-          String principal = extractStringField(payload, PRINCIPAL_KEY);
-          if (isNotEmpty(principal)) {
-            envelopeMap.put(PRINCIPAL_KEY, principal);
-          }
-          String source = extractStringField(payload, SOURCE_KEY);
-          if (isNotEmpty(source)) {
-            envelopeMap.put(SOURCE_KEY, source);
-          }
-          receiveMessage(envelopeMap, payload, true, topic);
-        } else {
-          envelopeMap.putIfAbsent(SOURCE_KEY, IMPLICIT_CHANNEL);
-          receiveMessage(envelopeMap, payload);
-        }
+        envelopeMap.put(TRANSACTION_KEY, transactionId);
+        envelopeMap.putIfAbsent(SOURCE_KEY, IMPLICIT_CHANNEL);
+        receiveMessage(envelopeMap, payload);
       } catch (Exception e) {
         error("Exception receiving message on %s: %s", clientId, friendlyStackTrace(e));
         debug("Full error details for %s: %s", topic, stackTraceString(e));

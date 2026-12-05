@@ -1,8 +1,8 @@
 """UUFI Data Provider for UDMI MCP Server.
 
-Encapsulates external-facing messaging transport (MQTT/UUFI and PubSub/UUFI), Layer 1 service
-handshakes, device configuration mutations, system model operations, live state queries, and
-event stream ingress according to the authoritative UUFI specification (docs/specs/uufi.md).
+Encapsulates external-facing messaging transport (MQTT/UUFI and PubSub/UUFI), single-channel
+session queries, scoped full-replacement configuration mutations, model and state queries, and
+broadcast event stream ingress per the UUFI specification (docs/specs/uufi.md).
 """
 
 from collections import deque
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -25,25 +26,90 @@ if os.path.exists(common_py) and common_py not in sys.path:
     sys.path.insert(0, common_py)
 
 import paho.mqtt.client as mqtt
-from udmi.common.project_spec import parse_project_spec
 from udmi.common.site_model import find_ca_file, find_cert_file
 
-SYSTEM_SOURCES = ("udmis", "pubsub+udmis")
+SYSTEM_SOURCES = ("udmis",)
 DEFAULT_PUBSUB_TOPIC = "udmi_uufi"
 DEFAULT_UDMI_VERSION = "1.5.7"
+VALID_PLANES = frozenset({"data", "control"})
+VALID_CONTROL_RESULTS = frozenset({"deleted", "missing", "conflict", "error"})
 SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 SUBSET_KEY_STRICT_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
-CONFIG_VERSION_PATTERN = re.compile(r"^[0-9]+$")
-VALID_CONTROL_RESULTS = frozenset({"deleted", "missing", "error"})
-SUBSET_CONFIG_FOLDER_PATTERNS = {
+SCOPED_FOLDER_PATTERNS = {
     "pointset": SUBSET_KEY_STRICT_PATTERN,
     "discovery": SUBSET_KEY_STRICT_PATTERN,
     "blobset": SUBSET_KEY_PATTERN,
 }
+CONFIG_SUBBLOCK_FOLDERS = frozenset(
+    {"system", "gateway", "discovery", "localnet", "blobset", "pointset"}
+)
+CONFIG_QUERY_FOLDERS = CONFIG_SUBBLOCK_FOLDERS | frozenset({"update"})
+STATE_QUERY_FOLDERS = CONFIG_SUBBLOCK_FOLDERS | frozenset({"update"})
+VALID_SUB_FOLDERS = frozenset(
+    {
+        "udmi",
+        "update",
+        "cloud",
+        "discovery",
+        "mapping",
+        "system",
+        "gateway",
+        "swarm",
+        "localnet",
+        "pointset",
+        "validation",
+        "blobset",
+        "monitoring",
+        "streams",
+    }
+)
+
+
+class UUFIControlError(RuntimeError):
+    """Structured exception raised on terminal UUFI control error or CAS conflict replies."""
+
+    def __init__(
+        self,
+        operation: str,
+        result: str,
+        category: str,
+        level: int,
+        message: str,
+        detail: Optional[str] = None,
+        update_from: Optional[str] = None,
+    ):
+        self.operation = operation
+        self.result = result
+        self.category = category
+        self.level = level
+        self.control_message = message
+        self.detail = detail
+        self.update_from = update_from
+        suffix = f" ({detail})" if detail else ""
+        ver_suffix = f" [update_from={update_from}]" if update_from is not None else ""
+        super().__init__(
+            f"UUFI {operation} {result} [{category}, level={level}]: "
+            f"{message}{suffix}{ver_suffix}"
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes structured error attributes for JSON-RPC error data."""
+        data: Dict[str, Any] = {
+            "operation": self.operation,
+            "result": self.result,
+            "category": self.category,
+            "level": self.level,
+            "message": self.control_message,
+        }
+        if self.detail is not None:
+            data["detail"] = self.detail
+        if self.update_from is not None:
+            data["update_from"] = self.update_from
+        return data
 
 
 class UUFIProvider:
-    """Provider encapsulating UUFI messaging, handshakes, queries, and event streams."""
+    """Provider encapsulating UUFI messaging, session queries, scoped CRUD, and event streams."""
 
     def __init__(
         self,
@@ -55,32 +121,40 @@ class UUFIProvider:
         auto_connect: bool = False,
         offline_capture: bool = False,
     ):
-        self.project_spec = project_spec or os.environ.get("TARGET_PROJECT", "//mqtt/localhost")
+        self.project_spec = project_spec or os.environ.get(
+            "TARGET_PROJECT", "mqtt://localhost:1883"
+        )
         self.site_model = site_model or os.environ.get("SITE_MODEL", "sites/udmi_site_model")
         self.configured_registry = registry_id
         self.active_registry = registry_id or "default"
         self.handshake_status = "UNINITIALIZED"
-        self.negotiated_functions_ver = 0
+        self.uufi_version: Optional[str] = None
+        self.functions_min: Optional[int] = None
+        self.functions_max: Optional[int] = None
         self.offline_capture = offline_capture
 
         self.transport = "mqtt"
-        self.host = "127.0.0.1"
+        self.use_tls = False
+        self.host = "localhost"
         self.port = 1883
+        self.mqtt_username: Optional[str] = None
+        self.mqtt_password: Optional[str] = None
+        self.project_id: Optional[str] = None
         self.pubsub_topic = DEFAULT_PUBSUB_TOPIC
         self.pubsub_subscription: Optional[str] = None
 
         self._parse_transport_config(client_id=client_id, prefix=prefix)
 
-        # Inbound event ring buffer and subscription management
+        # Inbound broadcast/uncorrelated event ring buffer
         self._lock = threading.RLock()
         self._event_condition = threading.Condition(self._lock)
         self._event_counter = 0
         self._event_buffer: Deque[Dict[str, Any]] = deque(maxlen=2000)
 
-        # Correlation waiters for request-reply queries, handshakes, and config acks
+        # Correlation waiters for request-reply queries, session checks, and mutation acks
         self._pending_responses: Dict[str, Dict[str, Any]] = {}
 
-        # Outgoing publication history (bounded to prevent unbounded growth in long-running servers)
+        # Bounded outgoing publication history
         self._published_messages: Deque[Dict[str, Any]] = deque(maxlen=2000)
 
         # Background MQTT / PubSub state
@@ -92,7 +166,6 @@ class UUFIProvider:
         self._streaming_pull_future: Optional[Any] = None
         self.is_connected = False
         self._running = False
-        self._thread: Optional[threading.Thread] = None
 
         if auto_connect:
             self.connect()
@@ -103,8 +176,14 @@ class UUFIProvider:
         prefix: Optional[str],
     ) -> None:
         spec = self.project_spec.strip()
-        if spec.startswith("pubsub://"):
-            parsed = urllib.parse.urlparse(spec)
+        if spec.startswith("//"):
+            raise ValueError(
+                f"Non-canonical '//' project spec is not supported by UUFI; "
+                f"use mqtt://, mqtts://, or pubsub:// URI: {spec}"
+            )
+        parsed = urllib.parse.urlparse(spec)
+        scheme = parsed.scheme.lower()
+        if scheme == "pubsub":
             host_part = parsed.netloc.split("@")[-1]
             if parsed.port is not None or ":" in host_part:
                 raise ValueError(
@@ -112,43 +191,51 @@ class UUFIProvider:
                 )
             if not parsed.hostname:
                 raise ValueError(f"Missing GCP project ID in pubsub:// URI: {spec}")
+            path_segs = [seg for seg in parsed.path.split("/") if seg]
+            if len(path_segs) > 1:
+                raise ValueError(f"Unexpected extra path segments in pubsub:// URI: {spec}")
             self.transport = "pubsub"
             self.project_id = parsed.hostname
-            self.prefix = prefix if prefix is not None else ""
-            user = parsed.username or client_id or "unknown"
-            path_segs = [seg for seg in parsed.path.split("/") if seg]
+            self.prefix = prefix.strip("/") if prefix is not None else ""
+            user = (
+                urllib.parse.unquote(parsed.username)
+                if parsed.username
+                else (client_id or "unknown")
+            )
             self.pubsub_topic = path_segs[0] if path_segs else DEFAULT_PUBSUB_TOPIC
             self.pubsub_subscription = f"{self.pubsub_topic}+{user}"
             self.client_id = user
             self.principal = f"{user}@"
             return
 
-        spec_info = (
-            parse_project_spec(spec)
-            if parse_project_spec
-            else {"provider": "mqtt", "project": "vibrant", "port": None, "prefix": "", "user": None}
-        )
-        if spec_info.get("provider") == "pubsub":
+        if scheme not in ("mqtt", "mqtts"):
             raise ValueError(
-                f"Non-canonical //pubsub/ spec is not supported; "
-                f"use pubsub://[user@]project[/topic]: {spec}"
+                f"Unsupported UUFI transport URI scheme {parsed.scheme!r}; "
+                f"expected mqtt://, mqtts://, or pubsub://: {spec}"
             )
+        if not parsed.hostname:
+            raise ValueError(f"Missing broker hostname in {scheme}:// URI: {spec}")
 
-        # Default MQTT / MQTTS transport
         self.transport = "mqtt"
-        self.project_id = spec_info.get("project") or "vibrant"
-        raw_prefix = prefix if prefix is not None else (spec_info.get("prefix") or "")
+        self.use_tls = scheme == "mqtts"
+        self.project_id = None
+        self.host = os.environ.get("MQTT_HOST") or parsed.hostname
+        env_port = os.environ.get("MQTT_PORT")
+        default_port = 8883 if self.use_tls else 1883
+        self.port = int(parsed.port or env_port or default_port)
+        self.mqtt_username = (
+            urllib.parse.unquote(parsed.username)
+            if parsed.username is not None
+            else os.environ.get("MQTT_USER", "rocket")
+        )
+        self.mqtt_password = (
+            urllib.parse.unquote(parsed.password)
+            if parsed.password is not None
+            else os.environ.get("MQTT_PASS", "monkey")
+        )
+        raw_prefix = prefix if prefix is not None else parsed.path
         self.prefix = raw_prefix.strip("/")
 
-        env_port = os.environ.get("MQTT_PORT")
-        spec_port = spec_info.get("port")
-        self.port = int(spec_port or env_port or 1883)
-        resolved_host = os.environ.get("MQTT_HOST") or spec_info.get("project")
-        if not resolved_host or resolved_host in ("localhost", "vibrant", "default"):
-            resolved_host = "127.0.0.1"
-        self.host = resolved_host
-
-        # Unique Client ID per uufi.md §2.2
         nonce = uuid.uuid4().hex[:6]
         base_name = client_id or f"uufi_mcp_{nonce}"
         prefix_part = f"/{self.prefix}" if self.prefix else ""
@@ -161,7 +248,7 @@ class UUFIProvider:
         return source in SYSTEM_SOURCES
 
     # --------------------------------------------------------------------------
-    # Topic & Envelope Helpers (uufi.md §2.2, §4, §8.4)
+    # Topic & Envelope Helpers
     # --------------------------------------------------------------------------
 
     @staticmethod
@@ -175,16 +262,16 @@ class UUFIProvider:
             return None
         if not isinstance(sub_set_key, str):
             raise ValueError(f"Invalid sub_set_key: {sub_set_key!r}")
-        if sub_type == "config" and sub_folder is not None:
-            pattern = SUBSET_CONFIG_FOLDER_PATTERNS.get(sub_folder)
+        if sub_type in ("config", "state") and sub_folder is not None:
+            pattern = SCOPED_FOLDER_PATTERNS.get(sub_folder)
             if pattern is None:
                 raise ValueError(
-                    f"Partial sub_set_key config operations are not supported for "
+                    f"Scoped sub_set_key {sub_type} operations are not supported for "
                     f"sub_folder={sub_folder!r}"
                 )
             if not pattern.match(sub_set_key):
                 raise ValueError(
-                    f"Invalid sub_set_key {sub_set_key!r} for config/{sub_folder}"
+                    f"Invalid sub_set_key {sub_set_key!r} for {sub_type}/{sub_folder}"
                 )
             return sub_set_key
         if not SUBSET_KEY_PATTERN.match(sub_set_key):
@@ -192,13 +279,19 @@ class UUFIProvider:
         return sub_set_key
 
     @staticmethod
-    def _validate_config_version(config_version: Optional[str]) -> Optional[str]:
-        """Validates optional optimistic-concurrency configVersion string."""
-        if config_version is None:
+    def _validate_update_from(update_from: Optional[str]) -> Optional[str]:
+        """Validates optional opaque optimistic-concurrency updateFrom token."""
+        if update_from is None:
             return None
-        if not isinstance(config_version, str) or not CONFIG_VERSION_PATTERN.match(config_version):
-            raise ValueError(f"Invalid config_version: {config_version!r}")
-        return config_version
+        if not isinstance(update_from, str) or not update_from:
+            raise ValueError(f"Invalid update_from token: {update_from!r}")
+        return update_from
+
+    @staticmethod
+    def _validate_sub_folder(sub_folder: str) -> str:
+        if not isinstance(sub_folder, str) or sub_folder not in VALID_SUB_FOLDERS:
+            raise ValueError(f"Unsupported UUFI sub_folder: {sub_folder!r}")
+        return sub_folder
 
     @staticmethod
     def _parse_uufi_topic_segments(
@@ -252,7 +345,7 @@ class UUFIProvider:
         device_id: Optional[str] = None,
         sub_set_key: Optional[str] = None,
     ) -> str:
-        """Formats a synthetic UUFI topic label without rejecting invalid inbound segments."""
+        """Formats a UUFI topic label without rejecting invalid inbound segments."""
         prefix_seg = f"/{self.prefix}" if self.prefix else ""
         suffix = f"/{sub_set_key}" if sub_set_key else ""
         if registry_id and device_id:
@@ -269,7 +362,8 @@ class UUFIProvider:
         device_id: Optional[str] = None,
         sub_set_key: Optional[str] = None,
     ) -> str:
-        """Constructs a rigidly structured, leading-slash UUFI topic path."""
+        """Constructs a canonical leading-slash UUFI topic path."""
+        self._validate_sub_folder(sub_folder)
         sub_set_key = self._validate_sub_set_key(
             sub_set_key, sub_folder=sub_folder, sub_type=sub_type
         )
@@ -290,54 +384,58 @@ class UUFIProvider:
         transaction_id: Optional[str] = None,
         inner_payload: Optional[Dict[str, Any]] = None,
         sub_set_key: Optional[str] = None,
-        config_version: Optional[str] = None,
+        update_from: Optional[str] = None,
+        plane: str = "data",
     ) -> Dict[str, Any]:
-        """Creates a standard UUFI message envelope with mandatory headers and JSON object payload.
+        """Creates a canonical UUFI message envelope with mandatory headers and `content` dict.
 
-        - inner_payload MUST be a dict (non-dict/None fails fast with TypeError).
-        - Copies the dict and injects `version` and `timestamp` for whole-block payloads and
-          `UufiControl` payloads (containing `"control"`), while preserving value-only entry dicts
-          untouched when `sub_set_key` is set on `config` messages (stamping `schemaVersion` on
-          the envelope instead).
+        - `plane` must be `"data"` or `"control"`.
+        - `inner_payload` must be a dict (non-dict/None fails fast with TypeError).
+        - Whole-block data payloads and control payloads receive default `version` and UTC `Z`
+          `timestamp`; scoped `config/<subFolder>/<subSetKey>` data payloads remain bare
+          value-only entry fragments without `version` or `timestamp`.
         """
+        if plane not in VALID_PLANES:
+            raise ValueError(f"Invalid UUFI plane {plane!r}; expected 'data' or 'control'")
         if not isinstance(inner_payload, dict):
-            raise TypeError("UUFI payload must be a dict")
+            raise TypeError("UUFI content must be a dict")
+        self._validate_sub_folder(sub_folder)
         sub_set_key = self._validate_sub_set_key(
             sub_set_key, sub_folder=sub_folder, sub_type=sub_type
         )
-        config_version = self._validate_config_version(config_version)
+        update_from = self._validate_update_from(update_from)
 
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         tx_id = transaction_id or f"UUFI:{uuid.uuid4().hex[:12]}"
 
-        payload: Dict[str, Any] = dict(inner_payload)
-        is_value_only_subset = bool(sub_set_key and sub_type == "config" and "control" not in payload)
+        content: Dict[str, Any] = dict(inner_payload)
+        is_value_only_subset = bool(plane == "data" and sub_set_key and sub_type == "config")
         if not is_value_only_subset:
-            if "version" not in payload:
-                payload["version"] = DEFAULT_UDMI_VERSION
-            if "timestamp" not in payload:
-                payload["timestamp"] = now_iso
+            if "version" not in content:
+                content["version"] = DEFAULT_UDMI_VERSION
+            if "timestamp" not in content:
+                content["timestamp"] = now_iso
 
         envelope: Dict[str, Any] = {
+            "plane": plane,
             "subType": sub_type,
             "subFolder": sub_folder,
-            "projectId": self.project_id,
             "transactionId": tx_id,
             "publishTime": now_iso,
             "source": self.client_id,
             "principal": self.principal,
-            "payload": payload,
+            "content": content,
         }
+        if self.project_id:
+            envelope["projectId"] = self.project_id
         if registry_id:
             envelope["deviceRegistryId"] = registry_id
         if device_id:
             envelope["deviceId"] = device_id
         if sub_set_key:
             envelope["subSetKey"] = sub_set_key
-        if is_value_only_subset:
-            envelope["schemaVersion"] = DEFAULT_UDMI_VERSION
-        if config_version is not None:
-            envelope["configVersion"] = config_version
+        if update_from is not None:
+            envelope["updateFrom"] = update_from
 
         return envelope
 
@@ -387,6 +485,27 @@ class UUFIProvider:
             self.is_connected = False
             return False
 
+    def _configure_mqtt_tls(self, client: Any) -> None:
+        """Configures strict TLS certificate verification against ca.crt or system CAs."""
+        ca_cert = find_ca_file(self.site_model)
+        cert_pair = find_cert_file(self.site_model)
+        has_ca = bool(ca_cert and os.path.exists(ca_cert))
+        needs_tls = self.use_tls or self.port == 8883 or has_ca
+        if not needs_tls:
+            return
+        if has_ca:
+            if cert_pair:
+                client.tls_set(
+                    ca_certs=ca_cert,
+                    certfile=cert_pair[0],
+                    keyfile=cert_pair[1],
+                    cert_reqs=ssl.CERT_REQUIRED,
+                )
+            else:
+                client.tls_set(ca_certs=ca_cert, cert_reqs=ssl.CERT_REQUIRED)
+        else:
+            client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
+
     def _connect_mqtt(self) -> bool:
         if self.is_connected and self._mqtt_client:
             return True
@@ -408,31 +527,10 @@ class UUFIProvider:
 
         try:
             client = mqtt.Client(client_id=self.client_id)
-            user = os.environ.get("MQTT_USER", "rocket")
-            pwd = os.environ.get("MQTT_PASS", "monkey")
-            if user:
-                client.username_pw_set(user, pwd)
+            if self.mqtt_username:
+                client.username_pw_set(self.mqtt_username, self.mqtt_password)
 
-            ca_cert = find_ca_file(self.site_model)
-            cert_pair = find_cert_file(self.site_model)
-            if ca_cert and os.path.exists(ca_cert):
-                import ssl
-
-                if cert_pair:
-                    client.tls_set(
-                        ca_certs=ca_cert,
-                        certfile=cert_pair[0],
-                        keyfile=cert_pair[1],
-                        cert_reqs=ssl.CERT_NONE,
-                    )
-                else:
-                    client.tls_set(ca_certs=ca_cert, cert_reqs=ssl.CERT_NONE)
-                client.tls_insecure_set(True)
-            elif self.port == 8883 or str(os.environ.get("MQTT_PORT")) == "8883":
-                import ssl
-
-                client.tls_set(cert_reqs=ssl.CERT_NONE)
-                client.tls_insecure_set(True)
+            self._configure_mqtt_tls(client)
 
             def _on_connect(c, userdata, flags, rc):
                 if rc == 0:
@@ -508,7 +606,9 @@ class UUFIProvider:
                 "principal": self.principal,
                 "handshake_status": self.handshake_status,
                 "active_registry": self.active_registry,
-                "negotiated_functions_ver": self.negotiated_functions_ver,
+                "uufi_version": self.uufi_version,
+                "functions_min": self.functions_min,
+                "functions_max": self.functions_max,
                 "buffered_events_count": len(self._event_buffer),
             }
 
@@ -532,12 +632,14 @@ class UUFIProvider:
             "principal": self.principal,
             "handshake_status": self.handshake_status,
             "active_registry": self.active_registry,
-            "negotiated_functions_ver": self.negotiated_functions_ver,
+            "uufi_version": self.uufi_version,
+            "functions_min": self.functions_min,
+            "functions_max": self.functions_max,
             "buffered_events_count": len(self._event_buffer),
         }
 
     # --------------------------------------------------------------------------
-    # Inbound Message Ingress & Correlation (uufi.md §2.2, §3.5, §4)
+    # Inbound Message Ingress & Correlation
     # --------------------------------------------------------------------------
 
     def _handle_inbound_pubsub(self, attributes: Dict[str, str], payload_bytes: bytes) -> None:
@@ -545,32 +647,31 @@ class UUFIProvider:
         msg_principal = attributes.get("principal")
         if msg_principal and msg_principal != self.principal:
             return
+        if attributes.get("plane") not in VALID_PLANES:
+            return
 
         try:
             raw_text = payload_bytes.decode("utf-8").strip() if payload_bytes else ""
-            inner_payload: Any = json.loads(raw_text) if raw_text else None
+            inner_content: Any = json.loads(raw_text) if raw_text else None
         except Exception:
             return
 
         envelope: Dict[str, Any] = dict(attributes)
-        envelope["payload"] = inner_payload
-
-        sub_type = envelope.get("subType") or "unknown"
-        sub_folder = envelope.get("subFolder") or "unknown"
-        reg_id = envelope.get("deviceRegistryId")
-        dev_id = envelope.get("deviceId")
-        sub_set_key = envelope.get("subSetKey")
+        sub_type = envelope.get("subType")
+        sub_folder = envelope.get("subFolder")
+        if not sub_type or not sub_folder:
+            return
         topic = self._format_topic_unchecked(
             sub_type,
             sub_folder,
-            registry_id=reg_id,
-            device_id=dev_id,
-            sub_set_key=sub_set_key,
+            registry_id=envelope.get("deviceRegistryId"),
+            device_id=envelope.get("deviceId"),
+            sub_set_key=envelope.get("subSetKey"),
         )
-        self._process_inbound_message(topic, envelope, inner_payload)
+        self._process_inbound_message(topic, envelope, inner_content)
 
     def _handle_inbound_raw(self, topic: str, payload_bytes: bytes) -> None:
-        """Processes raw MQTT topic and bytes, notifying pending waiters and buffering events."""
+        """Processes raw MQTT topic and bytes, notifying pending waiters and buffering broadcasts."""
         try:
             raw_text = payload_bytes.decode("utf-8")
             data = json.loads(raw_text) if raw_text.strip() else None
@@ -579,68 +680,66 @@ class UUFIProvider:
 
         if not isinstance(data, dict):
             return
-        envelope = data
-        msg_principal = envelope.get("principal")
+        msg_principal = data.get("principal")
         if msg_principal and msg_principal != self.principal:
             return
-        if "payload" not in envelope:
+        if data.get("plane") not in VALID_PLANES:
             return
-        inner_payload = envelope["payload"]
+        if "content" not in data or "payload" in data:
+            return
+        inner_content = data["content"]
 
-        sub_type = envelope.get("subType")
-        sub_folder = envelope.get("subFolder")
+        sub_type = data.get("subType")
+        sub_folder = data.get("subFolder")
         if not sub_type or not sub_folder:
             return
 
-        self._process_inbound_message(topic, envelope, inner_payload)
+        self._process_inbound_message(topic, data, inner_content)
 
     def _process_inbound_message(
         self,
         topic: str,
         envelope: Dict[str, Any],
-        inner_payload: Any,
+        inner_content: Any,
     ) -> None:
-        if not isinstance(inner_payload, dict):
+        if not isinstance(inner_content, dict):
             return
 
+        plane = envelope.get("plane")
         sub_type = envelope.get("subType")
         sub_folder = envelope.get("subFolder")
         sub_set_key = envelope.get("subSetKey")
         reg_id = envelope.get("deviceRegistryId")
         dev_id = envelope.get("deviceId")
         tx_id = envelope.get("transactionId")
+        update_from = envelope.get("updateFrom")
         source = envelope.get("source")
         msg_principal = envelope.get("principal")
 
-        # 1. Check pending response waiters (correlated via transactionId, channel, and identity)
-        with self._lock:
-            reply_tx = None
-            reply_block = inner_payload.get("reply", {})
-            if isinstance(reply_block, dict):
-                reply_tx = reply_block.get("transaction_id")
+        # Never buffer or correlate self-echoes published by this client.
+        if source == self.client_id:
+            return
 
-            target_tx = tx_id or reply_tx
-            if target_tx and target_tx in self._pending_responses:
-                slot = self._pending_responses[target_tx]
+        with self._lock:
+            correlated = False
+            if tx_id and tx_id in self._pending_responses:
+                slot = self._pending_responses[tx_id]
                 expected_type = slot.get("expected_sub_type")
                 expected_folder = slot.get("expected_sub_folder")
-                expected_subset = slot.get("expected_sub_set_key")
-                expected_reg = slot.get("expected_registry_id")
-                expected_dev = slot.get("expected_device_id")
                 subset_matches = (
                     True
                     if "expected_sub_set_key" not in slot
-                    else expected_subset == sub_set_key
+                    else slot.get("expected_sub_set_key") == sub_set_key
                 )
                 reg_matches = (
                     True
                     if "expected_registry_id" not in slot
-                    else expected_reg == reg_id
+                    else slot.get("expected_registry_id") == reg_id
                 )
                 dev_matches = (
                     True
                     if "expected_device_id" not in slot
-                    else expected_dev == dev_id
+                    else slot.get("expected_device_id") == dev_id
                 )
                 principal_matches = (
                     not slot.get("require_principal_match")
@@ -657,8 +756,9 @@ class UUFIProvider:
                 if channel_matches and (
                     not slot.get("require_system_source") or self._is_system_source(source)
                 ):
-                    if "control" in inner_payload:
-                        control_block = inner_payload.get("control")
+                    correlated = True
+                    if plane == "control":
+                        control_block = inner_content.get("control")
                         result_val = (
                             control_block.get("result")
                             if isinstance(control_block, dict)
@@ -670,27 +770,35 @@ class UUFIProvider:
                             else None
                         )
                         if result_val is None:
-                            slot.setdefault("progress", []).append(inner_payload)
+                            slot.setdefault("progress", []).append(inner_content)
                         elif isinstance(result_val, str) and result_val in VALID_CONTROL_RESULTS:
-                            if result_val == "error":
-                                slot["error"] = status if isinstance(status, dict) else {}
+                            if result_val in ("error", "conflict"):
+                                slot["control_error"] = {
+                                    "result": result_val,
+                                    "status": status if isinstance(status, dict) else {},
+                                    "update_from": update_from,
+                                }
                             slot["response"] = {
                                 "envelope": envelope,
-                                "payload": inner_payload,
+                                "content": inner_content,
                                 "topic": topic,
                             }
                             event_obj = slot.get("event")
                             if event_obj:
                                 event_obj.set()
                         else:
-                            slot["error"] = {
-                                "level": 500,
-                                "category": "validation.device.schema",
-                                "message": f"Unexpected control.result: {result_val!r}",
+                            slot["control_error"] = {
+                                "result": "error",
+                                "status": {
+                                    "level": 500,
+                                    "category": "validation.device.schema",
+                                    "message": f"Unexpected control.result: {result_val!r}",
+                                },
+                                "update_from": update_from,
                             }
                             slot["response"] = {
                                 "envelope": envelope,
-                                "payload": inner_payload,
+                                "content": inner_content,
                                 "topic": topic,
                             }
                             event_obj = slot.get("event")
@@ -699,78 +807,82 @@ class UUFIProvider:
                     else:
                         slot["response"] = {
                             "envelope": envelope,
-                            "payload": inner_payload,
+                            "content": inner_content,
                             "topic": topic,
                         }
                         event_obj = slot.get("event")
                         if event_obj:
                             event_obj.set()
 
-            # 2. Buffer message in thread-safe event ring buffer
+            if correlated:
+                return
+
             self._event_counter += 1
-            event_id = self._event_counter
             event_record = {
-                "id": event_id,
+                "id": self._event_counter,
                 "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "topic": topic,
-                "subType": sub_type or "unknown",
-                "subFolder": sub_folder or "unknown",
-                "subSetKey": sub_set_key,
-                "deviceRegistryId": reg_id,
-                "deviceId": dev_id,
-                "transactionId": tx_id,
+                "plane": plane,
+                "sub_type": sub_type,
+                "sub_folder": sub_folder,
+                "sub_set_key": sub_set_key,
+                "registry_id": reg_id,
+                "device_id": dev_id,
+                "transaction_id": tx_id,
+                "update_from": update_from,
                 "source": source,
-                "principal": envelope.get("principal"),
+                "principal": msg_principal,
                 "envelope": envelope,
-                "payload": inner_payload,
+                "content": inner_content,
             }
             self._event_buffer.append(event_record)
             self._event_condition.notify_all()
 
     def inject_inbound_message(self, topic: str, data: Dict[str, Any]) -> None:
-        """In-process MQTT injection for testing without live MQTT broker."""
+        """In-process MQTT injection for testing without a live broker."""
         raw_bytes = json.dumps(data).encode("utf-8")
         self._handle_inbound_raw(topic, raw_bytes)
 
-    def inject_inbound_pubsub_message(self, attributes: Dict[str, str], payload: Any) -> None:
+    def inject_inbound_pubsub_message(self, attributes: Dict[str, str], content: Any) -> None:
         """In-process PubSub injection for testing without live GCP PubSub."""
-        raw_bytes = json.dumps(payload).encode("utf-8")
+        raw_bytes = json.dumps(content).encode("utf-8")
         self._handle_inbound_pubsub(attributes, raw_bytes)
 
     @staticmethod
-    def _raise_control_error(operation: str, status: Dict[str, Any]) -> None:
+    def _raise_control_error(operation: str, err_info: Dict[str, Any]) -> None:
+        result = err_info.get("result", "error")
+        status = err_info.get("status") or {}
         raw_level = status.get("level")
-        level = 500 if raw_level is None else raw_level
+        default_level = 400 if result == "conflict" else 500
+        level = default_level if raw_level is None else int(raw_level)
         category = status.get("category", "unknown")
-        message = status.get("message", "UUFI control error")
+        message = status.get("message", f"UUFI control {result}")
         detail = status.get("detail")
-        suffix = f" ({detail})" if detail else ""
-        raise RuntimeError(f"UUFI {operation} failed [{category}, level={level}]: {message}{suffix}")
+        update_from = err_info.get("update_from")
+        raise UUFIControlError(
+            operation=operation,
+            result=result,
+            category=category,
+            level=level,
+            message=message,
+            detail=detail,
+            update_from=update_from,
+        )
 
     # --------------------------------------------------------------------------
-    # Layer 1 Handshake Protocol (uufi.md §3)
+    # Single-Channel Session / Liveness Query (/uufi/c/config/udmi)
     # --------------------------------------------------------------------------
 
-    def handshake(
-        self,
-        functions_ver: int = 9,
-        timeout_sec: float = 10.0,
-    ) -> Dict[str, Any]:
-        """Executes Layer 1 service handshake against /uufi/c/state/udmi and verifies reply."""
-        tx_id = f"UUFI:hs:{uuid.uuid4().hex[:8]}"
-        req_topic = self.get_topic("state", "udmi")
-        resp_topic = self.get_topic("config", "udmi")
-
-        setup_payload = {
-            "functions_ver": functions_ver,
-            "transaction_id": tx_id,
-            "msg_source": self.client_id,
-        }
+    def handshake(self, timeout_sec: float = 10.0) -> Dict[str, Any]:
+        """Executes single-channel UUFI session/liveness query on /uufi/c/config/udmi."""
+        tx_id = f"UUFI:sess:{uuid.uuid4().hex[:8]}"
+        topic = self.get_topic("config", "udmi")
         envelope = self.create_envelope(
-            sub_type="state",
+            sub_type="config",
             sub_folder="udmi",
             transaction_id=tx_id,
-            inner_payload={"setup": setup_payload},
+            inner_payload={"control": {"action": "query"}},
+            plane="control",
         )
 
         response_event = threading.Event()
@@ -780,57 +892,69 @@ class UUFIProvider:
                 "response": None,
                 "require_system_source": True,
                 "require_principal_match": True,
+                "expected_registry_id": None,
+                "expected_device_id": None,
                 "expected_sub_type": "config",
                 "expected_sub_folder": "udmi",
+                "expected_sub_set_key": None,
                 "progress": [],
             }
 
         start_time = time.time()
         last_publish = 0.0
-
         try:
             while time.time() - start_time < timeout_sec:
                 if time.time() - last_publish >= 5.0:
-                    self._publish_raw(req_topic, envelope)
+                    self._publish_raw(topic, envelope)
                     last_publish = time.time()
-
                 if response_event.wait(timeout=0.5):
                     break
 
             with self._lock:
                 slot = self._pending_responses.pop(tx_id, None)
-                if slot and slot.get("error") is not None:
-                    self._raise_control_error("handshake", slot["error"])
+                if slot and slot.get("control_error") is not None:
+                    self._raise_control_error("session query", slot["control_error"])
                 if slot and slot.get("response"):
-                    resp_data = slot["response"]
-                    payload = resp_data.get("payload", {})
-                    setup_block = payload.get("setup", {}) if isinstance(payload, dict) else {}
-                    if isinstance(setup_block, dict):
-                        discovered_reg = setup_block.get("deviceRegistryId")
-                        if discovered_reg:
-                            self.active_registry = discovered_reg
-                        negotiated_ver = setup_block.get("functions_ver", functions_ver)
-                        self.negotiated_functions_ver = int(negotiated_ver)
-
+                    resp_content = slot["response"]["content"]
+                    uufi_version = resp_content.get("uufi_version")
+                    functions_min = resp_content.get("functions_min")
+                    functions_max = resp_content.get("functions_max")
+                    if (
+                        not isinstance(uufi_version, str)
+                        or not uufi_version
+                        or not isinstance(functions_min, int)
+                        or isinstance(functions_min, bool)
+                        or not isinstance(functions_max, int)
+                        or isinstance(functions_max, bool)
+                        or functions_min < 1
+                        or functions_max < functions_min
+                    ):
+                        raise RuntimeError(
+                            f"Invalid UUFI session reply payload: {resp_content!r}"
+                        )
+                    self.uufi_version = uufi_version
+                    self.functions_min = functions_min
+                    self.functions_max = functions_max
                     self.handshake_status = "ACTIVE"
                     return {
                         "status": "ACTIVE",
-                        "deviceRegistryId": self.active_registry,
-                        "functions_ver": self.negotiated_functions_ver,
-                        "transactionId": tx_id,
-                        "reply_topic": resp_topic,
+                        "uufi_version": uufi_version,
+                        "functions_min": functions_min,
+                        "functions_max": functions_max,
+                        "transaction_id": tx_id,
+                        "reply_topic": topic,
                     }
-
         finally:
             with self._lock:
                 self._pending_responses.pop(tx_id, None)
 
         raise TimeoutError(
-            f"UUFI Handshake timed out after {timeout_sec}s awaiting reply on {resp_topic} for {tx_id}"
+            f"UUFI session query timed out after {timeout_sec}s awaiting reply on {topic} "
+            f"for {tx_id}"
         )
 
     # --------------------------------------------------------------------------
-    # Device Configuration Mutation (uufi.md §2.2, §4, §6, §8)
+    # Scoped Full-Replacement Configuration Mutations
     # --------------------------------------------------------------------------
 
     def publish_config(
@@ -839,19 +963,21 @@ class UUFIProvider:
         device_id: str,
         sub_folder: str,
         payload: Dict[str, Any],
-        wait_for_ack: bool = False,
+        wait_for_ack: bool = True,
         timeout_sec: float = 15.0,
         sub_set_key: Optional[str] = None,
-        config_version: Optional[str] = None,
+        update_from: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Publishes a whole-block or subSetKey configuration update and optionally waits for Ack."""
+        """Publishes a scoped full-replacement config update (full, sub-block, or subSetKey)."""
         if not isinstance(payload, dict):
-            raise TypeError("UUFI config payload must be a dict")
+            raise TypeError("UUFI config content must be a dict")
         if "control" in payload:
             raise ValueError(
                 "Control payloads are not permitted in publish_config; "
                 "use query_config or delete_config"
             )
+        if sub_folder not in CONFIG_QUERY_FOLDERS:
+            raise ValueError(f"Unsupported config write sub_folder: {sub_folder!r}")
         topic = self.get_topic(
             "config",
             sub_folder,
@@ -866,7 +992,8 @@ class UUFIProvider:
             device_id=device_id,
             inner_payload=payload,
             sub_set_key=sub_set_key,
-            config_version=config_version,
+            update_from=update_from,
+            plane="data",
         )
         tx_id = envelope["transactionId"]
 
@@ -875,8 +1002,8 @@ class UUFIProvider:
             result: Dict[str, Any] = {
                 "status": "DISPATCHED",
                 "topic": topic,
-                "transactionId": tx_id,
-                "publishTime": envelope["publishTime"],
+                "transaction_id": tx_id,
+                "publish_time": envelope["publishTime"],
                 "registry_id": registry_id,
                 "device_id": device_id,
                 "sub_folder": sub_folder,
@@ -900,45 +1027,38 @@ class UUFIProvider:
                 "progress": [],
             }
 
+        channel_label = (
+            f"config/{sub_folder}/{sub_set_key}" if sub_set_key else f"config/{sub_folder}"
+        )
         try:
             self._publish_raw(topic, envelope)
             if response_event.wait(timeout=timeout_sec):
                 with self._lock:
                     slot = self._pending_responses.pop(tx_id, None)
-                    if slot and slot.get("error") is not None:
-                        channel_label = (
-                            f"config/{sub_folder}/{sub_set_key}"
-                            if sub_set_key
-                            else f"config/{sub_folder}"
-                        )
-                        self._raise_control_error(channel_label, slot["error"])
+                    if slot and slot.get("control_error") is not None:
+                        self._raise_control_error(channel_label, slot["control_error"])
                     if slot and slot.get("response"):
                         resp_env = slot["response"].get("envelope") or {}
                         ack_result: Dict[str, Any] = {
                             "status": "ACKNOWLEDGED",
                             "topic": topic,
-                            "transactionId": tx_id,
-                            "publishTime": envelope["publishTime"],
+                            "transaction_id": tx_id,
+                            "publish_time": envelope["publishTime"],
                             "registry_id": registry_id,
                             "device_id": device_id,
                             "sub_folder": sub_folder,
-                            "ack": slot["response"]["payload"],
+                            "ack": slot["response"]["content"],
                             "progress": list(slot.get("progress", [])),
                         }
                         if sub_set_key is not None:
                             ack_result["sub_set_key"] = sub_set_key
-                        if resp_env.get("configVersion") is not None:
-                            ack_result["configVersion"] = resp_env["configVersion"]
-                        if resp_env.get("schemaVersion") is not None:
-                            ack_result["schemaVersion"] = resp_env["schemaVersion"]
+                        if resp_env.get("updateFrom") is not None:
+                            ack_result["update_from"] = resp_env["updateFrom"]
                         return ack_result
         finally:
             with self._lock:
                 self._pending_responses.pop(tx_id, None)
 
-        channel_label = (
-            f"config/{sub_folder}/{sub_set_key}" if sub_set_key else f"config/{sub_folder}"
-        )
         raise TimeoutError(
             f"Config ack timed out after {timeout_sec}s for {registry_id}/{device_id} "
             f"{channel_label} ({tx_id})"
@@ -949,14 +1069,17 @@ class UUFIProvider:
         registry_id: str,
         device_id: str,
         sub_folder: str,
-        sub_set_key: str,
+        sub_set_key: Optional[str] = None,
         wait_for_ack: bool = True,
         timeout_sec: float = 15.0,
-        config_version: Optional[str] = None,
+        update_from: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Deletes a single subSetKey config entry via UufiControl action='delete'."""
-        if not sub_set_key:
-            raise ValueError("sub_set_key is required for delete_config")
+        """Deletes a scoped subSetKey entry or an entire config sub-block via action='delete'."""
+        if sub_set_key is None:
+            if sub_folder not in CONFIG_SUBBLOCK_FOLDERS:
+                raise ValueError(
+                    f"Whole-block config delete is not supported for sub_folder={sub_folder!r}"
+                )
         topic = self.get_topic(
             "config",
             sub_folder,
@@ -971,22 +1094,25 @@ class UUFIProvider:
             device_id=device_id,
             inner_payload={"control": {"action": "delete"}},
             sub_set_key=sub_set_key,
-            config_version=config_version,
+            update_from=update_from,
+            plane="control",
         )
         tx_id = envelope["transactionId"]
 
         if not wait_for_ack:
             self._publish_raw(topic, envelope)
-            return {
+            dispatched: Dict[str, Any] = {
                 "status": "DISPATCHED",
                 "topic": topic,
-                "transactionId": tx_id,
-                "publishTime": envelope["publishTime"],
+                "transaction_id": tx_id,
+                "publish_time": envelope["publishTime"],
                 "registry_id": registry_id,
                 "device_id": device_id,
                 "sub_folder": sub_folder,
-                "sub_set_key": sub_set_key,
             }
+            if sub_set_key is not None:
+                dispatched["sub_set_key"] = sub_set_key
+            return dispatched
 
         response_event = threading.Event()
         with self._lock:
@@ -1003,20 +1129,22 @@ class UUFIProvider:
                 "progress": [],
             }
 
-        channel_label = f"config/{sub_folder}/{sub_set_key}"
+        channel_label = (
+            f"config/{sub_folder}/{sub_set_key}" if sub_set_key else f"config/{sub_folder}"
+        )
         try:
             self._publish_raw(topic, envelope)
             if response_event.wait(timeout=timeout_sec):
                 with self._lock:
                     slot = self._pending_responses.pop(tx_id, None)
-                    if slot and slot.get("error") is not None:
-                        self._raise_control_error(f"{channel_label} delete", slot["error"])
+                    if slot and slot.get("control_error") is not None:
+                        self._raise_control_error(f"{channel_label} delete", slot["control_error"])
                     if slot and slot.get("response"):
-                        resp_payload = slot["response"]["payload"]
+                        resp_content = slot["response"]["content"]
                         resp_env = slot["response"].get("envelope") or {}
                         control_block = (
-                            resp_payload.get("control")
-                            if isinstance(resp_payload, dict)
+                            resp_content.get("control")
+                            if isinstance(resp_content, dict)
                             else None
                         )
                         result_val = (
@@ -1026,22 +1154,24 @@ class UUFIProvider:
                         )
                         if result_val not in ("deleted", "missing"):
                             raise RuntimeError(
-                                f"Unexpected delete_config result for {channel_label}: {result_val!r}"
+                                f"Unexpected delete_config result for {channel_label}: "
+                                f"{result_val!r}"
                             )
                         del_result: Dict[str, Any] = {
                             "status": "ACKNOWLEDGED",
                             "result": result_val,
                             "topic": topic,
-                            "transactionId": tx_id,
-                            "publishTime": envelope["publishTime"],
+                            "transaction_id": tx_id,
+                            "publish_time": envelope["publishTime"],
                             "registry_id": registry_id,
                             "device_id": device_id,
                             "sub_folder": sub_folder,
-                            "sub_set_key": sub_set_key,
                             "progress": list(slot.get("progress", [])),
                         }
-                        if resp_env.get("configVersion") is not None:
-                            del_result["configVersion"] = resp_env["configVersion"]
+                        if sub_set_key is not None:
+                            del_result["sub_set_key"] = sub_set_key
+                        if resp_env.get("updateFrom") is not None:
+                            del_result["update_from"] = resp_env["updateFrom"]
                         return del_result
         finally:
             with self._lock:
@@ -1053,7 +1183,7 @@ class UUFIProvider:
         )
 
     # --------------------------------------------------------------------------
-    # Single-Channel Queries (uufi.md §1, §4, §5)
+    # Single-Channel Queries
     # --------------------------------------------------------------------------
 
     def _execute_query(
@@ -1082,6 +1212,7 @@ class UUFIProvider:
             transaction_id=tx_id,
             inner_payload={"control": {"action": "query"}},
             sub_set_key=sub_set_key,
+            plane="control",
         )
 
         response_event = threading.Event()
@@ -1109,36 +1240,41 @@ class UUFIProvider:
             if response_event.wait(timeout=timeout_sec):
                 with self._lock:
                     slot = self._pending_responses.pop(tx_id, None)
-                    if slot and slot.get("error") is not None:
-                        self._raise_control_error(f"{channel_label} query", slot["error"])
+                    if slot and slot.get("control_error") is not None:
+                        self._raise_control_error(f"{channel_label} query", slot["control_error"])
                     if slot and slot.get("response"):
-                        resp_payload = slot["response"]["payload"]
+                        resp_content = slot["response"]["content"]
                         resp_env = slot["response"].get("envelope") or {}
-                        if isinstance(resp_payload, dict) and "control" in resp_payload:
-                            control_block = resp_payload.get("control")
+                        if resp_env.get("plane") == "control":
+                            control_block = (
+                                resp_content.get("control")
+                                if isinstance(resp_content, dict)
+                                else None
+                            )
                             result_val = (
                                 control_block.get("result")
                                 if isinstance(control_block, dict)
                                 else None
                             )
                             if result_val == "missing":
-                                return {"found": False, "data": None}
+                                missing_res: Dict[str, Any] = {"found": False, "data": None}
+                                if resp_env.get("updateFrom") is not None:
+                                    missing_res["update_from"] = resp_env["updateFrom"]
+                                return missing_res
                             raise RuntimeError(
-                                f"Unexpected control reply for {channel_label} query: {result_val!r}"
+                                f"Unexpected control reply for {channel_label} query: "
+                                f"{result_val!r}"
                             )
-                        query_result: Dict[str, Any] = {"found": True, "data": resp_payload}
-                        if resp_env.get("configVersion") is not None:
-                            query_result["configVersion"] = resp_env["configVersion"]
-                        if resp_env.get("schemaVersion") is not None:
-                            query_result["schemaVersion"] = resp_env["schemaVersion"]
+                        query_result: Dict[str, Any] = {"found": True, "data": resp_content}
+                        if resp_env.get("updateFrom") is not None:
+                            query_result["update_from"] = resp_env["updateFrom"]
                         return query_result
         finally:
             with self._lock:
                 self._pending_responses.pop(tx_id, None)
 
         raise TimeoutError(
-            f"{channel_label} query timed out after {timeout_sec}s "
-            f"for device {device_id}"
+            f"{channel_label} query timed out after {timeout_sec}s for device {device_id}"
         )
 
     def query_config(
@@ -1149,7 +1285,9 @@ class UUFIProvider:
         sub_set_key: Optional[str] = None,
         timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
-        """Queries device config via UufiControl action='query' on config/<subFolder>[/<subSetKey>]."""
+        """Queries device config via action='query' on config/<subFolder>[/<subSetKey>]."""
+        if sub_folder not in CONFIG_QUERY_FOLDERS:
+            raise ValueError(f"Unsupported config query sub_folder: {sub_folder!r}")
         return self._execute_query(
             sub_type="config",
             sub_folder=sub_folder,
@@ -1166,7 +1304,7 @@ class UUFIProvider:
         device_id: str,
         timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
-        """Queries device system model via UufiControl action='query' on model/system."""
+        """Queries device system model via action='query' on model/system."""
         return self._execute_query(
             sub_type="model",
             sub_folder="system",
@@ -1182,7 +1320,7 @@ class UUFIProvider:
         device_id: str,
         timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
-        """Queries device cloud model via UufiControl action='query' on model/cloud."""
+        """Queries device cloud model via action='query' on model/cloud."""
         return self._execute_query(
             sub_type="model",
             sub_folder="cloud",
@@ -1197,11 +1335,12 @@ class UUFIProvider:
         registry_id: str,
         device_id: str,
         sub_folder: str,
+        sub_set_key: Optional[str] = None,
         timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
-        """Queries cached device state via UufiControl action='query' on state/<subFolder>."""
-        if not sub_folder:
-            raise ValueError("sub_folder is required for query_state")
+        """Queries cached device state via action='query' on state/<subFolder>[/<subSetKey>]."""
+        if sub_folder not in STATE_QUERY_FOLDERS:
+            raise ValueError(f"Unsupported state query sub_folder: {sub_folder!r}")
         return self._execute_query(
             sub_type="state",
             sub_folder=sub_folder,
@@ -1209,10 +1348,11 @@ class UUFIProvider:
             device_id=device_id,
             tx_prefix="state",
             timeout_sec=timeout_sec,
+            sub_set_key=sub_set_key,
         )
 
     # --------------------------------------------------------------------------
-    # Event Stream Polling (uufi.md §2.2, §6)
+    # Event Stream Polling
     # --------------------------------------------------------------------------
 
     def poll_events(
@@ -1225,7 +1365,7 @@ class UUFIProvider:
         device_id: Optional[str] = None,
         sub_set_keys: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Retrieves inbound messages from the event ring buffer since cursor, optionally waiting."""
+        """Retrieves uncorrelated inbound messages from the ring buffer since cursor."""
         type_filter = set(sub_types) if sub_types else None
         folder_filter = set(sub_folders) if sub_folders else None
         subset_filter = set(sub_set_keys) if sub_set_keys else None
@@ -1239,15 +1379,15 @@ class UUFIProvider:
                     continue
                 max_id = max(max_id, item_id)
 
-                if type_filter and item.get("subType") not in type_filter:
+                if type_filter and item.get("sub_type") not in type_filter:
                     continue
-                if folder_filter and item.get("subFolder") not in folder_filter:
+                if folder_filter and item.get("sub_folder") not in folder_filter:
                     continue
-                if subset_filter and item.get("subSetKey") not in subset_filter:
+                if subset_filter and item.get("sub_set_key") not in subset_filter:
                     continue
-                if registry_id and item.get("deviceRegistryId") != registry_id:
+                if registry_id and item.get("registry_id") != registry_id:
                     continue
-                if device_id and item.get("deviceId") != device_id:
+                if device_id and item.get("device_id") != device_id:
                     continue
 
                 matched.append(item)
@@ -1256,10 +1396,7 @@ class UUFIProvider:
         with self._lock:
             events, next_cursor = _gather_matching()
             if events or timeout_sec <= 0:
-                return {
-                    "cursor": next_cursor,
-                    "events": events,
-                }
+                return {"cursor": next_cursor, "events": events}
 
             deadline = time.time() + timeout_sec
             while not events and time.time() < deadline:
@@ -1267,17 +1404,14 @@ class UUFIProvider:
                 self._event_condition.wait(timeout=remaining)
                 events, next_cursor = _gather_matching()
 
-            return {
-                "cursor": next_cursor,
-                "events": events,
-            }
+            return {"cursor": next_cursor, "events": events}
 
     # --------------------------------------------------------------------------
     # Publication Mechanics
     # --------------------------------------------------------------------------
 
     def _publish_raw(self, topic: str, envelope: Dict[str, Any]) -> None:
-        """Publishes envelope via MQTT (JSON wrapper) or PubSub (attributes + unwrapped data)."""
+        """Publishes envelope via MQTT (`content` wrapper) or PubSub (attributes + JSON data)."""
         record: Dict[str, Any] = {
             "topic": topic,
             "envelope": envelope,
@@ -1286,9 +1420,9 @@ class UUFIProvider:
         }
         if self.transport == "pubsub":
             attributes = {
-                k: str(v) for k, v in envelope.items() if k != "payload" and v is not None
+                k: str(v) for k, v in envelope.items() if k != "content" and v is not None
             }
-            data_bytes = json.dumps(envelope.get("payload")).encode("utf-8")
+            data_bytes = json.dumps(envelope.get("content")).encode("utf-8")
             record["attributes"] = attributes
             record["data"] = data_bytes
 

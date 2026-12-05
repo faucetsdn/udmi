@@ -27,6 +27,7 @@ class Result(Enum):
 
     deleted = 'deleted'
     missing = 'missing'
+    conflict = 'conflict'
     error = 'error'
 
 

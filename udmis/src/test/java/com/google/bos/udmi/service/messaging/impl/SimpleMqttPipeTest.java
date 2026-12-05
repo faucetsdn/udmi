@@ -25,6 +25,7 @@ import udmi.schema.Basic;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
+import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 
@@ -163,10 +164,10 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
         "Proxy device config messages should be retained");
 
     Envelope uufiConfig = new Envelope();
+    uufiConfig.plane = Plane.DATA;
     uufiConfig.subType = SubType.CONFIG;
     uufiConfig.subFolder = SubFolder.POINTSET;
     Bundle uufiBundle = new Bundle(uufiConfig, Map.of());
-    uufiBundle.uufiChannel = true;
     assertFalse(SimpleMqttPipe.shouldRetainMessage(uufiBundle),
         "UUFI config messages must not be retained");
 
@@ -218,11 +219,15 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertFalse(SimpleMqttPipe.isUufiTopic("uufi/r/reg/d/dev/c/config/pointset"),
         "Topics without leading slash must not be classified as UUFI");
 
-    Map<String, String> literalNull = parseEnvelopeTopic("/uufi/r/null/d/null/c/null/null");
-    assertEquals("null", literalNull.get(REGISTRY_ID_PROPERTY_KEY));
-    assertEquals("null", literalNull.get(DEVICE_ID_KEY));
-    assertEquals("invalid", literalNull.get(SUBTYPE_PROPERTY_KEY));
-    assertEquals("invalid", literalNull.get(SUBFOLDER_PROPERTY_KEY));
+    // Unrecognized subType/subFolder segments fail fast instead of coercing to 'invalid'
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/null/d/null/c/null/null"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/bogus/pointset"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/config/bogus"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/r/reg/d/dev/c/invalid/pointset"));
 
     Envelope deviceEnv = new Envelope();
     deviceEnv.deviceRegistryId = "reg";
@@ -268,5 +273,26 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     registryEnv.subSetKey = "model";
     assertEquals("/uufi/r/reg/c/events/discovery/model",
         SimpleMqttPipe.makeUufiTopic("default", registryEnv));
+
+    // Session topic with no registry/device
+    Envelope sessionEnv = new Envelope();
+    sessionEnv.subType = SubType.CONFIG;
+    sessionEnv.subFolder = SubFolder.UDMI;
+    assertEquals("/uufi/c/config/udmi", SimpleMqttPipe.makeUufiTopic("default", sessionEnv));
+
+    // Fail fast when deviceId is set without deviceRegistryId or segments have wildcards/slashes
+    Envelope orphanDevice = new Envelope();
+    orphanDevice.deviceId = "AHU-1";
+    orphanDevice.subType = SubType.CONFIG;
+    orphanDevice.subFolder = SubFolder.POINTSET;
+    assertThrows(IllegalStateException.class,
+        () -> SimpleMqttPipe.makeUufiTopic("default", orphanDevice));
+
+    Envelope wildcardReg = new Envelope();
+    wildcardReg.deviceRegistryId = "reg+1";
+    wildcardReg.subType = SubType.CONFIG;
+    wildcardReg.subFolder = SubFolder.POINTSET;
+    assertThrows(IllegalStateException.class,
+        () -> SimpleMqttPipe.makeUufiTopic("default", wildcardReg));
   }
 }

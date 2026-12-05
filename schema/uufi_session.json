@@ -1,0 +1,42 @@
+{
+  "$udmi_version": "1.5.7",
+  "title": "Uufi Session",
+  "description": "UUFI session capability and liveness response returned on /uufi/c/config/udmi",
+  "$section": "Messages",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "required": [
+    "timestamp",
+    "version",
+    "uufi_version",
+    "functions_min",
+    "functions_max"
+  ],
+  "properties": {
+    "timestamp": {
+      "description": "RFC 3339 UTC timestamp the session response was generated",
+      "type": "string",
+      "format": "date-time"
+    },
+    "version": {
+      "description": "Version of the UDMI schema",
+      "type": "string"
+    },
+    "uufi_version": {
+      "description": "Deployed UUFI protocol/service version identifier",
+      "type": "string",
+      "minLength": 1
+    },
+    "functions_min": {
+      "description": "Minimum supported functional capability version",
+      "type": "integer",
+      "minimum": 1
+    },
+    "functions_max": {
+      "description": "Maximum supported functional capability version",
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

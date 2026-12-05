@@ -1,24 +1,22 @@
 """UUFI client, configuration dispatcher, and rollout manager for GUMMI.
 
 Integrates GUMMI's management plane with the external UUFI messaging fabric
-via the UUFI MCP Client, providing declarative configuration dispatch,
-rollout orchestration, and real-time SSE streaming without direct paho-mqtt
-broker dependencies.
+via the UUFI MCP Client, providing scoped configuration dispatch, deletion,
+queries, and real-time SSE streaming without direct broker dependencies.
 """
 
-from datetime import datetime, timezone
 import json
-import os
 import queue
-import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import uuid
 
 from mcp.uufi.client import UUFIClient
+
+
 class GummiUUFIClient:
-    """Manages UUFI messaging, configuration mutations, and live event distribution for GUMMI."""
+    """Manages UUFI messaging, scoped config mutations, and live event distribution for GUMMI."""
 
     def __init__(
         self,
@@ -38,7 +36,6 @@ class GummiUUFIClient:
         self.client_id = f"gummi_{uuid.uuid4().hex[:8]}"
         self.db = db
 
-        # Canonical UUFI MCP client interface (no opportunistic fallback heuristics)
         if self.mock_mode:
             self.uufi = None
         elif uufi_client is not None:
@@ -54,7 +51,6 @@ class GummiUUFIClient:
         self._lock = threading.RLock()
         self.cursor = 0
 
-        # Background polling worker thread
         self._thread: Optional[threading.Thread] = None
         self._running = False
 
@@ -93,7 +89,6 @@ class GummiUUFIClient:
         last_health_check = 0.0
         while self._running:
             try:
-                # Poll events from UUFI MCP server
                 res = self.uufi.poll_events(cursor=self.cursor, timeout_sec=0.5)
                 events = res.get("events", []) if isinstance(res, dict) else []
                 new_cursor = res.get("cursor", self.cursor) if isinstance(res, dict) else self.cursor
@@ -103,69 +98,81 @@ class GummiUUFIClient:
                     if ev_id > self.cursor:
                         self.cursor = ev_id
 
-                    sub_type = ev.get("subType")
-                    sub_folder = ev.get("subFolder")
-                    reg_id = ev.get("deviceRegistryId", "default")
-                    dev_id = ev.get("deviceId", "unknown")
-                    payload = ev.get("payload", {})
+                    plane = ev.get("plane")
+                    sub_type = ev.get("sub_type")
+                    sub_folder = ev.get("sub_folder")
+                    reg_id = ev.get("registry_id", "default")
+                    dev_id = ev.get("device_id", "unknown")
+                    content = ev.get("content", {})
 
-                    if isinstance(payload, dict) and "control" in payload:
-                        control_block = payload.get("control")
-                        if isinstance(control_block, dict):
-                            result_val = control_block.get("result")
-                            status = control_block.get("status")
-                            raw_level = status.get("level") if isinstance(status, dict) else None
-                            explicit_error_level = False
-                            if raw_level is not None:
-                                try:
-                                    explicit_error_level = int(raw_level) >= 500
-                                except (TypeError, ValueError):
-                                    explicit_error_level = False
-                            if result_val == "error" or explicit_error_level:
-                                self.broadcast_event("alert", {
+                    if plane == "control":
+                        control_block = (
+                            content.get("control") if isinstance(content, dict) else None
+                        )
+                        if (
+                            isinstance(control_block, dict)
+                            and control_block.get("result") == "error"
+                        ):
+                            self.broadcast_event(
+                                "alert",
+                                {
                                     "topic": ev.get("topic"),
-                                    "payload": payload,
+                                    "content": content,
                                     "timestamp": ev.get("timestamp"),
-                                })
-                    elif sub_type == "state":
-                        self.broadcast_event("device_state", {
-                            "registry_id": reg_id,
-                            "device_id": dev_id,
-                            "sub_folder": sub_folder,
-                            "timestamp": ev.get("timestamp"),
-                        })
-                    elif sub_folder in ("status", "validation"):
-                        self.broadcast_event("alert", {
-                            "topic": ev.get("topic"),
-                            "payload": payload,
-                            "timestamp": ev.get("timestamp"),
-                        })
+                                },
+                            )
+                    elif plane == "data" and sub_type == "state":
+                        self.broadcast_event(
+                            "device_state",
+                            {
+                                "registry_id": reg_id,
+                                "device_id": dev_id,
+                                "sub_folder": sub_folder,
+                                "timestamp": ev.get("timestamp"),
+                            },
+                        )
+                    elif plane == "data" and sub_folder == "validation":
+                        self.broadcast_event(
+                            "alert",
+                            {
+                                "topic": ev.get("topic"),
+                                "content": content,
+                                "timestamp": ev.get("timestamp"),
+                            },
+                        )
 
                 if new_cursor > self.cursor:
                     self.cursor = new_cursor
 
-                # Periodically broadcast system status and sync active rollouts
                 now = time.time()
                 if now - last_health_check >= 5.0:
                     last_health_check = now
                     try:
                         h = self.uufi.health()
-                        st = "CONNECTED" if h.get("status") in ("UP", "REACHABLE", "ACTIVE") else "DISCONNECTED"
+                        st = (
+                            "CONNECTED"
+                            if h.get("status") in ("UP", "REACHABLE", "ACTIVE")
+                            else "DISCONNECTED"
+                        )
                         self.broadcast_event("system_status", {"uufi": st, "broker": h.get("broker")})
                     except Exception:
                         self.broadcast_event("system_status", {"uufi": "DISCONNECTED"})
-                        
+
                     try:
                         if self.db:
                             rollouts = self.db.list_rollouts()
                             new_cache = []
                             for r in rollouts:
                                 if r.get("status") in ("RUNNING", "COMPLETED"):
-                                    # Find previous state in cache
-                                    prev = next((x for x in self._active_rollouts_cache if x["id"] == r["id"]), None)
-                                    if prev:
-                                        if prev.get("converged_devices") != r.get("converged_devices") or prev.get("status") != r.get("status"):
-                                            self.broadcast_event("rollout_progress", r)
+                                    prev = next(
+                                        (x for x in self._active_rollouts_cache if x["id"] == r["id"]),
+                                        None,
+                                    )
+                                    if prev and (
+                                        prev.get("converged_devices") != r.get("converged_devices")
+                                        or prev.get("status") != r.get("status")
+                                    ):
+                                        self.broadcast_event("rollout_progress", r)
                                     new_cache.append(r)
                             self._active_rollouts_cache = new_cache
                     except Exception:
@@ -178,7 +185,7 @@ class GummiUUFIClient:
                     time.sleep(0.1)
 
     # --------------------------------------------------------------------------
-    # Configuration Mutation
+    # Scoped Configuration CRUD
     # --------------------------------------------------------------------------
 
     def publish_config(
@@ -187,11 +194,12 @@ class GummiUUFIClient:
         device_id: str,
         sub_folder: str,
         payload: Dict[str, Any],
-        wait_for_ack: bool = False,
+        wait_for_ack: bool = True,
         timeout_sec: float = 15.0,
         sub_set_key: Optional[str] = None,
+        update_from: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Publishes configuration update via the UUFI MCP client."""
+        """Publishes a scoped full-replacement configuration update via the UUFI MCP client."""
         tx_id = str(uuid.uuid4())
         suffix = f"/{sub_set_key}" if sub_set_key else ""
         topic = f"/uufi/r/{registry_id}/d/{device_id}/c/config/{sub_folder}{suffix}"
@@ -218,18 +226,20 @@ class GummiUUFIClient:
         if not self.uufi:
             raise ConnectionError("UUFI client is not configured or unavailable")
 
-        kwargs: Dict[str, Any] = {}
-        if wait_for_ack:
-            kwargs["wait_for_ack"] = True
-            kwargs["timeout_sec"] = timeout_sec
+        kwargs: Dict[str, Any] = {
+            "wait_for_ack": wait_for_ack,
+            "timeout_sec": timeout_sec,
+        }
         if sub_set_key is not None:
             kwargs["sub_set_key"] = sub_set_key
+        if update_from is not None:
+            kwargs["update_from"] = update_from
         res = self.uufi.publish_config(registry_id, device_id, sub_folder, payload, **kwargs)
         if not isinstance(res, dict) or res.get("status") not in ("DISPATCHED", "ACKNOWLEDGED"):
             err_msg = res.get("error") if isinstance(res, dict) else "Unknown dispatch error"
             raise RuntimeError(f"Failed to dispatch config to UUFI bus: {err_msg}")
 
-        tx_id = res.get("transactionId") or res.get("transaction_id") or tx_id
+        tx_id = res.get("transaction_id") or tx_id
         topic = res.get("topic") or topic
 
         dispatched_event: Dict[str, Any] = {
@@ -251,15 +261,61 @@ class GummiUUFIClient:
         }
         if "ack" in res:
             result["ack"] = res["ack"]
+        if "update_from" in res:
+            result["update_from"] = res["update_from"]
         if "progress" in res:
             result["progress"] = res["progress"]
         return result
 
-    # --------------------------------------------------------------------------
-    # Managed Rollouts Convergence
-    # --------------------------------------------------------------------------
+    def delete_config(
+        self,
+        registry_id: str,
+        device_id: str,
+        sub_folder: str,
+        sub_set_key: Optional[str] = None,
+        wait_for_ack: bool = True,
+        timeout_sec: float = 15.0,
+        update_from: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Deletes a scoped subSetKey config entry or whole sub-block via the UUFI MCP client."""
+        if self.mock_mode:
+            tx_id = str(uuid.uuid4())
+            suffix = f"/{sub_set_key}" if sub_set_key else ""
+            return {
+                "status": "SIMULATED",
+                "transaction_id": tx_id,
+                "topic": f"/uufi/r/{registry_id}/d/{device_id}/c/config/{sub_folder}{suffix}",
+                "message": "Configuration deletion simulated in mock mode.",
+            }
+        if not self.uufi:
+            raise ConnectionError("UUFI client is not configured or unavailable")
+        kwargs: Dict[str, Any] = {
+            "wait_for_ack": wait_for_ack,
+            "timeout_sec": timeout_sec,
+        }
+        if sub_set_key is not None:
+            kwargs["sub_set_key"] = sub_set_key
+        if update_from is not None:
+            kwargs["update_from"] = update_from
+        return self.uufi.delete_config(registry_id, device_id, sub_folder, **kwargs)
 
-
+    def query_config(
+        self,
+        registry_id: str,
+        device_id: str,
+        sub_folder: str,
+        sub_set_key: Optional[str] = None,
+        timeout_sec: float = 15.0,
+    ) -> Dict[str, Any]:
+        """Queries active device configuration via the UUFI MCP client."""
+        if self.mock_mode:
+            return {"found": False, "data": None}
+        if not self.uufi:
+            raise ConnectionError("UUFI client is not configured or unavailable")
+        kwargs: Dict[str, Any] = {"timeout_sec": timeout_sec}
+        if sub_set_key is not None:
+            kwargs["sub_set_key"] = sub_set_key
+        return self.uufi.query_config(registry_id, device_id, sub_folder, **kwargs)
 
     # --------------------------------------------------------------------------
     # Server-Sent Events (SSE) Streaming

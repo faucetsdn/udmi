@@ -16,7 +16,6 @@ import static com.google.udmi.util.GeneralUtils.ifNotTrueThen;
 import static com.google.udmi.util.GeneralUtils.ifTrueGet;
 import static com.google.udmi.util.GeneralUtils.isNullOrTruthy;
 import static com.google.udmi.util.JsonUtil.isoConvert;
-import static com.google.udmi.util.JsonUtil.mapCast;
 import static com.google.udmi.util.JsonUtil.stringify;
 import static com.google.udmi.util.JsonUtil.stringifyTerse;
 import static com.google.udmi.util.JsonUtil.toStringMap;
@@ -26,7 +25,7 @@ import static udmi.schema.Envelope.SubFolder.UPDATE;
 
 import com.google.bos.udmi.service.access.IotAccessBase;
 import com.google.bos.udmi.service.core.DeviceConfigService.ConfigMutationResult;
-import com.google.bos.udmi.service.core.DeviceConfigService.SubSetConfigSpec;
+import com.google.bos.udmi.service.core.DeviceConfigService.ScopedEntrySpec;
 import com.google.bos.udmi.service.messaging.ConfigUpdate;
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
@@ -41,13 +40,13 @@ import com.google.bos.udmi.service.pod.SimpleHandler;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.common.collect.ImmutableList;
 import com.google.udmi.util.Common;
+import com.google.udmi.util.JsonUtil;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
-import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
@@ -134,37 +133,15 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
     return null;
   }
 
-  protected ConfigMutationResult deleteUufiSubSetConfig(Envelope envelope) {
-    SubSetConfigSpec subSetSpec =
-        DeviceConfigService.validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
-    ConfigMutationResult result = DeviceConfigService.applySubSetConfigChange(
-        iotAccess, envelope, null, subSetSpec, this::debug);
-    reflectConfigUpdate(envelope, result.configJson(), null, true);
-    return result;
-  }
-
-  protected ConfigMutationResult processUufiConfigChange(Envelope envelope, Object payload) {
-    if (envelope.subSetKey != null) {
-      SubSetConfigSpec subSetSpec =
-          DeviceConfigService.validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
-      DeviceConfigService.validateSubSetEntryPayload(payload, subSetSpec, true);
-      ConfigMutationResult result = DeviceConfigService.applySubSetConfigChange(
-          iotAccess, envelope, mapCast(payload), subSetSpec, this::debug);
-      reflectConfigUpdate(envelope, result.configJson(), null, true);
-      return result;
-    }
-    ConfigMutationResult result = DeviceConfigService.applyWholeBlockConfigChange(
-        iotAccess, envelope, payload, null, false, true, this::debug, this::warn);
-    reflectConfigUpdate(envelope, result.configJson(), null, false);
-    return result;
-  }
-
-  private String reflectConfigUpdate(Envelope envelope, String configUpdate, Date newLastStart,
+  protected String reflectConfigUpdate(Envelope envelope, String configUpdate, Date newLastStart,
       boolean clearSubSetKey) {
     if (configUpdate == null) {
       return null;
     }
     Envelope useAttributes = deepCopy(envelope);
+    useAttributes.plane = null;
+    useAttributes.updateFrom = null;
+    useAttributes.content = null;
     ifNotNullThen(newLastStart, start -> useAttributes.subType = SubType.CONFIG);
     useAttributes.subFolder = UPDATE;
     if (clearSubSetKey) {
@@ -180,11 +157,12 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
   protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
     // Internal reflector/state path (preserves legacy sequencer backdoors).
     if (newLastStart == null && envelope.subSetKey != null) {
-      SubSetConfigSpec subSetSpec =
-          DeviceConfigService.validateSubSetConfigRequest(envelope.subFolder, envelope.subSetKey);
-      DeviceConfigService.validateSubSetEntryPayload(payload, subSetSpec, false);
-      ConfigMutationResult result = DeviceConfigService.applySubSetConfigChange(
-          iotAccess, envelope, mapCast(payload), subSetSpec, this::debug);
+      ScopedEntrySpec spec =
+          DeviceConfigService.validateScopedConfigRequest(envelope.subFolder, envelope.subSetKey);
+      Map<String, Object> entry = DeviceConfigService.validateAndNormalizeScopedConfigNode(
+          JsonUtil.OBJECT_MAPPER.valueToTree(payload), spec);
+      ConfigMutationResult result = DeviceConfigService.applyScopedEntryConfigChange(
+          iotAccess, envelope, entry, spec, false, this::debug);
       return reflectConfigUpdate(envelope, result.configJson(), null, true);
     }
     ConfigMutationResult result = DeviceConfigService.applyWholeBlockConfigChange(
@@ -287,19 +265,6 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
   protected void publishSidecarOrMain(Envelope envelope, Object message) {
     MessageDispatcher target = sidecar != null ? sidecar : dispatcher;
     target.withEnvelope(envelope).publish(message);
-  }
-
-  protected void publishUufiSidecarOrMain(Envelope envelope, Object message,
-      @Nullable String uufiTopic) {
-    MessageDispatcher target = sidecar != null ? sidecar : dispatcher;
-    if (target instanceof MessageDispatcherImpl impl) {
-      Bundle bundle = impl.makeMessageBundle(envelope, message);
-      bundle.uufiChannel = true;
-      bundle.uufiTopic = uufiTopic;
-      impl.publishBundle(bundle);
-    } else {
-      target.withEnvelope(envelope).publish(message);
-    }
   }
 
   private void reflectInvalidEnvelope(BundleException bundleException, String invalid) {

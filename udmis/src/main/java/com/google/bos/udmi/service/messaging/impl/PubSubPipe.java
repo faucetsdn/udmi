@@ -67,10 +67,12 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   public static final int MS_PER_SEC = 1000;
   public static final String SOURCE_KEY = "source";
   public static final String PUBSUB_SOURCE = "pubsub";
+  private static final String UUFI_FLOW_NAME = "uufi";
   private final Publisher publisher;
   private final String projectId;
   private final String topicId;
   private final Set<String> subscriberSet;
+  private final boolean rawUufiIngress;
   private List<Subscriber> subscribers;
   private final AtomicInteger publisherQueueSize = new AtomicInteger();
 
@@ -79,6 +81,7 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
    */
   public PubSubPipe(EndpointConfiguration configuration) {
     super(configuration);
+    rawUufiIngress = UUFI_FLOW_NAME.equals(configuration.name);
     try {
       projectId = variableSubstitution(configuration.hostname,
           "no project id defined in configuration as 'hostname'");
@@ -267,6 +270,12 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
         messageTransactionId, publishTime, latencyMs));
 
     Map<String, String> attributesMap = new HashMap<>(message.getAttributesMap());
+    if (rawUufiIngress) {
+      // Preserve client attributes verbatim for MQTT/PubSub parity on the UUFI ingress pipe.
+      receiveRawObjectMessage(attributesMap, message.getData().toStringUtf8());
+      return;
+    }
+
     attributesMap.computeIfAbsent("publishTime",
         key -> isoConvert(ofEpochSecond(message.getPublishTime().getSeconds())));
     attributesMap.computeIfAbsent(Common.TRANSACTION_KEY, key -> PS_TXN_PREFIX + messageId);

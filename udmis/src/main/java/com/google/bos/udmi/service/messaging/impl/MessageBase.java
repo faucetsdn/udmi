@@ -1,6 +1,7 @@
 package com.google.bos.udmi.service.messaging.impl;
 
 import static com.google.api.client.util.Preconditions.checkState;
+import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
@@ -30,6 +31,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.AtomicDouble;
 import com.google.udmi.util.JsonUtil;
+import com.google.udmi.util.MessageValidator;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.AbstractMap.SimpleEntry;
@@ -173,15 +175,10 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
   }
 
   protected void receiveMessage(Map<String, String> attributesMap, String messageString) {
-    receiveMessage(attributesMap, messageString, false, null);
-  }
-
-  protected void receiveMessage(Map<String, String> attributesMap, String messageString,
-      boolean uufiChannel, @Nullable String uufiTopic) {
     grabExecutionContext();
     final Instant start = Instant.now();
     try {
-      receiveMessageRaw(attributesMap, messageString, uufiChannel, uufiTopic);
+      receiveMessageRaw(attributesMap, messageString);
     } finally {
       accumulateStats(RECEIVE_STATS, receiveStats, Duration.between(start, Instant.now()));
     }
@@ -189,6 +186,40 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
 
   protected void receiveMessage(Map<String, String> envelope, Object object) {
     receiveMessage(envelope, stringify(object));
+  }
+
+  /**
+   * Receive a strict raw JSON object message without POJO coercion, synthetic error subfolders, or
+   * invalid-enum rewriting. Preserves the raw JSON payload text across the internal queue.
+   */
+  protected void receiveRawObjectMessage(Map<String, String> attributesMap, String messageString) {
+    grabExecutionContext();
+    final Instant start = Instant.now();
+    try {
+      try {
+        parseJsonObjectStrict(messageString);
+      } catch (Exception e) {
+        receiveException(attributesMap, messageString, e, null);
+        return;
+      }
+      enqueueValidatedRawObject(attributesMap, messageString);
+    } finally {
+      accumulateStats(RECEIVE_STATS, receiveStats, Duration.between(start, Instant.now()));
+    }
+  }
+
+  /**
+   * Enqueue a JSON object string already validated by {@link JsonUtil#parseJsonObjectStrict}.
+   */
+  protected void receiveValidatedRawObject(Map<String, String> attributesMap,
+      String messageString) {
+    grabExecutionContext();
+    final Instant start = Instant.now();
+    try {
+      enqueueValidatedRawObject(attributesMap, messageString);
+    } finally {
+      accumulateStats(RECEIVE_STATS, receiveStats, Duration.between(start, Instant.now()));
+    }
   }
 
   protected void setSourceQueue(BlockingQueue<QueueEntry> queueForScope) {
@@ -341,34 +372,49 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
   }
 
   private void receiveException(Map<String, String> attributesMap, String messageString,
-      Exception e, SubFolder forceFolder, boolean uufiChannel, @Nullable String uufiTopic) {
+      Exception e, SubFolder forceFolder) {
     Bundle bundle = new Bundle();
     bundle.message = friendlyStackTrace(e);
     bundle.payload = Strings.nullToEmpty(messageString);
-    bundle.uufiChannel = uufiChannel;
-    bundle.uufiTopic = uufiTopic;
     HashMap<String, String> mutableMap = new HashMap<>(attributesMap);
     bundle.attributesMap = mutableMap;
     ifNotNullThen(forceFolder, folder -> mutableMap.put(SUBFOLDER_PROPERTY_KEY, folder.value()));
     receiveBundle(stringify(bundle));
   }
 
-  private boolean isUufiChannel(boolean uufiFlag) {
-    return uufiFlag || "uufi".equals(containerId);
+  private void enqueueValidatedRawObject(Map<String, String> attributesMap, String messageString) {
+    final Envelope envelope;
+    try {
+      String publishTime = attributesMap.get(PUBLISH_TIME_KEY);
+      if (publishTime != null && !MessageValidator.isStrictUtcDateTime(publishTime)) {
+        throw new IllegalArgumentException(
+            "Invalid RFC 3339 UTC publishTime: " + publishTime);
+      }
+      envelope = convertTo(Envelope.class, attributesMap);
+    } catch (Exception e) {
+      Map<String, String> errAttrs = new HashMap<>(attributesMap);
+      errAttrs.put(INVALID_ENVELOPE_KEY, friendlyStackTrace(e));
+      receiveException(errAttrs, messageString, e, null);
+      return;
+    }
+
+    try {
+      Bundle bundle = new Bundle(envelope, MessageDispatcher.rawString(messageString));
+      debug("Received raw %s %s/%s -> %s %s", bundle.envelope.deviceRegistryId,
+          bundle.envelope.subType, bundle.envelope.subFolder, queueIdentifier(),
+          bundle.envelope.transactionId);
+      receiveBundle(bundle);
+    } catch (Exception e) {
+      receiveException(attributesMap, messageString, e, null);
+    }
   }
 
-  private void receiveMessageRaw(Map<String, String> attributesMap, String messageString,
-      boolean uufiFlag, @Nullable String uufiTopic) {
+  private void receiveMessageRaw(Map<String, String> attributesMap, String messageString) {
     Object messageObject;
-    boolean isUufi = isUufiChannel(uufiFlag);
     try {
-      messageObject = isUufi ? parseJsonObjectStrict(messageString) : parseJson(messageString);
+      messageObject = parseJson(messageString);
     } catch (Exception e) {
-      receiveException(attributesMap, messageString, e, isUufi ? null : SubFolder.ERROR,
-          isUufi, uufiTopic);
-      if (isUufi) {
-        return;
-      }
+      receiveException(attributesMap, messageString, e, SubFolder.ERROR);
       messageObject = MessageDispatcher.rawString(messageString);
     }
     final Envelope envelope;
@@ -378,20 +424,18 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
       envelope = convertTo(Envelope.class, attributesMap);
     } catch (Exception e) {
       attributesMap.put(INVALID_ENVELOPE_KEY, friendlyStackTrace(e));
-      receiveException(attributesMap, messageString, e, null, isUufi, uufiTopic);
+      receiveException(attributesMap, messageString, e, null);
       return;
     }
 
     try {
       Bundle bundle = new Bundle(envelope, messageObject);
-      bundle.uufiChannel = isUufi;
-      bundle.uufiTopic = uufiTopic;
       debug("Received %s %s/%s -> %s %s", bundle.envelope.deviceRegistryId,
           bundle.envelope.subType, bundle.envelope.subFolder, queueIdentifier(),
           bundle.envelope.transactionId);
       receiveBundle(bundle);
     } catch (Exception e) {
-      receiveException(attributesMap, messageString, e, null, isUufi, uufiTopic);
+      receiveException(attributesMap, messageString, e, null);
     }
   }
 
@@ -534,8 +578,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     public Object message;
     public Map<String, String> attributesMap;
     public String payload;
-    public boolean uufiChannel;
-    public String uufiTopic;
 
     public Bundle() {
       this.envelope = new Envelope();
@@ -586,19 +628,9 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
      */
     public BundleException(String stringMessage, Map<String, String> attributesMap,
         String payload) {
-      this(stringMessage, attributesMap, payload, false, null);
-    }
-
-    /**
-     * New instance preserving UUFI channel metadata.
-     */
-    public BundleException(String stringMessage, Map<String, String> attributesMap,
-        String payload, boolean uufiChannel, @Nullable String uufiTopic) {
       bundle.message = stringMessage;
       bundle.attributesMap = attributesMap;
       bundle.payload = payload;
-      bundle.uufiChannel = uufiChannel;
-      bundle.uufiTopic = uufiTopic;
     }
   }
 

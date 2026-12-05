@@ -1,0 +1,557 @@
+package com.google.bos.udmi.service.core;
+
+import static com.google.bos.udmi.service.pod.UdmiServicePod.UDMI_VERSION;
+import static com.google.udmi.util.JsonUtil.stringify;
+import static com.google.udmi.util.JsonUtil.toMap;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.google.bos.udmi.service.access.IotAccessProvider.ConfigUpdateResult;
+import com.google.bos.udmi.service.messaging.MessageDispatcher;
+import com.google.bos.udmi.service.messaging.impl.LocalMessagePipe;
+import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
+import com.google.bos.udmi.service.messaging.impl.MessageDispatcherImpl;
+import com.google.bos.udmi.service.pod.ContainerBase;
+import com.google.bos.udmi.service.pod.UdmiServicePod;
+import com.google.udmi.util.JsonUtil;
+import java.util.AbstractMap.SimpleEntry;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import udmi.schema.Category;
+import udmi.schema.CloudModel;
+import udmi.schema.EndpointConfiguration;
+import udmi.schema.EndpointConfiguration.Protocol;
+import udmi.schema.Envelope;
+import udmi.schema.Envelope.Plane;
+import udmi.schema.Envelope.SubFolder;
+import udmi.schema.Envelope.SubType;
+import udmi.schema.Level;
+
+/**
+ * Unit tests for {@link UufiIngressProcessor} covering the locked v3 UUFI wire contract.
+ */
+public class UufiIngressProcessorTest extends ProcessorTestBase {
+
+  private static final String REG = "ZZ-TRI-FECTA";
+  private static final String DEV = "AHU-1";
+  private static final String TS = "2026-12-05T10:00:00Z";
+  private static final String CLIENT_PRINCIPAL = "/org/ZZ-TRI-FECTA/client_1";
+  private static final String PS_PRINCIPAL = "app_ctrl@example.com";
+
+  /**
+   * Initialize test processor instance before each test.
+   */
+  @BeforeEach
+  public void setUp() {
+    captured.clear();
+    capturedEnvelopes.clear();
+    writeVersionDeployFile();
+    UufiIngressProcessor processor = initializeTestInstance(UufiIngressProcessor.class);
+    UdmiServicePod.putComponent(ContainerBase.getName(UufiIngressProcessor.class), () -> processor);
+    when(provider.supportsStickyConfig(any())).thenReturn(true);
+  }
+
+  private void activeTestInstance(Runnable action) {
+    action.run();
+    terminateAndWait();
+  }
+
+  private void sendAndAwait(Envelope topic, String rawJson, String txn) {
+    sendRawMqtt(topic, rawJson);
+    long deadline = System.currentTimeMillis() + 5000L;
+    while (System.currentTimeMillis() < deadline) {
+      synchronized (capturedEnvelopes) {
+        if (capturedEnvelopes.stream().anyMatch(e -> txn.equals(e.transactionId))) {
+          return;
+        }
+      }
+      JsonUtil.safeSleep(5);
+    }
+    throw new AssertionError("Timed out awaiting reply for " + txn);
+  }
+
+  private static Envelope topicEnv(SubType type, SubFolder folder, String reg, String dev,
+      String subSetKey) {
+    Envelope env = new Envelope();
+    env.subType = type;
+    env.subFolder = folder;
+    env.deviceRegistryId = reg;
+    env.deviceId = dev;
+    env.subSetKey = subSetKey;
+    return env;
+  }
+
+  private static Map<String, Object> mqttFrame(String plane, String type, String folder,
+      String reg, String dev, String subSetKey, String txn, String principal, String source,
+      Object content) {
+    Map<String, Object> frame = new HashMap<>();
+    if (plane != null) {
+      frame.put("plane", plane);
+    }
+    if (type != null) {
+      frame.put("subType", type);
+    }
+    if (folder != null) {
+      frame.put("subFolder", folder);
+    }
+    if (reg != null) {
+      frame.put("deviceRegistryId", reg);
+    }
+    if (dev != null) {
+      frame.put("deviceId", dev);
+    }
+    if (subSetKey != null) {
+      frame.put("subSetKey", subSetKey);
+    }
+    if (txn != null) {
+      frame.put("transactionId", txn);
+    }
+    if (principal != null) {
+      frame.put("principal", principal);
+    }
+    if (source != null) {
+      frame.put("source", source);
+    }
+    frame.put("publishTime", TS);
+    if (content != null) {
+      frame.put("content", content);
+    }
+    return frame;
+  }
+
+  private static Map<String, Object> controlAction(String action) {
+    return Map.of("version", "1.5.7", "timestamp", TS, "control", Map.of("action", action));
+  }
+
+  private void sendRawMqtt(Envelope topic, String rawJson) {
+    Bundle bundle = new Bundle(topic, MessageDispatcher.rawString(rawJson));
+    getReverseDispatcher().publishBundle(bundle);
+  }
+
+  private Map<String, Entry<Envelope, Map<String, Object>>> repliesByTxn() {
+    Map<String, Entry<Envelope, Map<String, Object>>> map = new HashMap<>();
+    for (int i = 0; i < capturedEnvelopes.size(); i++) {
+      Envelope env = capturedEnvelopes.get(i);
+      map.put(env.transactionId, new SimpleEntry<>(env, toMap(captured.get(i))));
+    }
+    return map;
+  }
+
+  @SuppressWarnings("unchecked")
+  private AtomicLong wireStickyConfigStore(AtomicReference<String> storedJson, long initialVer) {
+    AtomicLong version = new AtomicLong(initialVer);
+    when(provider.fetchConfig(REG, DEV)).thenAnswer(inv -> {
+      String val = storedJson.get();
+      return val == null ? null : new SimpleEntry<>(version.get(), val);
+    });
+    when(provider.modifyConfigWithVersion(any(Envelope.class), any(), any(Function.class)))
+        .thenAnswer(inv -> {
+          Function<Entry<Long, String>, String> munger = inv.getArgument(2);
+          String current = storedJson.get();
+          Entry<Long, String> prev = current == null
+              ? new SimpleEntry<>(0L, "") : new SimpleEntry<>(version.get(), current);
+          String updated = munger.apply(prev);
+          if (updated == null) {
+            return null;
+          }
+          storedJson.set(updated);
+          long next = version.incrementAndGet();
+          return new ConfigUpdateResult(updated, next);
+        });
+    return version;
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void singleChannelSessionQueryAndLegacyHandshakeRejected() {
+    activeTestInstance(() -> {
+      // Valid single-channel session query (no projectId, no deviceRegistryId)
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null),
+          stringify(mqttFrame("control", "config", "udmi", null, null, null,
+              "UUFI:sess-1", CLIENT_PRINCIPAL, "client-1", controlAction("query"))));
+
+      // Session query carrying deviceRegistryId rejected
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, REG, null, null),
+          stringify(mqttFrame("control", "config", "udmi", REG, null, null,
+              "UUFI:sess-bad-reg", CLIENT_PRINCIPAL, "client-1", controlAction("query"))));
+
+      // Missing principal dropped without reply (no principal -> source fallback)
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null),
+          stringify(mqttFrame("control", "config", "udmi", null, null, null,
+              "UUFI:sess-no-prin", null, "client-1", controlAction("query"))));
+
+      // Legacy state/udmi handshake is now denied as unauthorized state write
+      sendRawMqtt(topicEnv(SubType.STATE, SubFolder.UDMI, null, null, null),
+          stringify(mqttFrame("data", "state", "udmi", null, null, null,
+              "UUFI:legacy-hs", CLIENT_PRINCIPAL, "client-1",
+              Map.of("version", "1.5.7", "timestamp", TS, "setup", Map.of("functions_ver", 9)))));
+
+      // System loopback dropped
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null),
+          stringify(mqttFrame("data", "config", "udmi", null, null, null,
+              "UUFI:loopback", CLIENT_PRINCIPAL, "udmis",
+              Map.of("version", "1.5.7", "timestamp", TS))));
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> replies = repliesByTxn();
+    assertEquals(3, replies.size(), "Expected replies only for sess-1, sess-bad-reg, legacy-hs");
+    assertFalse(replies.containsKey("UUFI:sess-no-prin"));
+    assertFalse(replies.containsKey("UUFI:loopback"));
+
+    Entry<Envelope, Map<String, Object>> ok = replies.get("UUFI:sess-1");
+    assertEquals(Plane.DATA, ok.getKey().plane);
+    assertEquals("udmis", ok.getKey().source);
+    assertEquals(CLIENT_PRINCIPAL, ok.getKey().principal);
+    assertNull(ok.getValue().get("payload"));
+    Map<String, Object> body = (Map<String, Object>) ok.getValue().get("content");
+    assertEquals(UDMI_VERSION, body.get("uufi_version"));
+    assertEquals(ContainerBase.FUNCTIONS_VERSION_MIN, body.get("functions_min"));
+    assertEquals(ContainerBase.FUNCTIONS_VERSION_MAX, body.get("functions_max"));
+    assertNotNull(body.get("timestamp"));
+
+    Map<String, Object> badRegCtrl =
+        (Map<String, Object>) ((Map<String, Object>) replies.get("UUFI:sess-bad-reg")
+            .getValue().get("content")).get("control");
+    assertEquals("error", badRegCtrl.get("result"));
+
+    Map<String, Object> legacyCtrl =
+        (Map<String, Object>) ((Map<String, Object>) replies.get("UUFI:legacy-hs")
+            .getValue().get("content")).get("control");
+    assertEquals("error", legacyCtrl.get("result"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void scopedConfigCrudConflictNullStrippingAndReflectedSanitization() {
+    AtomicReference<String> stored = new AtomicReference<>(null);
+    wireStickyConfigStore(stored, 0L);
+
+    activeTestInstance(() -> {
+      // 1. Query on empty device -> plane=control, result=missing, updateFrom="0"
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          stringify(mqttFrame("control", "config", "pointset", REG, DEV, "zone_temp",
+              "UUFI:q0", CLIENT_PRINCIPAL, "c1", controlAction("query"))), "UUFI:q0");
+
+      // 2. Sub-block seed write with explicit updateFrom="0"
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(mqttFrame("data", "config", "pointset", REG, DEV, null,
+              "UUFI:w1", CLIENT_PRINCIPAL, "c1",
+              Map.of("version", "1.5.7", "timestamp", TS,
+                  "points", Map.of("other_pt", Map.of("set_value", 10))))), "UUFI:w1");
+
+      // 3. Scoped subSetKey entry replace (bare fragment, no version/timestamp) with updateFrom="1"
+      Map<String, Object> scopedReq = mqttFrame("data", "config", "pointset", REG, DEV, "zone_temp",
+          "UUFI:w2", CLIENT_PRINCIPAL, "c1", Map.of("units", "C", "set_value", 22.5));
+      scopedReq.put("updateFrom", "1");
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          stringify(scopedReq), "UUFI:w2");
+
+      // 4. Stale updateFrom="1" -> plane=control, result=conflict, level=400, updateFrom="2"
+      Map<String, Object> staleReq = mqttFrame("data", "config", "pointset", REG, DEV, "zone_temp",
+          "UUFI:w3-stale", CLIENT_PRINCIPAL, "c1", Map.of("set_value", 99));
+      staleReq.put("updateFrom", "1");
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          stringify(staleReq), "UUFI:w3-stale");
+
+      // 5. Explicit JSON null stripped inside scoped entry (clears set_value to {})
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          "{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"pointset\","
+              + "\"deviceRegistryId\":\"ZZ-TRI-FECTA\",\"deviceId\":\"AHU-1\","
+              + "\"subSetKey\":\"zone_temp\",\"transactionId\":\"UUFI:w4-null\","
+              + "\"principal\":\"" + CLIENT_PRINCIPAL + "\",\"source\":\"c1\","
+              + "\"publishTime\":\"" + TS + "\",\"content\":{\"set_value\":null}}",
+          "UUFI:w4-null");
+
+      // 6. Scoped entry delete -> deleted (updateFrom="4"), second delete -> missing ("4")
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          stringify(mqttFrame("control", "config", "pointset", REG, DEV, "zone_temp",
+              "UUFI:d1", CLIENT_PRINCIPAL, "c1", controlAction("delete"))), "UUFI:d1");
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          stringify(mqttFrame("control", "config", "pointset", REG, DEV, "zone_temp",
+              "UUFI:d2", CLIENT_PRINCIPAL, "c1", controlAction("delete"))), "UUFI:d2");
+
+      // 7. Whole sub-block delete -> deleted (updateFrom="5"), config/update delete -> error
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(mqttFrame("control", "config", "pointset", REG, DEV, null,
+              "UUFI:d-block", CLIENT_PRINCIPAL, "c1", controlAction("delete"))), "UUFI:d-block");
+      sendAndAwait(topicEnv(SubType.CONFIG, SubFolder.UPDATE, REG, DEV, null),
+          stringify(mqttFrame("control", "config", "update", REG, DEV, null,
+              "UUFI:d-update", CLIENT_PRINCIPAL, "c1", controlAction("delete"))), "UUFI:d-update");
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    assertEquals(Plane.CONTROL, r.get("UUFI:q0").getKey().plane);
+    assertEquals("0", r.get("UUFI:q0").getKey().updateFrom);
+
+    Entry<Envelope, Map<String, Object>> w2 = r.get("UUFI:w2");
+    assertEquals(Plane.DATA, w2.getKey().plane);
+    assertEquals("2", w2.getKey().updateFrom);
+    assertFalse(w2.getValue().containsKey("schemaVersion"));
+    assertFalse(w2.getValue().containsKey("configVersion"));
+    Map<String, Object> w2Content = (Map<String, Object>) w2.getValue().get("content");
+    assertEquals(22.5, w2Content.get("set_value"));
+    assertFalse(w2Content.containsKey("version"));
+    assertFalse(w2Content.containsKey("timestamp"));
+
+    Entry<Envelope, Map<String, Object>> stale = r.get("UUFI:w3-stale");
+    assertEquals(Plane.CONTROL, stale.getKey().plane);
+    assertEquals("2", stale.getKey().updateFrom);
+    Map<String, Object> staleCtrl =
+        (Map<String, Object>) ((Map<String, Object>) stale.getValue().get("content"))
+            .get("control");
+    assertEquals("conflict", staleCtrl.get("result"));
+    assertEquals(Level.WARNING.value(), ((Map<String, Object>) staleCtrl.get("status")).get("level")
+    );
+
+    assertEquals(Map.of(), r.get("UUFI:w4-null").getValue().get("content"));
+    assertEquals("3", r.get("UUFI:w4-null").getKey().updateFrom);
+
+    assertEquals("deleted",
+        ((Map<String, Object>) ((Map<String, Object>) r.get("UUFI:d1").getValue().get("content"))
+            .get("control")).get("result"));
+    assertEquals("4", r.get("UUFI:d1").getKey().updateFrom);
+    assertEquals("missing",
+        ((Map<String, Object>) ((Map<String, Object>) r.get("UUFI:d2").getValue().get("content"))
+            .get("control")).get("result"));
+    assertEquals("4", r.get("UUFI:d2").getKey().updateFrom);
+
+    assertEquals("deleted",
+        ((Map<String, Object>) ((Map<String, Object>) r.get("UUFI:d-block").getValue()
+            .get("content")).get("control")).get("result"));
+    assertEquals("5", r.get("UUFI:d-block").getKey().updateFrom);
+    assertEquals("error",
+        ((Map<String, Object>) ((Map<String, Object>) r.get("UUFI:d-update").getValue()
+            .get("content")).get("control")).get("result"));
+
+    // Reflected config/update to legacy Reflector strips plane, updateFrom, content, and subSetKey
+    ArgumentCaptor<String> reflected = ArgumentCaptor.forClass(String.class);
+    verify(provider, atLeastOnce()).sendCommand(any(Envelope.class), eq(SubFolder.UDMI),
+        reflected.capture());
+    for (String cmd : reflected.getAllValues()) {
+      Map<String, Object> envMap = toMap(cmd);
+      assertFalse(envMap.containsKey("plane"));
+      assertFalse(envMap.containsKey("updateFrom"));
+      assertFalse(envMap.containsKey("content"));
+      assertFalse(envMap.containsKey("subSetKey"));
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void strictValidationRejectsPayloadKeyStringNumberNonUtcControlOnDataAndNonSticky() {
+    activeTestInstance(() -> {
+      // Legacy 'payload' wrapper rejected on MQTT
+      Map<String, Object> legacyWrapper = mqttFrame("data", "config", "system", REG, DEV, null,
+          "UUFI:legacy-pay", CLIENT_PRINCIPAL, "c1", null);
+      legacyWrapper.put("payload", Map.of("version", "1.5.7", "timestamp", TS));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.SYSTEM, REG, DEV, null),
+          stringify(legacyWrapper));
+
+      // String-for-number rejected (no POJO coercion, no IGNORE_LIST)
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.SYSTEM, REG, DEV, null),
+          stringify(mqttFrame("data", "config", "system", REG, DEV, null,
+              "UUFI:str-num", CLIENT_PRINCIPAL, "c1",
+              Map.of("version", "1.5.7", "timestamp", TS, "min_loglevel", "300"))));
+
+      // Non-UTC publishTime rejected
+      Map<String, Object> nonUtc = mqttFrame("control", "config", "system", REG, DEV, null,
+          "UUFI:non-utc", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+      nonUtc.put("publishTime", "2026-12-05T10:00:00+02:00");
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.SYSTEM, REG, DEV, null), stringify(nonUtc));
+
+      // Data-plane message containing root 'control' rejected
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.SYSTEM, REG, DEV, null),
+          stringify(mqttFrame("data", "config", "system", REG, DEV, null,
+              "UUFI:ctrl-on-data", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+
+      // Client-originated control response dropped without reply
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.SYSTEM, REG, DEV, null),
+          stringify(mqttFrame("control", "config", "system", REG, DEV, null,
+              "UUFI:spoof-reply", CLIENT_PRINCIPAL, "c1",
+              Map.of("version", "1.5.7", "timestamp", TS,
+                  "control", Map.of("result", "deleted")))));
+
+      // Invalid principal characters dropped without reply
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.SYSTEM, REG, DEV, null),
+          stringify(mqttFrame("control", "config", "system", REG, DEV, null,
+              "UUFI:bad-prin", "bad+principal#", "c1", controlAction("query"))));
+
+      // Default authorizer rejects inbound events/* write
+      sendRawMqtt(topicEnv(SubType.EVENTS, SubFolder.POINTSET, REG, DEV, null),
+          stringify(mqttFrame("data", "events", "pointset", REG, DEV, null,
+              "UUFI:ev-denied", CLIENT_PRINCIPAL, "c1",
+              Map.of("version", "1.5.7", "timestamp", TS, "points", Map.of()))));
+
+      // Non-sticky provider fails fast on config query
+      when(provider.supportsStickyConfig(any())).thenReturn(false);
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(mqttFrame("control", "config", "pointset", REG, DEV, null,
+              "UUFI:non-sticky", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    assertFalse(r.containsKey("UUFI:spoof-reply"));
+    assertFalse(r.containsKey("UUFI:bad-prin"));
+
+    for (String txn : List.of("UUFI:legacy-pay", "UUFI:str-num", "UUFI:non-utc",
+        "UUFI:ctrl-on-data", "UUFI:ev-denied", "UUFI:non-sticky")) {
+      Entry<Envelope, Map<String, Object>> entry = r.get(txn);
+      assertNotNull(entry, "Expected control error reply for " + txn);
+      assertEquals(Plane.CONTROL, entry.getKey().plane);
+      Map<String, Object> ctrl =
+          (Map<String, Object>) ((Map<String, Object>) entry.getValue().get("content"))
+              .get("control");
+      assertEquals("error", ctrl.get("result"));
+      assertEquals(Level.ERROR.value(), ((Map<String, Object>) ctrl.get("status")).get("level"));
+    }
+
+    Map<String, Object> strNumStatus = (Map<String, Object>) ((Map<String, Object>)
+        ((Map<String, Object>) r.get("UUFI:str-num").getValue().get("content"))
+            .get("control")).get("status");
+    assertEquals(Category.VALIDATION_DEVICE_SCHEMA, strNumStatus.get("category"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void scopedStateQueryModelQueriesAndCustomAuthorizerEventWrite() {
+    when(provider.fetchState(REG, DEV)).thenReturn(stringify(Map.of(
+        "version", "1.5.7",
+        "timestamp", TS,
+        "pointset", Map.of("points", Map.of("zone_temp", Map.of("value_state", "applied"))))));
+
+    CloudModel cloud = new CloudModel();
+    cloud.version = "1.5.7";
+    cloud.metadata = Map.of("udmi_metadata",
+        "{\"system\":{\"guid\":\"12345678-1234-1234-1234-123456789abc\"}}");
+    cloud.credentials = List.of();
+    when(provider.fetchDevice(REG, DEV)).thenReturn(cloud);
+
+    activeTestInstance(() -> {
+      sendRawMqtt(topicEnv(SubType.STATE, SubFolder.POINTSET, REG, DEV, "zone_temp"),
+          stringify(mqttFrame("control", "state", "pointset", REG, DEV, "zone_temp",
+              "UUFI:st-hit", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+      sendRawMqtt(topicEnv(SubType.STATE, SubFolder.POINTSET, REG, DEV, "absent_pt"),
+          stringify(mqttFrame("control", "state", "pointset", REG, DEV, "absent_pt",
+              "UUFI:st-miss", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+      sendRawMqtt(topicEnv(SubType.MODEL, SubFolder.SYSTEM, REG, DEV, null),
+          stringify(mqttFrame("control", "model", "system", REG, DEV, null,
+              "UUFI:mdl-sys", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+      sendRawMqtt(topicEnv(SubType.MODEL, SubFolder.CLOUD, REG, DEV, null),
+          stringify(mqttFrame("control", "model", "cloud", REG, DEV, null,
+              "UUFI:mdl-cloud", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    assertEquals(Plane.DATA, r.get("UUFI:st-hit").getKey().plane);
+    assertEquals(Map.of("value_state", "applied"), r.get("UUFI:st-hit").getValue().get("content"));
+    assertEquals(Plane.CONTROL, r.get("UUFI:st-miss").getKey().plane);
+    assertEquals("12345678-1234-1234-1234-123456789abc", r.get("UUFI:mdl-sys").getKey().deviceGuid);
+    Map<String, Object> cloudBody = (Map<String, Object>) r.get("UUFI:mdl-cloud").getValue()
+        .get("content");
+    assertFalse(cloudBody.containsKey("credentials"));
+    assertFalse(cloudBody.containsKey("password"));
+
+    // Custom UufiAuthorizer granting events/pointset write validates and sends same-channel Ack
+    LocalMessagePipe.resetForTestStatic();
+    final String inTopic = "ps_auth_in";
+    final String busTopic = "ps_auth_bus";
+    final String sideTopic = "ps_auth_side";
+    EndpointConfiguration cfg = new EndpointConfiguration();
+    cfg.name = "uufi";
+    cfg.protocol = Protocol.LOCAL;
+    cfg.hostname = TEST_NAMESPACE;
+    cfg.recv_id = inTopic;
+    cfg.send_id = busTopic;
+    cfg.side_id = sideTopic;
+    UufiIngressProcessor psProc = new UufiIngressProcessor(cfg, (principal, env, action) -> { });
+    psProc.setPubSubProtocolForTest(true);
+
+    EndpointConfiguration busCfg = new EndpointConfiguration();
+    busCfg.protocol = Protocol.LOCAL;
+    busCfg.hostname = TEST_NAMESPACE;
+    busCfg.recv_id = busTopic;
+    final MessageDispatcherImpl busSub = new MessageDispatcherImpl(busCfg);
+
+    EndpointConfiguration sideCfg = new EndpointConfiguration();
+    sideCfg.protocol = Protocol.LOCAL;
+    sideCfg.hostname = TEST_NAMESPACE;
+    sideCfg.recv_id = sideTopic;
+    final MessageDispatcherImpl sideSub = new MessageDispatcherImpl(sideCfg);
+
+    EndpointConfiguration pubCfg = new EndpointConfiguration();
+    pubCfg.protocol = Protocol.LOCAL;
+    pubCfg.hostname = TEST_NAMESPACE;
+    pubCfg.send_id = inTopic;
+    MessageDispatcherImpl clientPub = new MessageDispatcherImpl(pubCfg);
+
+    List<Envelope> busEnvs = Collections.synchronizedList(new ArrayList<>());
+    List<Envelope> sideEnvs = Collections.synchronizedList(new ArrayList<>());
+    busSub.registerHandler(Object.class, m -> busEnvs.add(busSub.getContinuation(m).getEnvelope()));
+    sideSub.registerHandler(Object.class,
+        m -> sideEnvs.add(sideSub.getContinuation(m).getEnvelope()));
+
+    psProc.activate();
+    busSub.activate();
+    sideSub.activate();
+    try {
+      Envelope evEnv = new Envelope();
+      evEnv.plane = Plane.DATA;
+      evEnv.subType = SubType.EVENTS;
+      evEnv.subFolder = SubFolder.POINTSET;
+      evEnv.deviceRegistryId = REG;
+      evEnv.deviceId = DEV;
+      evEnv.principal = PS_PRINCIPAL;
+      evEnv.source = "app-ctrl";
+      evEnv.transactionId = "UUFI:ps-ev-1";
+      evEnv.publishTime = JsonUtil.getDate(TS);
+      clientPub.publishBundle(new Bundle(evEnv, MessageDispatcher.rawString(
+          "{\"version\":\"1.5.7\",\"timestamp\":\"" + TS + "\",\"points\":{}}")));
+
+      // Missing required publishTime on PubSub rejected (transport parity)
+      Envelope missingTs = new Envelope();
+      missingTs.plane = Plane.CONTROL;
+      missingTs.subType = SubType.CONFIG;
+      missingTs.subFolder = SubFolder.UDMI;
+      missingTs.principal = PS_PRINCIPAL;
+      missingTs.source = "app-ctrl";
+      missingTs.transactionId = "UUFI:ps-no-ts";
+      clientPub.publishBundle(new Bundle(missingTs,
+          MessageDispatcher.rawString(stringify(controlAction("query")))));
+    } finally {
+      psProc.shutdown();
+      busSub.shutdown();
+      sideSub.shutdown();
+      clientPub.shutdown();
+    }
+
+    assertEquals(1, busEnvs.size());
+    assertNull(busEnvs.get(0).plane, "Internal bus event must not carry UUFI plane");
+    assertEquals(2, sideEnvs.size());
+    Envelope ackEnv = sideEnvs.stream()
+        .filter(e -> "UUFI:ps-ev-1".equals(e.transactionId)).findFirst().orElseThrow();
+    assertEquals(Plane.DATA, ackEnv.plane);
+    assertEquals("udmis", ackEnv.source);
+    assertEquals(PS_PRINCIPAL, ackEnv.principal);
+
+    Envelope noTsErr = sideEnvs.stream()
+        .filter(e -> "UUFI:ps-no-ts".equals(e.transactionId)).findFirst().orElseThrow();
+    assertEquals(Plane.CONTROL, noTsErr.plane);
+  }
+}

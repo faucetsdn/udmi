@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.bos.udmi.service.access.IotAccessBase.AbortLoopException;
 import com.google.bos.udmi.service.access.IotAccessBase.ConfigConflictException;
+import com.google.bos.udmi.service.access.IotAccessProvider.ConfigUpdateResult;
 import com.google.common.collect.ImmutableMap;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -61,14 +62,15 @@ class IotAccessBaseTest {
       }
 
       @Override
-      public String updateConfig(Envelope envelope, String config, Long version) {
+      public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
         Entry<Long, String> current = storedConfig.get();
+        long nextVersion = version + 1;
         if (!current.getKey().equals(version)
-            || !storedConfig.compareAndSet(current, new SimpleEntry<>(version + 1, config))) {
+            || !storedConfig.compareAndSet(current, new SimpleEntry<>(nextVersion, config))) {
           casFailures.incrementAndGet();
           throw new ConcurrentModificationException("CAS conflict at version " + version);
         }
-        return config;
+        return new ConfigUpdateResult(config, nextVersion);
       }
     };
 
@@ -108,8 +110,8 @@ class IotAccessBaseTest {
       }
 
       @Override
-      public String updateConfig(Envelope envelope, String config, Long version) {
-        return config;
+      public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
+        return new ConfigUpdateResult(config, version == null ? 1L : version + 1);
       }
     };
 
@@ -140,8 +142,8 @@ class IotAccessBaseTest {
       }
 
       @Override
-      public String updateConfig(Envelope envelope, String config, Long version) {
-        return config;
+      public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
+        return new ConfigUpdateResult(config, version == null ? 1L : version + 1);
       }
     };
 
@@ -162,7 +164,36 @@ class IotAccessBaseTest {
     // ConfigConflictException propagates directly without wrapping
     assertThrows(ConfigConflictException.class,
         () -> provider.modifyConfig(env, prev -> {
-          throw new ConfigConflictException("version mismatch");
+          throw new ConfigConflictException("version mismatch", 3L);
         }));
+  }
+
+  @Test
+  public void modifyConfigWithVersionFailsFastOnCasRaceWithActualVersion() {
+    IotAccess access = new IotAccess();
+    AtomicInteger fetchCount = new AtomicInteger();
+    LocalIotAccessProvider provider = new LocalIotAccessProvider(access) {
+      @Override
+      public Entry<Long, String> fetchConfig(String registryId, String deviceId) {
+        long ver = fetchCount.getAndIncrement() == 0 ? 4L : 9L;
+        return new SimpleEntry<>(ver, "{}");
+      }
+
+      @Override
+      public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
+        throw new ConcurrentModificationException("raced");
+      }
+    };
+
+    Envelope env = new Envelope();
+    env.deviceRegistryId = "ZZ-TRI-FECTA";
+    env.deviceId = "AHU-1";
+    long startMs = System.currentTimeMillis();
+    ConfigConflictException thrown = assertThrows(ConfigConflictException.class,
+        () -> provider.modifyConfigWithVersion(env, 4L, prev -> "{\"updated\":true}"));
+    long elapsedMs = System.currentTimeMillis() - startMs;
+    assertEquals(9L, thrown.getActualVersion());
+    assertEquals(true, elapsedMs < 800,
+        "Expected fast-fail without 1s retry sleep, elapsed=" + elapsedMs + "ms");
   }
 }

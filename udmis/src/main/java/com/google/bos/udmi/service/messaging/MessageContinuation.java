@@ -10,12 +10,4 @@ public interface MessageContinuation {
   Envelope getEnvelope();
 
   void publish(Object message);
-
-  default boolean isUufiChannel() {
-    return false;
-  }
-
-  default String getUufiTopic() {
-    return null;
-  }
 }

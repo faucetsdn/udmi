@@ -41,9 +41,15 @@ BG_PIDS+=("$ACK_MOSQ_PID")
         if [[ "$ACK_SOURCE" == "udmis" && "$ACK_TXN" == "$CFG_TXN_ID" ]]; then
             echo "$line" > "$CFG_ACK_FILE"
             ACK_PRINCIPAL=$(jq -r '.principal // empty' < "$CFG_ACK_FILE" 2>/dev/null || true)
-            ACK_SETVAL=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$CFG_ACK_FILE" 2>/dev/null || true)
+            ACK_PLANE=$(jq -r '.plane // empty' < "$CFG_ACK_FILE" 2>/dev/null || true)
+            ACK_UPDATE_FROM=$(jq -r '.updateFrom // empty' < "$CFG_ACK_FILE" 2>/dev/null || true)
+            ACK_SETVAL=$(jq -r '.content.points.filter_differential_pressure_setpoint.set_value // empty' < "$CFG_ACK_FILE" 2>/dev/null || true)
             if [[ "$ACK_PRINCIPAL" != "$CLIENT_ID" ]]; then
                 echo "ERROR: Expected principal $CLIENT_ID in config ack but got $ACK_PRINCIPAL" >&2
+                exit 1
+            fi
+            if [[ "$ACK_PLANE" != "data" || -z "$ACK_UPDATE_FROM" ]]; then
+                echo "ERROR: Expected plane=data and updateFrom in config ack, got: $(cat "$CFG_ACK_FILE")" >&2
                 exit 1
             fi
             if [[ "$ACK_SETVAL" != "42" ]]; then
@@ -68,11 +74,13 @@ BG_PIDS+=("$STATE_MOSQ_PID")
     while read -r line; do
         echo "Received UUFI state update: $line"
         echo "$line" > "$STATE_REPLY_FILE"
-        VALUE_STATE=$(jq -r .payload.points.filter_differential_pressure_setpoint.value_state < "$STATE_REPLY_FILE" 2>/dev/null)
-        STATE_SOURCE=$(jq -r .source < "$STATE_REPLY_FILE" 2>/dev/null)
+        VALUE_STATE=$(jq -r '.content.points.filter_differential_pressure_setpoint.value_state // empty' < "$STATE_REPLY_FILE" 2>/dev/null)
+        STATE_SOURCE=$(jq -r '.source // empty' < "$STATE_REPLY_FILE" 2>/dev/null)
+        STATE_PLANE=$(jq -r '.plane // empty' < "$STATE_REPLY_FILE" 2>/dev/null)
+        STATE_HAS_PRINCIPAL=$(jq -r 'has("principal")' < "$STATE_REPLY_FILE" 2>/dev/null)
         if [[ "$VALUE_STATE" == "applied" ]]; then
-            if [[ "$STATE_SOURCE" != "udmis" ]]; then
-                echo "ERROR: Expected source udmis in state reply but got $STATE_SOURCE" >&2
+            if [[ "$STATE_SOURCE" != "udmis" || "$STATE_PLANE" != "data" || "$STATE_HAS_PRINCIPAL" != "false" ]]; then
+                echo "ERROR: Unexpected state broadcast headers (source=$STATE_SOURCE plane=$STATE_PLANE has_principal=$STATE_HAS_PRINCIPAL)" >&2
                 exit 1
             fi
             echo "Found expected value_state applied with source udmis!"
@@ -92,7 +100,7 @@ sleep 2
 
 echo "Sending UUFI-wrapped Config Update for $DUT_ID..."
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-NEW_CONFIG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$CFG_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"points\":{\"filter_differential_pressure_setpoint\":{\"set_value\":42}}}}"
+NEW_CONFIG="{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$CFG_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"points\":{\"filter_differential_pressure_setpoint\":{\"set_value\":42}}}}"
 echo "Config update payload: $NEW_CONFIG"
 mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_pub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -m "$NEW_CONFIG"
 
@@ -131,14 +139,33 @@ QUERY_TXN_ID="${TXN_ID}-qry"
 QUERY_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$QUERY_REPLY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-QUERY_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$QUERY_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+QUERY_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$QUERY_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
 uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$QUERY_TXN_ID" "$QUERY_MSG" "$QUERY_REPLY_FILE"
-Q_SETVAL=$(jq -r '.payload.points.filter_differential_pressure_setpoint.set_value // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
-if [[ "$Q_SETVAL" != "42" ]]; then
+Q_PLANE=$(jq -r '.plane // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
+Q_UPDATE_FROM=$(jq -r '.updateFrom // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
+Q_SETVAL=$(jq -r '.content.points.filter_differential_pressure_setpoint.set_value // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
+if [[ "$Q_PLANE" != "data" || -z "$Q_UPDATE_FROM" || "$Q_SETVAL" != "42" ]]; then
     echo "ERROR: Unexpected query reply: $(cat "$QUERY_REPLY_FILE")" >&2
     exit 1
 fi
-echo "Single-channel Query SUCCESS!"
+echo "Single-channel Query SUCCESS (updateFrom=$Q_UPDATE_FROM)!"
+
+# 2b-ii. Scoped State Query (state/pointset/<subSetKey>)
+echo "Starting scoped state query test..."
+STATE_QRY_TXN="${TXN_ID}-state-qry"
+STATE_QRY_FILE=$(mktemp)
+TEMP_FILES+=("$STATE_QRY_FILE")
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STATE_QRY_MSG="{\"plane\":\"control\",\"subType\":\"state\",\"subFolder\":\"pointset\",\"subSetKey\":\"filter_differential_pressure_setpoint\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$STATE_QRY_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/state/pointset/filter_differential_pressure_setpoint" "$STATE_QRY_TXN" "$STATE_QRY_MSG" "$STATE_QRY_FILE"
+SQ_PLANE=$(jq -r '.plane // empty' < "$STATE_QRY_FILE" 2>/dev/null || true)
+SQ_STATE=$(jq -r '.content.value_state // empty' < "$STATE_QRY_FILE" 2>/dev/null || true)
+SQ_VER=$(jq -r '.content.version // empty' < "$STATE_QRY_FILE" 2>/dev/null || true)
+if [[ "$SQ_PLANE" != "data" || "$SQ_STATE" != "applied" || -n "$SQ_VER" ]]; then
+    echo "ERROR: Unexpected scoped state query reply: $(cat "$STATE_QRY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped state query SUCCESS!"
 
 # 2c. Control-Plane Error Reply (unsupported UufiControl action -> control.result="error", level 500)
 echo "Starting Control-Plane Error Reply test..."
@@ -146,12 +173,13 @@ ERR_TXN_ID="${TXN_ID}-err"
 ERR_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$ERR_REPLY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-BAD_CTRL_MSG="{\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"projectId\":\"vibrant\",\"transactionId\":\"$ERR_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"payload\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"unsupported_action\"}}}"
+BAD_CTRL_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$ERR_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"unsupported_action\"}}}"
 uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$ERR_TXN_ID" "$BAD_CTRL_MSG" "$ERR_REPLY_FILE"
-E_RESULT=$(jq -r '.payload.control.result // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
-E_LEVEL=$(jq -r '.payload.control.status.level // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
-if [[ "$E_RESULT" != "error" || "$E_LEVEL" != "500" ]]; then
-    echo "ERROR: Expected UufiControl result=error level=500 reply, got: $(cat "$ERR_REPLY_FILE")" >&2
+E_PLANE=$(jq -r '.plane // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
+E_RESULT=$(jq -r '.content.control.result // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
+E_LEVEL=$(jq -r '.content.control.status.level // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
+if [[ "$E_PLANE" != "control" || "$E_RESULT" != "error" || "$E_LEVEL" != "500" ]]; then
+    echo "ERROR: Expected plane=control result=error level=500 reply, got: $(cat "$ERR_REPLY_FILE")" >&2
     exit 1
 fi
 echo "Control-Plane Error Reply SUCCESS (result=error, level=500): $(cat "$ERR_REPLY_FILE")"
@@ -174,10 +202,11 @@ BG_PIDS+=("$MODEL_MOSQ_PID")
         if [[ "$MODEL_SOURCE" == "udmis" && "$MODEL_PRINCIPAL" == "site_trigger" ]]; then
             echo "Received UUFI System Model reply: $line"
             echo "$line" > "$MODEL_REPLY_FILE"
-            MODEL_RESULT=$(jq -r '.payload.control.result // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
-            MODEL_LEVEL=$(jq -r '.payload.control.status.level // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
-            if [[ "$MODEL_RESULT" != "error" || "$MODEL_LEVEL" != "500" ]]; then
-                echo "ERROR: Expected UufiControl result=error level=500 rejection for model write, got: $line" >&2
+            MODEL_PLANE=$(jq -r '.plane // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
+            MODEL_RESULT=$(jq -r '.content.control.result // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
+            MODEL_LEVEL=$(jq -r '.content.control.status.level // empty' < "$MODEL_REPLY_FILE" 2>/dev/null || true)
+            if [[ "$MODEL_PLANE" != "control" || "$MODEL_RESULT" != "error" || "$MODEL_LEVEL" != "500" ]]; then
+                echo "ERROR: Expected plane=control result=error level=500 rejection for model write, got: $line" >&2
                 exit 1
             fi
             echo "Received expected result=error level-500 Control Ack rejecting inbound model/system write!"

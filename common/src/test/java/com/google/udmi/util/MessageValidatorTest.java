@@ -71,6 +71,52 @@ public class MessageValidatorTest {
   }
 
   @Test
+  public void strictValidatorRejectsStringForNumberAndNonUtcTimestamps() throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    MessageValidator strict = MessageValidator.strictFromDirectory(SCHEMA_ROOT);
+    MessageValidator lenient = new MessageValidator(SCHEMA_ROOT);
+
+    String stringNumber = """
+        {
+          "cov_increment": "1.5"
+        }
+        """;
+    assertTrue("Default validator remains lenient for legacy string-for-number",
+        lenient.validateMessage("config_pointset_point", stringNumber).isEmpty());
+    assertFalse("Strict validator must reject string for numeric field",
+        strict.validateJsonNode("config_pointset_point", mapper.readTree(stringNumber)).isEmpty());
+
+    String plusZeroOffset = """
+        {
+          "version": "1.5.7",
+          "timestamp": "2026-12-05T10:00:00+0000"
+        }
+        """;
+    assertFalse("Strict validator must reject +0000 without trailing Z",
+        strict.validateJsonNode("events_system", mapper.readTree(plusZeroOffset)).isEmpty());
+
+    String colonZeroOffset = """
+        {
+          "version": "1.5.7",
+          "timestamp": "2026-12-05T10:00:00+00:00"
+        }
+        """;
+    assertFalse("Strict validator must reject +00:00 without trailing Z",
+        strict.validateJsonNode("events_system", mapper.readTree(colonZeroOffset)).isEmpty());
+
+    String validUtcZ = """
+        {
+          "version": "1.5.7",
+          "timestamp": "2026-12-05T10:00:00Z",
+          "min_loglevel": 300
+        }
+        """;
+    assertTrue(strict.validateJsonNode("config_system", mapper.readTree(validUtcZ)).isEmpty());
+    assertTrue(MessageValidator.isStrictUtcDateTime("2026-12-05T10:00:00Z"));
+    assertFalse(MessageValidator.isStrictUtcDateTime("2026-12-05T10:00:00+02:00"));
+  }
+
+  @Test
   public void noNonControlSchemaPermitsRootControlProperty() throws Exception {
     File schemaDir = new File(SCHEMA_ROOT);
     File[] schemaFiles = schemaDir.listFiles((dir, name) -> name.endsWith(".json"));

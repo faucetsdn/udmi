@@ -145,13 +145,24 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
     }
   }
 
-  private String checkedUpdate(Envelope envelope, Long version, String updated) {
+  private ConfigUpdateResult checkedUpdate(Envelope envelope, Long version, String updated) {
     int configLength = updated.length();
     if (configLength > MAX_CONFIG_LENGTH) {
       throw new AbortLoopException(
           format("Config length %d exceeds maximum %d", configLength, MAX_CONFIG_LENGTH));
     }
     return updateConfig(envelope, updated, version);
+  }
+
+  private static boolean hasConcurrentModificationCause(Throwable error) {
+    Throwable current = error;
+    while (current != null) {
+      if (current instanceof java.util.ConcurrentModificationException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
   }
 
   private void disseminateDifference(Map<String, String> previousRegions,
@@ -240,6 +251,19 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
    */
   @Override
   public String modifyConfig(Envelope envelope, Function<Entry<Long, String>, String> munger) {
+    ConfigUpdateResult result = modifyConfigWithVersion(envelope, null, munger);
+    return result != null ? result.configJson() : null;
+  }
+
+  /**
+   * Modify a device configuration and return both the written JSON and authoritative committed
+   * version. When {@code expectedVersion} is non-null, a concurrent CAS modification fails fast
+   * with {@link ConfigConflictException} carrying the current version (without backoff sleep).
+   */
+  @Override
+  public ConfigUpdateResult modifyConfigWithVersion(Envelope envelope,
+      @org.jetbrains.annotations.Nullable Long expectedVersion,
+      Function<Entry<Long, String>, String> munger) {
     int retryCount = CONFIG_UPDATE_MAX_RETRIES;
     String registryId = envelope.deviceRegistryId;
     String deviceId = envelope.deviceId;
@@ -253,16 +277,26 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
             Entry<Long, String> currentConfig = fetchConfig(registryId, deviceId);
             Long version = ifNotNullGet(currentConfig, Entry::getKey);
             debug("Retrieved config %s/%s #%d", registryId, deviceId, version);
-            String updatedConfig = ifNotNullGet(safeMunge(munger, currentConfig),
-                updated -> checkedUpdate(envelope, version, updated));
+            String munged = safeMunge(munger, currentConfig);
+            ConfigUpdateResult result = munged != null
+                ? checkedUpdate(envelope, version, munged) : null;
             // Preventing a spurious "applied config" message when no changes occurred.
-            if (updatedConfig != null) {
-              debug("Applied config %s/%s #%d", registryId, deviceId, version);
+            if (result != null && result.configJson() != null) {
+              debug("Applied config %s/%s #%d -> #%s", registryId, deviceId, version,
+                  result.version());
             }
-            return updatedConfig;
+            return result;
           } catch (AbortLoopException e) {
             throw e;
           } catch (Exception e) {
+            if (expectedVersion != null && hasConcurrentModificationCause(e)) {
+              Entry<Long, String> latest = fetchConfig(registryId, deviceId);
+              long actualVersion = (latest != null && latest.getKey() != null)
+                  ? latest.getKey() : 0L;
+              throw new ConfigConflictException(format(
+                  "Config updateFrom conflict for %s/%s: expected %d, actual %d",
+                  registryId, deviceId, expectedVersion, actualVersion), actualVersion);
+            }
             if (retryCount <= 0) {
               error("Failed modifying config for %s/%s: %s", registryId, deviceId,
                   friendlyStackTrace(e));
@@ -359,12 +393,20 @@ public abstract class IotAccessBase extends ContainerBase implements IotAccessPr
   }
 
   /**
-   * Exception signaling an optimistic concurrency conflict on configVersion precondition.
+   * Exception signaling an optimistic concurrency conflict on the {@code updateFrom} precondition,
+   * carrying the authoritative current config version.
    */
   public static class ConfigConflictException extends AbortLoopException {
 
-    public ConfigConflictException(String message) {
+    private final long actualVersion;
+
+    public ConfigConflictException(String message, long actualVersion) {
       super(message);
+      this.actualVersion = actualVersion;
+    }
+
+    public long getActualVersion() {
+      return actualVersion;
     }
   }
 

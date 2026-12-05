@@ -1003,13 +1003,14 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long prevVersion) {
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long prevVersion) {
     String registryId = envelope.deviceRegistryId;
     String deviceId = envelope.deviceId;
     DataRef dataRef = registryDeviceRef(registryId, deviceId);
     try {
       String prev = prevVersion != null ? prevVersion.toString() : null;
-      String update = String.valueOf((prevVersion != null ? prevVersion : 0L) + 1L);
+      long nextVersion = (prevVersion != null ? prevVersion : 0L) + 1L;
+      String update = String.valueOf(nextVersion);
 
       Map<String, String> puts = Map.of(
           LAST_CONFIG_KEY, config,
@@ -1026,7 +1027,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
       info("Updated config %s #%s to #%s", dataRef, prev, update);
 
       sendConfigUpdate(registryId, deviceId, config);
-      return config;
+      return new ConfigUpdateResult(config, nextVersion);
     } catch (Exception e) {
       throw new RuntimeException(
           format("While updating config for %s/%s", registryId, deviceId), e);

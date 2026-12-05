@@ -14,6 +14,7 @@ import com.google.udmi.util.JsonUtil;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -24,6 +25,7 @@ import udmi.schema.DiscoveryConfig;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
+import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.GatewayConfig;
@@ -112,6 +114,33 @@ public class MessageDispatcherImplTest {
     assertEquals("model", receivedEnv.subSetKey);
     assertEquals(null, receivedEnv.deviceId);
     assertEquals(1, dispatcher.getHandlerCount(DiscoveryConfig.class));
+  }
+
+  @Test
+  public void explicitPlaneBypassesPojoCoercionAndPreservesChannelCoordinates() throws Exception {
+    MessageDispatcherImpl dispatcher = new TestingDispatcher();
+    CompletableFuture<Object> future = new CompletableFuture<>();
+    dispatcher.registerHandler(Object.class, future::complete);
+    dispatcher.activate();
+
+    Envelope env = new Envelope();
+    env.plane = Plane.DATA;
+    env.deviceRegistryId = MessagePipeTestBase.TEST_REGISTRY;
+    env.deviceId = "AHU-1";
+    env.subType = SubType.CONFIG;
+    env.subFolder = SubFolder.SYSTEM;
+
+    // String "300" must NOT be coerced to integer 300 by SystemConfig POJO binding.
+    Map<String, Object> rawPayload = Map.of(
+        "version", "1.5.7",
+        "timestamp", "2026-12-05T10:00:00Z",
+        "min_loglevel", "300");
+    MessageDispatcherImpl reversed = new MessageDispatcherImpl(getConfiguration(true));
+    reversed.withEnvelope(env).publish(rawPayload);
+
+    Object received = future.get(GET_TIMEOUT_SEC, TimeUnit.SECONDS);
+    assertEquals(true, received instanceof Map, "Expected raw Map without POJO coercion");
+    assertEquals("300", ((Map<?, ?>) received).get("min_loglevel"));
   }
 
   class TestingDispatcher extends MessageDispatcherImpl {

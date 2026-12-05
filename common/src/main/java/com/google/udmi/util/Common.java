@@ -57,8 +57,9 @@ public abstract class Common {
   public static final String DEVICE_ID_KEY = "deviceId";
   public static final String PROVIDER_ID_KEY = "providerId";
   public static final String SUBSET_KEY = "subSetKey";
-  public static final String SCHEMA_VERSION_KEY = "schemaVersion";
-  public static final String CONFIG_VERSION_KEY = "configVersion";
+  public static final String CONTENT_KEY = "content";
+  public static final String PLANE_KEY = "plane";
+  public static final String UPDATE_FROM_KEY = "updateFrom";
   public static final String PRINCIPAL_KEY = "principal";
   public static final String DEVICE_GUID_KEY = "deviceGuid";
   public static final String DEVICE_NUM_KEY = "deviceNumId";

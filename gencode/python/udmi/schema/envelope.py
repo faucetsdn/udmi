@@ -5,9 +5,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from ._base import DataModel
+
+
+class Plane(Enum):
+    """
+    Message plane separating domain payloads from control-plane directives
+    """
+
+    data = 'data'
+    control = 'control'
 
 
 class SubFolder(Enum):
@@ -59,14 +68,14 @@ class Envelope(DataModel):
     deviceRegistryLocation: Optional[str] = None
     projectId: Optional[str] = None
     payload: Optional[str] = None
+    content: Optional[Dict[str, Any]] = None
+    plane: Optional[Plane] = None
     source: Optional[str] = None
     gatewayId: Optional[str] = None
     transactionId: Optional[str] = None
     principal: Optional[str] = None
     publishTime: Optional[str] = None
     updateFrom: Optional[str] = None
-    schemaVersion: Optional[str] = None
-    configVersion: Optional[str] = None
     rawFolder: Optional[str] = None
     subFolder: Optional[SubFolder] = None
     subType: Optional[SubType] = None

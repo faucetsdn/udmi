@@ -117,6 +117,7 @@ public class UufiControlBlock {
 
         DELETED("deleted"),
         MISSING("missing"),
+        CONFLICT("conflict"),
         ERROR("error");
         private final String value;
         private final static Map<String, UufiControlBlock.Result> CONSTANTS = new HashMap<String, UufiControlBlock.Result>();

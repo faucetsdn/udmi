@@ -14,9 +14,15 @@ trap 'echo "pull_mqtt (PID $$) received SIGINT at $(date -u -Is)" >&2' SIGINT
 project_spec=$1
 shift
 
-# Parse project_id from project_spec
+# Parse project_id and optional UUFI topic prefix from project_spec
 spec_clean=${project_spec#//mqtt/}
 spec_clean=${spec_clean%%%*}
+uufi_prefix=""
+if [[ $spec_clean == */* ]]; then
+    uufi_prefix=${spec_clean#*/}
+    uufi_prefix=${uufi_prefix#/}
+    uufi_prefix=${uufi_prefix%/}
+fi
 projectId=$(echo "$spec_clean" | tr '/' ' ' | awk '{print $1}')
 projectId=${projectId%+*}
 projectId=${projectId%@*}
@@ -28,7 +34,11 @@ registry_id=${project_spec##*%}
 source $UDMI_ROOT/etc/mosquitto_ctrl.sh
 
 topic_filter_udmi="/r/${registry_id}/d/+/#"
-topic_filter_uufi="/uufi/#"
+if [[ -n $uufi_prefix ]]; then
+    topic_filter_uufi="/${uufi_prefix}/uufi/#"
+else
+    topic_filter_uufi="/uufi/#"
+fi
 
 echo "Starting mqtt message capture at $(date -u -Is) on topics $topic_filter_udmi and $topic_filter_uufi" >&2
 
@@ -119,15 +129,47 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
             fi
         fi
 
+        if [[ $uufi_idx -ge 0 ]]; then
+            subFolder=$(echo "$subFolder" | xargs)
+            subType=$(echo "$subType" | xargs)
+            subSetKey=$(echo "$subSetKey" | xargs)
+            # Unwrap UUFI MQTT JSON envelopes: promote envelope headers and move .content to .payload.
+            jq -n \
+              --arg devId "$deviceId" \
+              --arg regId "$registryId" \
+              --arg subF "$subFolder" \
+              --arg subT "$subType" \
+              --arg subK "$subSetKey" \
+              --arg ts "$timestamp" \
+              --arg rawPayload "$payload" \
+              '(try ($rawPayload | fromjson) catch $rawPayload) as $parsed |
+               ({}
+                + (if $devId != "" then {deviceId: $devId} else {} end)
+                + (if $regId != "" then {deviceRegistryId: $regId} else {} end)
+                + (if $subF != "" then {subFolder: $subF} else {} end)
+                + (if $subT != "" then {subType: $subT} else {} end)
+                + (if $subK != "" then {subSetKey: $subK} else {} end)
+                + (if $ts != "" then {publishTime: $ts} else {} end)) as $topicEnv |
+               if ($parsed | type) == "object" and ($parsed | has("content")) then
+                 {
+                   envelope: ($topicEnv + ($parsed | del(.content) | with_entries(select(.value != null and .value != "")))),
+                   payload: $parsed.content
+                 }
+               else
+                 {
+                   envelope: $topicEnv,
+                   payload: $parsed
+                 }
+               end' -c
+            continue
+        fi
+
         subFolder=$(echo $subFolder | xargs)  # Trim whitespace
         [[ -n $subFolder ]] || subFolder=update
 
         subType=$(echo $subType | xargs)
         [[ -n $subType ]] || subType=events
         [[ $subType != "null" ]] || subType=events
-
-        subSetKey=$(echo "$subSetKey" | xargs)
-
 
         if [[ $deviceId == "" ]]; then
             deviceId=empty
@@ -139,19 +181,18 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
           --arg regId "$registryId" \
           --arg subF "$subFolder" \
           --arg subT "$subType" \
-          --arg subK "$subSetKey" \
           --arg ts "$timestamp" \
           --arg projId "$projectId" \
           --arg rawPayload "$payload" \
           '{
-            envelope: ({
+            envelope: {
               deviceId: $devId,
               deviceRegistryId: $regId,
               subFolder: $subF,
               subType: $subT,
               publishTime: $ts,
               projectId: $projId
-            } + (if $subK != "" then {subSetKey: $subK} else {} end)),
+            },
             payload: (try ($rawPayload | fromjson) catch $rawPayload)
           }' -c
     done

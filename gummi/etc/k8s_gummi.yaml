@@ -157,7 +157,7 @@ spec:
         - name: MQTT_PORT
           value: "8883"
         - name: TARGET_PROJECT
-          value: //mqtt/mosquitto:8883
+          value: mqtts://mosquitto:8883
         - name: SSL_SECRETS_DIR
           value: /etc/udmis/certs
         ports:
