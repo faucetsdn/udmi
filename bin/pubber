@@ -146,6 +146,18 @@ if [[ $iot_provider == clearblade ]]; then
     broker_hostname=${cloud_region}-mqtt.clearblade.com
 elif [[ $iot_provider == gbos ]]; then
     broker_hostname=mqtt.bos.goog
+elif [[ $iot_provider == jwt ]]; then
+    if [[ -f ${site_model:-}/reflector/ca.crt \
+          && "$broker_hostname" != *.bos.goog \
+          && "$broker_hostname" != *.googleapis.com \
+          && "$broker_hostname" != *.clearblade.com \
+          && "$broker_hostname" != *.ltsapis.goog ]]; then
+        transport=\"ssl\"
+    fi
+    if [[ -n ${site_model:-} && -f "$site_model/devices/$device_id/metadata.json" ]]; then
+        gateway_id=$(jq -r .gateway.gateway_id "$site_model/devices/$device_id/metadata.json") || true
+        [[ -z $gateway_id || $gateway_id == null ]] || target_id=$gateway_id
+    fi
 elif [[ $iot_provider == mqtt ]]; then
     [[ -n $broker_hostname ]] || broker_hostname=$project_target
     gateway_id=$(jq -r .gateway.gateway_id $site_model/devices/$device_id/metadata.json) || true
