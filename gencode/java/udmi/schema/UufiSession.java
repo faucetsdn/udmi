@@ -34,14 +34,6 @@ public class UufiSession {
     @JsonPropertyDescription("Version of the UDMI schema")
     public String version;
     /**
-     * Deployed UUFI protocol/service version identifier
-     * (Required)
-     * 
-     */
-    @JsonProperty("uufi_version")
-    @JsonPropertyDescription("Deployed UUFI protocol/service version identifier")
-    public String uufi_version;
-    /**
      * Minimum supported functional capability version
      * (Required)
      * 
@@ -62,7 +54,6 @@ public class UufiSession {
     public int hashCode() {
         int result = 1;
         result = ((result* 31)+((this.functions_max == null)? 0 :this.functions_max.hashCode()));
-        result = ((result* 31)+((this.uufi_version == null)? 0 :this.uufi_version.hashCode()));
         result = ((result* 31)+((this.version == null)? 0 :this.version.hashCode()));
         result = ((result* 31)+((this.functions_min == null)? 0 :this.functions_min.hashCode()));
         result = ((result* 31)+((this.timestamp == null)? 0 :this.timestamp.hashCode()));
@@ -78,7 +69,7 @@ public class UufiSession {
             return false;
         }
         UufiSession rhs = ((UufiSession) other);
-        return ((((((this.functions_max == rhs.functions_max)||((this.functions_max!= null)&&this.functions_max.equals(rhs.functions_max)))&&((this.uufi_version == rhs.uufi_version)||((this.uufi_version!= null)&&this.uufi_version.equals(rhs.uufi_version))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.functions_min == rhs.functions_min)||((this.functions_min!= null)&&this.functions_min.equals(rhs.functions_min))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))));
+        return (((((this.functions_max == rhs.functions_max)||((this.functions_max!= null)&&this.functions_max.equals(rhs.functions_max)))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.functions_min == rhs.functions_min)||((this.functions_min!= null)&&this.functions_min.equals(rhs.functions_min))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))));
     }
 
 }

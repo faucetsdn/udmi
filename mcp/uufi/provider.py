@@ -25,6 +25,7 @@ common_py = os.path.join(repo_root, "common", "src", "main", "python")
 if os.path.exists(common_py) and common_py not in sys.path:
     sys.path.insert(0, common_py)
 
+from mcp.uufi.errors import UUFIControlError
 import paho.mqtt.client as mqtt
 from udmi.common.site_model import find_ca_file, find_cert_file
 
@@ -65,49 +66,6 @@ VALID_SUB_FOLDERS = frozenset(
 )
 
 
-class UUFIControlError(RuntimeError):
-    """Structured exception raised on terminal UUFI control error or CAS conflict replies."""
-
-    def __init__(
-        self,
-        operation: str,
-        result: str,
-        category: str,
-        level: int,
-        message: str,
-        detail: Optional[str] = None,
-        update_from: Optional[str] = None,
-    ):
-        self.operation = operation
-        self.result = result
-        self.category = category
-        self.level = level
-        self.control_message = message
-        self.detail = detail
-        self.update_from = update_from
-        suffix = f" ({detail})" if detail else ""
-        ver_suffix = f" [update_from={update_from}]" if update_from is not None else ""
-        super().__init__(
-            f"UUFI {operation} {result} [{category}, level={level}]: "
-            f"{message}{suffix}{ver_suffix}"
-        )
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes structured error attributes for JSON-RPC error data."""
-        data: Dict[str, Any] = {
-            "operation": self.operation,
-            "result": self.result,
-            "category": self.category,
-            "level": self.level,
-            "message": self.control_message,
-        }
-        if self.detail is not None:
-            data["detail"] = self.detail
-        if self.update_from is not None:
-            data["update_from"] = self.update_from
-        return data
-
-
 class UUFIProvider:
     """Provider encapsulating UUFI messaging, session queries, scoped CRUD, and event streams."""
 
@@ -128,7 +86,7 @@ class UUFIProvider:
         self.configured_registry = registry_id
         self.active_registry = registry_id or "default"
         self.handshake_status = "UNINITIALIZED"
-        self.uufi_version: Optional[str] = None
+        self.version: Optional[str] = None
         self.functions_min: Optional[int] = None
         self.functions_max: Optional[int] = None
         self.offline_capture = offline_capture
@@ -606,7 +564,7 @@ class UUFIProvider:
                 "principal": self.principal,
                 "handshake_status": self.handshake_status,
                 "active_registry": self.active_registry,
-                "uufi_version": self.uufi_version,
+                "version": self.version,
                 "functions_min": self.functions_min,
                 "functions_max": self.functions_max,
                 "buffered_events_count": len(self._event_buffer),
@@ -632,7 +590,7 @@ class UUFIProvider:
             "principal": self.principal,
             "handshake_status": self.handshake_status,
             "active_registry": self.active_registry,
-            "uufi_version": self.uufi_version,
+            "version": self.version,
             "functions_min": self.functions_min,
             "functions_max": self.functions_max,
             "buffered_events_count": len(self._event_buffer),
@@ -648,6 +606,8 @@ class UUFIProvider:
         if msg_principal and msg_principal != self.principal:
             return
         if attributes.get("plane") not in VALID_PLANES:
+            return
+        if "payload" in attributes:
             return
 
         try:
@@ -692,6 +652,30 @@ class UUFIProvider:
         sub_type = data.get("subType")
         sub_folder = data.get("subFolder")
         if not sub_type or not sub_folder:
+            return
+
+        expected_prefix = f"/{self.prefix}/uufi/" if self.prefix else "/uufi/"
+        if not isinstance(topic, str) or not topic.startswith(expected_prefix):
+            return
+        (
+            topic_reg,
+            topic_dev,
+            topic_sub_type,
+            topic_sub_folder,
+            topic_sub_set_key,
+        ) = self._parse_uufi_topic_segments(topic)
+        if (
+            not topic_sub_type
+            or not topic_sub_folder
+            or (topic_reg, topic_dev, topic_sub_type, topic_sub_folder, topic_sub_set_key)
+            != (
+                data.get("deviceRegistryId"),
+                data.get("deviceId"),
+                sub_type,
+                sub_folder,
+                data.get("subSetKey"),
+            )
+        ):
             return
 
         self._process_inbound_message(topic, data, inner_content)
@@ -770,7 +754,16 @@ class UUFIProvider:
                             else None
                         )
                         if result_val is None:
-                            slot.setdefault("progress", []).append(inner_content)
+                            level = status.get("level") if isinstance(status, dict) else None
+                            if (
+                                isinstance(control_block, dict)
+                                and "action" not in control_block
+                                and isinstance(status, dict)
+                                and isinstance(level, int)
+                                and not isinstance(level, bool)
+                                and level <= 499
+                            ):
+                                slot.setdefault("progress", []).append(inner_content)
                         elif isinstance(result_val, str) and result_val in VALID_CONTROL_RESULTS:
                             if result_val in ("error", "conflict"):
                                 slot["control_error"] = {
@@ -916,12 +909,12 @@ class UUFIProvider:
                     self._raise_control_error("session query", slot["control_error"])
                 if slot and slot.get("response"):
                     resp_content = slot["response"]["content"]
-                    uufi_version = resp_content.get("uufi_version")
+                    version = resp_content.get("version")
                     functions_min = resp_content.get("functions_min")
                     functions_max = resp_content.get("functions_max")
                     if (
-                        not isinstance(uufi_version, str)
-                        or not uufi_version
+                        not isinstance(version, str)
+                        or not version
                         or not isinstance(functions_min, int)
                         or isinstance(functions_min, bool)
                         or not isinstance(functions_max, int)
@@ -932,13 +925,13 @@ class UUFIProvider:
                         raise RuntimeError(
                             f"Invalid UUFI session reply payload: {resp_content!r}"
                         )
-                    self.uufi_version = uufi_version
+                    self.version = version
                     self.functions_min = functions_min
                     self.functions_max = functions_max
                     self.handshake_status = "ACTIVE"
                     return {
                         "status": "ACTIVE",
-                        "uufi_version": uufi_version,
+                        "version": version,
                         "functions_min": functions_min,
                         "functions_max": functions_max,
                         "transaction_id": tx_id,
@@ -1039,6 +1032,29 @@ class UUFIProvider:
                         self._raise_control_error(channel_label, slot["control_error"])
                     if slot and slot.get("response"):
                         resp_env = slot["response"].get("envelope") or {}
+                        resp_content = slot["response"]["content"]
+                        if resp_env.get("plane") != "data":
+                            control_block = (
+                                resp_content.get("control")
+                                if isinstance(resp_content, dict)
+                                else None
+                            )
+                            result_val = (
+                                control_block.get("result")
+                                if isinstance(control_block, dict)
+                                else None
+                            )
+                            raise UUFIControlError(
+                                operation=channel_label,
+                                result=result_val if isinstance(result_val, str) else "error",
+                                category="validation.device.schema",
+                                level=500,
+                                message=(
+                                    f"Unexpected {resp_env.get('plane')!r} plane reply "
+                                    f"(control.result={result_val!r})"
+                                ),
+                                update_from=resp_env.get("updateFrom"),
+                            )
                         ack_result: Dict[str, Any] = {
                             "status": "ACKNOWLEDGED",
                             "topic": topic,
@@ -1047,7 +1063,7 @@ class UUFIProvider:
                             "registry_id": registry_id,
                             "device_id": device_id,
                             "sub_folder": sub_folder,
-                            "ack": slot["response"]["content"],
+                            "ack": resp_content,
                             "progress": list(slot.get("progress", [])),
                         }
                         if sub_set_key is not None:
@@ -1142,6 +1158,18 @@ class UUFIProvider:
                     if slot and slot.get("response"):
                         resp_content = slot["response"]["content"]
                         resp_env = slot["response"].get("envelope") or {}
+                        if resp_env.get("plane") != "control":
+                            raise UUFIControlError(
+                                operation=f"{channel_label} delete",
+                                result="error",
+                                category="validation.device.schema",
+                                level=500,
+                                message=(
+                                    f"Unexpected {resp_env.get('plane')!r} plane reply "
+                                    f"for {channel_label} delete"
+                                ),
+                                update_from=resp_env.get("updateFrom"),
+                            )
                         control_block = (
                             resp_content.get("control")
                             if isinstance(resp_content, dict)
@@ -1153,9 +1181,16 @@ class UUFIProvider:
                             else None
                         )
                         if result_val not in ("deleted", "missing"):
-                            raise RuntimeError(
-                                f"Unexpected delete_config result for {channel_label}: "
-                                f"{result_val!r}"
+                            raise UUFIControlError(
+                                operation=f"{channel_label} delete",
+                                result=result_val if isinstance(result_val, str) else "error",
+                                category="validation.device.schema",
+                                level=500,
+                                message=(
+                                    f"Unexpected delete_config result for {channel_label}: "
+                                    f"{result_val!r}"
+                                ),
+                                update_from=resp_env.get("updateFrom"),
                             )
                         del_result: Dict[str, Any] = {
                             "status": "ACKNOWLEDGED",

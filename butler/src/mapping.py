@@ -308,7 +308,6 @@ def run_mapping(
         topic_msg_pairs = []
         for out in outputs:
             dev_id = out["deviceId"]
-            tx_id = f"TXN-{uuid.uuid4().hex[:8]}"
             source_id = "butler"
             model = out["model"]
             update_from = out.get("updateFrom", "")
@@ -326,6 +325,7 @@ def run_mapping(
                 subfolders_to_publish.append(("localnet", {"version": "1.5.7", "timestamp": now, "families": {}}))
 
             for sub_folder, sub_content in subfolders_to_publish:
+                tx_id = f"TXN-{uuid.uuid4().hex[:8]}"
                 msg = {
                     "plane": "data",
                     "subType": "propose",
@@ -338,13 +338,18 @@ def run_mapping(
                     "principal": source_id,
                     "content": sub_content,
                 }
-                if connection.project:
+                if connection.provider == "pubsub" and connection.project:
                     msg["projectId"] = connection.project
                 if update_from:
                     msg["updateFrom"] = update_from
                 topics = connection.get_propose_topics(dev_id, sub_folder)
                 for t in topics:
-                    topic_msg_pairs.append((t, msg))
+                    payload = (
+                        msg
+                        if ("/uufi/" in t and not t.startswith("/devices/"))
+                        else sub_content
+                    )
+                    topic_msg_pairs.append((t, payload))
 
                 if butler:
                     try:

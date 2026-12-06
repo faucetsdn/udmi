@@ -10,7 +10,7 @@ __all__ = ["UUFIControlError", "UUFIProvider", "UUFIClient", "UUFIMcpServer"]
 
 def __getattr__(name):
     if name == "UUFIControlError":
-        from mcp.uufi.provider import UUFIControlError
+        from mcp.uufi.errors import UUFIControlError
         return UUFIControlError
     if name == "UUFIClient":
         from mcp.uufi.client import UUFIClient

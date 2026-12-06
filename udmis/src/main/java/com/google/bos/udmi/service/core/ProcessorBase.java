@@ -25,7 +25,6 @@ import static udmi.schema.Envelope.SubFolder.UPDATE;
 
 import com.google.bos.udmi.service.access.IotAccessBase;
 import com.google.bos.udmi.service.core.DeviceConfigService.ConfigMutationResult;
-import com.google.bos.udmi.service.core.DeviceConfigService.ScopedEntrySpec;
 import com.google.bos.udmi.service.messaging.ConfigUpdate;
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
@@ -40,7 +39,6 @@ import com.google.bos.udmi.service.pod.SimpleHandler;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.common.collect.ImmutableList;
 import com.google.udmi.util.Common;
-import com.google.udmi.util.JsonUtil;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
@@ -156,15 +154,6 @@ public abstract class ProcessorBase extends ContainerBase implements SimpleHandl
 
   protected String processConfigChange(Envelope envelope, Object payload, Date newLastStart) {
     // Internal reflector/state path (preserves legacy sequencer backdoors).
-    if (newLastStart == null && envelope.subSetKey != null) {
-      ScopedEntrySpec spec =
-          DeviceConfigService.validateScopedConfigRequest(envelope.subFolder, envelope.subSetKey);
-      Map<String, Object> entry = DeviceConfigService.validateAndNormalizeScopedConfigNode(
-          JsonUtil.OBJECT_MAPPER.valueToTree(payload), spec);
-      ConfigMutationResult result = DeviceConfigService.applyScopedEntryConfigChange(
-          iotAccess, envelope, entry, spec, false, this::debug);
-      return reflectConfigUpdate(envelope, result.configJson(), null, true);
-    }
     ConfigMutationResult result = DeviceConfigService.applyWholeBlockConfigChange(
         iotAccess, envelope, payload, newLastStart, true, false, this::debug, this::warn);
     return reflectConfigUpdate(envelope, result.configJson(), newLastStart, false);

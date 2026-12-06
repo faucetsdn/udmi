@@ -12,7 +12,8 @@ import sys
 from typing import Any, Dict, Optional, Type
 import urllib.parse
 
-from mcp.uufi.provider import UUFIControlError, UUFIProvider
+from mcp.uufi.errors import UUFIControlError
+from mcp.uufi.provider import UUFIProvider
 
 JSONRPC_CONTROL_ERROR_CODE = -32000
 JSONRPC_CONTROL_CONFLICT_CODE = -32001
@@ -35,7 +36,7 @@ MCP_TOOLS = [
         "name": "handshake",
         "description": (
             "Execute single-channel UUFI session/liveness query (plane='control', "
-            "control.action='query') on /uufi/c/config/udmi and return uufi_version and "
+            "control.action='query') on /uufi/c/config/udmi and return version and "
             "supported functions_min/functions_max."
         ),
         "inputSchema": {

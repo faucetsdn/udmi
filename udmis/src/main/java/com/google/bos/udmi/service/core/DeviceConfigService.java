@@ -305,20 +305,7 @@ final class DeviceConfigService {
   static ConfigMutationResult applyScopedEntryConfigChange(IotAccessBase iotAccess,
       Envelope envelope, @Nullable Map<String, Object> entryMap, ScopedEntrySpec spec,
       Consumer<String> debugLogger) {
-    return applyScopedEntryConfigChange(iotAccess, envelope, entryMap, spec, true, debugLogger);
-  }
-
-  static ConfigMutationResult applyScopedEntryConfigChange(IotAccessBase iotAccess,
-      Envelope envelope, @Nullable Map<String, Object> entryMap, ScopedEntrySpec spec,
-      boolean requireSticky, Consumer<String> debugLogger) {
     requireConfigDeviceId(envelope);
-    if (!requireSticky) {
-      debugLogger.accept(format("Modifying device config %s/%s/%s %s", envelope.deviceRegistryId,
-          envelope.deviceId, envelope.subFolder, envelope.transactionId));
-      String updated = iotAccess.modifyConfig(envelope, previous ->
-          updateScopedEntryConfig(previous, envelope, entryMap, spec, null, debugLogger));
-      return new ConfigMutationResult(updated, null);
-    }
     requireStickyConfigSupport(iotAccess, envelope);
     String expectedUpdateFrom = normalizeExpectedUpdateFrom(envelope.updateFrom);
     Long casHint = parseNumericHint(expectedUpdateFrom);

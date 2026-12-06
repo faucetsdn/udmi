@@ -80,6 +80,7 @@ from .options_pubber import *
 from .persistent_device import *
 from .properties import *
 from .query_cloud import *
+from .session_uufi import *
 from .site_externals_link import *
 from .site_metadata import *
 from .state import *
@@ -103,4 +104,3 @@ from .state_validation_capability import *
 from .state_validation_feature import *
 from .state_validation_schema import *
 from .state_validation_sequence import *
-from .uufi_session import *

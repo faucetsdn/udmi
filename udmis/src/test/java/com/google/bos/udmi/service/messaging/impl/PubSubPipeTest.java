@@ -1,32 +1,42 @@
 package com.google.bos.udmi.service.messaging.impl;
 
 import static com.google.udmi.util.JsonUtil.fromString;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.api.core.ApiFutures;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
+import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.cloud.pubsub.v1.AckReplyConsumer;
 import com.google.cloud.pubsub.v1.Publisher;
+import com.google.cloud.pubsub.v1.Subscriber;
 import com.google.common.base.Strings;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 import com.google.pubsub.v1.PubsubMessage;
+import com.google.udmi.util.MessageValidator;
 import java.util.Date;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import udmi.schema.Category;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
+import udmi.schema.UdmiConfig;
 import udmi.schema.UufiControl;
 import udmi.schema.UufiControlBlock;
 import udmi.schema.UufiControlBlock.Action;
@@ -230,5 +240,111 @@ public class PubSubPipeTest extends MessagePipeTestBase {
     } finally {
       pipe.shutdown();
     }
+  }
+
+  private PubsubMessage captureStartupMessage(String name, String recvId, String sendId) {
+    Publisher mockPublisher = mock(Publisher.class);
+    when(mockPublisher.getTopicNameString()).thenReturn("projects/test-proj/topics/" + sendId);
+    when(mockPublisher.publish(any(PubsubMessage.class)))
+        .thenReturn(ApiFutures.immediateFuture("hello-1"));
+
+    Subscriber mockSubscriber = mock(Subscriber.class);
+    if (recvId != null) {
+      when(mockSubscriber.getSubscriptionNameString())
+          .thenReturn("projects/test-proj/subscriptions/" + recvId);
+      when(mockSubscriber.stopAsync()).thenReturn(mockSubscriber);
+    }
+
+    EndpointConfiguration config = new EndpointConfiguration();
+    config.name = name;
+    config.protocol = Protocol.PUBSUB;
+    config.hostname = "test-proj";
+    config.recv_id = recvId;
+    config.send_id = sendId;
+
+    PubSubPipe pipe = new PubSubPipe(config) {
+      @Override
+      Publisher getPublisher(String topicName) {
+        return mockPublisher;
+      }
+
+      @Override
+      Subscriber getSubscriber(String subName) {
+        return mockSubscriber;
+      }
+    };
+    try {
+      ArgumentCaptor<PubsubMessage> captor = ArgumentCaptor.forClass(PubsubMessage.class);
+      verify(mockPublisher, times(1)).publish(captor.capture());
+      return captor.getValue();
+    } finally {
+      pipe.shutdown();
+    }
+  }
+
+  private void assertUufiStartupBroadcast(MessageValidator validator, PubsubMessage msg,
+      String expectedContainerId) {
+    Map<String, String> attrs = msg.getAttributesMap();
+    String body = msg.getData().toStringUtf8();
+    List<String> envelopeErrors = validator.validateObject("envelope", attrs);
+    List<String> bodyErrors = validator.validateMessage("control_uufi", body);
+
+    assertAll("UUFI startup broadcast for " + expectedContainerId + " attrs=" + attrs,
+        () -> assertEquals("control", attrs.get("plane")),
+        () -> assertEquals("udmis", attrs.get("source")),
+        () -> assertEquals("config", attrs.get("subType")),
+        () -> assertEquals("udmi", attrs.get("subFolder")),
+        () -> assertFalse(attrs.containsKey("principal")),
+        () -> assertFalse(attrs.containsKey("deviceRegistryId")),
+        () -> assertFalse(attrs.containsKey("deviceId")),
+        () -> assertTrue(MessageValidator.isStrictUtcDateTime(attrs.get("publishTime")),
+            "Expected strict UTC Z publishTime, got " + attrs.get("publishTime")),
+        () -> assertEquals(List.of(), envelopeErrors, "Envelope validation errors"),
+        () -> assertEquals(List.of(), bodyErrors, "control_uufi validation errors")
+    );
+
+    UufiControl decoded = fromString(UufiControl.class, body);
+    assertEquals(UdmiServicePod.UDMI_VERSION, decoded.version);
+    assertNotNull(decoded.timestamp);
+    assertNotNull(decoded.control);
+    assertNull(decoded.control.action);
+    assertNull(decoded.control.result);
+    assertNotNull(decoded.control.status);
+    assertEquals(Category.SYSTEM_BASE_START, decoded.control.status.category);
+    assertEquals(300, decoded.control.status.level);
+    assertEquals("UUFI publisher started (" + expectedContainerId + ")",
+        decoded.control.status.message);
+    assertEquals(decoded.timestamp, decoded.control.status.timestamp);
+  }
+
+  private void assertLegacyStartupHello(PubsubMessage msg) {
+    Map<String, String> attrs = msg.getAttributesMap();
+    assertFalse(attrs.containsKey("plane"));
+    assertFalse(attrs.containsKey("source"));
+    assertEquals("config", attrs.get("subType"));
+    assertEquals("udmi", attrs.get("subFolder"));
+    assertNotNull(attrs.get("publishTime"));
+
+    UdmiConfig decoded = fromString(UdmiConfig.class, msg.getData().toStringUtf8());
+    assertNotNull(decoded.setup);
+    assertEquals(UdmiServicePod.UDMI_VERSION, decoded.setup.udmi_version);
+  }
+
+  @Test
+  public void uufiOutputPipesEmitControlBroadcastAndNonUufiEmitLegacyHello() {
+    MessageValidator validator = MessageValidator.strictFromClasspath("schema");
+
+    PubsubMessage uufiSidecar = captureStartupMessage("uufi", null, "udmi_uufi");
+    PubsubMessage uufiEvents = captureStartupMessage("uufi_events", "udmi_target-uufi",
+        "udmi_uufi");
+    PubsubMessage uufiMain = captureStartupMessage("uufi", "udmi_uufi-udmis", "udmi_target");
+    PubsubMessage statePipe = captureStartupMessage("state", "udmi_state-udmis", "udmi_target");
+
+    assertAll(
+        () -> assertUufiStartupBroadcast(validator, uufiSidecar, "uufi"),
+        () -> assertUufiStartupBroadcast(validator, uufiEvents, "uufi_events"),
+        () -> assertLegacyStartupHello(uufiMain),
+        () -> assertLegacyStartupHello(statePipe)
+    );
   }
 }

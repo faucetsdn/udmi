@@ -557,7 +557,7 @@ public class UufiIngressProcessor extends ProcessorBase {
       Map<String, Object> entryMap =
           DeviceConfigService.validateAndNormalizeScopedConfigNode(bodyNode, scopedSpec);
       mutation = DeviceConfigService.applyScopedEntryConfigChange(
-          iotAccess, innerEnvelope, entryMap, scopedSpec, true, this::debug);
+          iotAccess, innerEnvelope, entryMap, scopedSpec, this::debug);
       reflectConfigUpdate(innerEnvelope, mutation.configJson(), null, true);
     } else {
       scopedSpec = null;
@@ -644,7 +644,7 @@ public class UufiIngressProcessor extends ProcessorBase {
       ScopedEntrySpec spec = DeviceConfigService.validateScopedConfigRequest(
           innerEnvelope.subFolder, innerEnvelope.subSetKey);
       mutation = DeviceConfigService.applyScopedEntryConfigChange(
-          iotAccess, innerEnvelope, null, spec, true, this::debug);
+          iotAccess, innerEnvelope, null, spec, this::debug);
     } else {
       DeviceConfigService.validateSubBlockDeleteFolder(innerEnvelope.subFolder);
       mutation = DeviceConfigService.applySubBlockConfigDelete(
@@ -696,7 +696,6 @@ public class UufiIngressProcessor extends ProcessorBase {
     UufiSession session = new UufiSession();
     session.timestamp = CleanDateFormat.cleanDate();
     session.version = UDMI_VERSION;
-    session.uufi_version = UDMI_VERSION;
     session.functions_min = ContainerBase.FUNCTIONS_VERSION_MIN;
     session.functions_max = ContainerBase.FUNCTIONS_VERSION_MAX;
     Envelope replyEnvelope = makeReplyEnvelope(

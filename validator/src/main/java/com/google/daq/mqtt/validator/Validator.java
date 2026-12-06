@@ -164,7 +164,7 @@ public class Validator {
       SubFolder.DISCOVERY.value(), "state_discovery_family",
       SubFolder.BLOBSET.value(), "state_blobset_blob");
   private static final String CONTROL_UUFI_SCHEMA = "control_uufi";
-  private static final String SESSION_UUFI_SCHEMA = "uufi_session";
+  private static final String SESSION_UUFI_SCHEMA = "session_uufi";
   private static final String UNSUPPORTED_SUBSET_SUFFIX = "_unsupported_subset";
 
   private static final long DEFAULT_INTERVAL_SEC = 60;

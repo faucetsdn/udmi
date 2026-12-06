@@ -5,8 +5,6 @@ import static com.google.bos.udmi.service.core.UufiIngressProcessor.copyCoordina
 import static com.google.bos.udmi.service.core.UufiIngressProcessor.isExcludedErrorChannel;
 import static com.google.bos.udmi.service.core.UufiIngressProcessor.publishUufiFrame;
 import static com.google.bos.udmi.service.pod.UdmiServicePod.UDMI_VERSION;
-import static com.google.udmi.util.GeneralUtils.catchToNull;
-import static com.google.udmi.util.GeneralUtils.deepCopy;
 import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
 import static com.google.udmi.util.JsonUtil.convertTo;
 import static com.google.udmi.util.JsonUtil.isoConvert;
@@ -15,31 +13,42 @@ import static java.util.Optional.ofNullable;
 
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.ModelUpdate;
-import com.google.bos.udmi.service.messaging.StateUpdate;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.udmi.util.Common;
-import java.util.Arrays;
 import java.util.Map;
+import java.util.Set;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
-import udmi.schema.State;
 import udmi.schema.SystemModel;
 
 /**
  * Unsolicited outbound broadcast processor for the Unified UDMI Functional Interface (UUFI).
  *
- * <p>Emits {@code events/*}, sharded {@code state/*} (excluding {@code error}), and sharded
- * {@code model/system} frames on {@code plane="data"} with {@code source="udmis"} and no
- * {@code principal}. {@code config/*} and {@code model/cloud} are request-reply only and are not
- * broadcast.
+ * <p>Emits allowlisted {@code events/*}, already-sharded allowlisted {@code state/*} (excluding
+ * {@code error}), and sharded {@code model/system} frames on {@code plane="data"} with
+ * {@code source="udmis"} and no {@code principal}. Raw {@code state}, monolithic
+ * {@code state/update}, {@code config/*}, and {@code model/cloud} are not broadcast.
  */
 @ComponentName("uufi_broadcast")
 public class UufiBroadcastProcessor extends ProcessorBase {
+
+  private static final Set<SubFolder> BROADCAST_SUBFOLDERS = Set.of(
+      SubFolder.SYSTEM,
+      SubFolder.GATEWAY,
+      SubFolder.DISCOVERY,
+      SubFolder.LOCALNET,
+      SubFolder.BLOBSET,
+      SubFolder.POINTSET,
+      SubFolder.VALIDATION,
+      SubFolder.MAPPING,
+      SubFolder.MONITORING,
+      SubFolder.STREAMS
+  );
 
   private boolean pubSubProtocol;
 
@@ -82,12 +91,6 @@ public class UufiBroadcastProcessor extends ProcessorBase {
       return;
     }
 
-    if (envelope.subType == SubType.STATE
-        && (envelope.subFolder == null || envelope.subFolder == SubFolder.UPDATE)) {
-      shardStateUpdate(envelope, message);
-      return;
-    }
-
     if (envelope.subType == SubType.MODEL && envelope.subFolder == SubFolder.UPDATE) {
       shardModelUpdate(envelope, message);
       return;
@@ -98,8 +101,8 @@ public class UufiBroadcastProcessor extends ProcessorBase {
       return;
     }
 
-    boolean isAllowed = envelope.subType == SubType.EVENTS
-        || envelope.subType == SubType.STATE
+    boolean isAllowed = ((envelope.subType == SubType.EVENTS || envelope.subType == SubType.STATE)
+        && BROADCAST_SUBFOLDERS.contains(envelope.subFolder))
         || (envelope.subType == SubType.MODEL && envelope.subFolder == SubFolder.SYSTEM);
     if (!isAllowed) {
       debug("Dropping non-broadcast message %s/%s on %s",
@@ -119,41 +122,6 @@ public class UufiBroadcastProcessor extends ProcessorBase {
 
     debug("Broadcasting %s/%s to UUFI clients", uufiEnvelope.subType, uufiEnvelope.subFolder);
     publishUufiFrame(this, pubSubProtocol, uufiEnvelope, message);
-  }
-
-  private void shardStateUpdate(Envelope envelope, Object message) {
-    final StateUpdate stateUpdate;
-    try {
-      stateUpdate = convertTo(StateUpdate.class, message);
-    } catch (Exception e) {
-      error("Error converting monolithic outbound state update: " + friendlyStackTrace(e));
-      return;
-    }
-    if (stateUpdate == null) {
-      return;
-    }
-    Arrays.stream(State.class.getFields()).forEach(field -> {
-      try {
-        Object fieldMessage = field.get(stateUpdate);
-        if (fieldMessage == null) {
-          return;
-        }
-        SubFolder subFolder = catchToNull(() -> SubFolder.fromValue(field.getName()));
-        if (subFolder == null || subFolder == SubFolder.ERROR) {
-          return;
-        }
-        Map<String, Object> shardedPayload = toMap(fieldMessage);
-        shardedPayload.put(Common.VERSION_KEY, stateUpdate.version);
-        shardedPayload.put(Common.TIMESTAMP_KEY, stateUpdate.timestamp);
-
-        Envelope shardedEnvelope = deepCopy(envelope);
-        shardedEnvelope.subFolder = subFolder;
-        handleOutbound(shardedEnvelope, shardedPayload);
-      } catch (Exception e) {
-        error("Error sharding outbound state field " + field.getName() + ": "
-            + friendlyStackTrace(e));
-      }
-    });
   }
 
   private void shardModelUpdate(Envelope envelope, Object message) {

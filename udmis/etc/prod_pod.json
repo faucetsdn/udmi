@@ -68,11 +68,6 @@
       "side_id": "${UDMI_PREFIX}udmi_uufi",
       "enabled": "${UDMI_UUFI}"
     },
-    "uufi_state": {
-      "recv_id": "${UDMI_PREFIX}udmi_state-uufi",
-      "send_id": "${UDMI_PREFIX}udmi_uufi",
-      "enabled": "${UDMI_UUFI}"
-    },
     "uufi_events": {
       "recv_id": "${UDMI_PREFIX}udmi_target-uufi",
       "send_id": "${UDMI_PREFIX}udmi_uufi",

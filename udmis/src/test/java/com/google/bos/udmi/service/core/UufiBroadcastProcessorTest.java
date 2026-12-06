@@ -72,16 +72,30 @@ public class UufiBroadcastProcessorTest extends ProcessorTestBase {
   @SuppressWarnings("unchecked")
   public void broadcastsEventsShardedStateAndShardedModelSystemAndDropsNonBroadcasts() {
     activeTestInstance(() -> {
-      // 1. StateUpdate sharded into state/system and state/pointset (no principal)
+      // 1. Raw state (subFolder == null) and monolithic state/update are dropped
       StateUpdate st = new StateUpdate();
       st.version = "1.5.7";
       st.timestamp = JsonUtil.getDate(TS);
       st.system = new SystemState();
       st.pointset = new PointsetState();
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.STATE, null, DEV,
+          "caller@"), st));
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.STATE, SubFolder.UPDATE, DEV,
           "caller@"), st));
 
-      // 2. Device ModelUpdate sharded into model/system with guid and cleared principal
+      // 2. Already-sharded state/system and state/pointset are forwarded once (no principal)
+      SystemState sysState = new SystemState();
+      sysState.version = "1.5.7";
+      sysState.timestamp = JsonUtil.getDate(TS);
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.STATE, SubFolder.SYSTEM, DEV,
+          "caller@"), sysState));
+      PointsetState ptState = new PointsetState();
+      ptState.version = "1.5.7";
+      ptState.timestamp = JsonUtil.getDate(TS);
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.STATE, SubFolder.POINTSET, DEV,
+          "caller@"), ptState));
+
+      // 3. Device ModelUpdate sharded into model/system with guid and cleared principal
       ModelUpdate mu = new ModelUpdate();
       mu.version = "1.5.7";
       mu.timestamp = JsonUtil.getDate(TS);
@@ -91,20 +105,30 @@ public class UufiBroadcastProcessorTest extends ProcessorTestBase {
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.MODEL, SubFolder.UPDATE, DEV,
           "registrar@"), mu));
 
-      // 3. Registry-level model/update (no deviceId) and system-less model/update dropped
+      // 4. Registry-level model/update (no deviceId) and system-less model/update dropped
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.MODEL, SubFolder.UPDATE, null,
           "registrar@"), mu));
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.MODEL, SubFolder.UPDATE, DEV,
           "registrar@"), new ModelUpdate()));
 
-      // 4. Events forwarded with plane=data, source=udmis, principal=null
+      // 5. Events forwarded with plane=data, source=udmis, principal=null
       PointsetEvents ev = new PointsetEvents();
       ev.version = "1.5.7";
       ev.timestamp = JsonUtil.getDate(TS);
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.EVENTS, SubFolder.POINTSET, DEV,
           "caller@"), ev));
 
-      // 5. model/cloud, config/*, events/error, and errors/* are dropped
+      // 6. Disallowed state/events subfolders are dropped
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.STATE, SubFolder.UDMI, DEV,
+          null), Map.of("version", "1.5.7")));
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.STATE, SubFolder.INVALID, DEV,
+          null), Map.of("version", "1.5.7")));
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.EVENTS, SubFolder.UDMI, DEV,
+          null), Map.of("version", "1.5.7")));
+      getReverseDispatcher().publishBundle(new Bundle(env(SubType.EVENTS, SubFolder.INVALID, DEV,
+          null), Map.of("version", "1.5.7")));
+
+      // 7. model/cloud, config/*, events/error, and errors/* are dropped
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.MODEL, SubFolder.CLOUD, DEV,
           null), new CloudModel()));
       getReverseDispatcher().publishBundle(new Bundle(env(SubType.CONFIG, SubFolder.POINTSET, DEV,
@@ -120,8 +144,14 @@ public class UufiBroadcastProcessorTest extends ProcessorTestBase {
       broadcasts.add(new SimpleEntry<>(capturedEnvelopes.get(i), toMap(captured.get(i))));
     }
 
-    assertEquals(4, broadcasts.size(),
-        "Expected state/system, state/pointset, model/system, and events/pointset only");
+    List<String> actualChannels = broadcasts.stream()
+        .map(b -> b.getKey().subType + "/" + b.getKey().subFolder)
+        .sorted()
+        .toList();
+    assertEquals(
+        List.of("events/pointset", "model/system", "state/pointset", "state/system"),
+        actualChannels,
+        "Expected state/system, state/pointset, model/system, and events/pointset once each");
     for (Entry<Envelope, Map<String, Object>> entry : broadcasts) {
       assertEquals(Plane.DATA, entry.getKey().plane);
       assertEquals("udmis", entry.getKey().source);

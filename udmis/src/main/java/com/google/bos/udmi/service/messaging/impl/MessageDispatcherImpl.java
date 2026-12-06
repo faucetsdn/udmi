@@ -7,7 +7,6 @@ import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.GeneralUtils.deepCopy;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
-import static com.google.udmi.util.GeneralUtils.isNotEmpty;
 import static com.google.udmi.util.GeneralUtils.requireNull;
 import static com.google.udmi.util.JsonUtil.convertToStrict;
 import static com.google.udmi.util.JsonUtil.stringify;
@@ -222,9 +221,7 @@ public class MessageDispatcherImpl extends ContainerBase implements MessageDispa
     }
     boolean isException = message instanceof Exception;
     boolean isRawString = message instanceof RawString;
-    boolean isScopedDeviceConfig = envelope.subType == SubType.CONFIG
-        && isNotEmpty(envelope.deviceId) && isNotEmpty(envelope.subSetKey);
-    boolean preserveRawMap = envelope.plane != null || isScopedDeviceConfig;
+    boolean preserveRawMap = envelope.plane != null;
     Class<?> handlerType = isException ? EXCEPTION_CLASS
         : isRawString ? RawString.class
             : preserveRawMap ? DEFAULT_CLASS

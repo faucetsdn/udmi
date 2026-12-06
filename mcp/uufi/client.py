@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
 
-from mcp.uufi.provider import UUFIControlError
+from mcp.uufi.errors import UUFIControlError
 
 
 class UUFIClient:

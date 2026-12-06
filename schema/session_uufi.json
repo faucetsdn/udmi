@@ -9,7 +9,6 @@
   "required": [
     "timestamp",
     "version",
-    "uufi_version",
     "functions_min",
     "functions_max"
   ],
@@ -22,11 +21,6 @@
     "version": {
       "description": "Version of the UDMI schema",
       "type": "string"
-    },
-    "uufi_version": {
-      "description": "Deployed UUFI protocol/service version identifier",
-      "type": "string",
-      "minLength": 1
     },
     "functions_min": {
       "description": "Minimum supported functional capability version",

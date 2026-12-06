@@ -68,11 +68,13 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   public static final String SOURCE_KEY = "source";
   public static final String PUBSUB_SOURCE = "pubsub";
   private static final String UUFI_FLOW_NAME = "uufi";
+  private static final String UUFI_FLOW_PREFIX = "uufi_";
   private final Publisher publisher;
   private final String projectId;
   private final String topicId;
   private final Set<String> subscriberSet;
   private final boolean rawUufiIngress;
+  private final boolean uufiOutput;
   private List<Subscriber> subscribers;
   private final AtomicInteger publisherQueueSize = new AtomicInteger();
 
@@ -82,6 +84,7 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   public PubSubPipe(EndpointConfiguration configuration) {
     super(configuration);
     rawUufiIngress = UUFI_FLOW_NAME.equals(configuration.name);
+    uufiOutput = isUufiOutputFlow(configuration);
     try {
       projectId = variableSubstitution(configuration.hostname,
           "no project id defined in configuration as 'hostname'");
@@ -97,6 +100,11 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
     } catch (Exception e) {
       throw new RuntimeException("While creating PubSub pipe", e);
     }
+  }
+
+  private static boolean isUufiOutputFlow(EndpointConfiguration configuration) {
+    return (UUFI_FLOW_NAME.equals(configuration.name) && configuration.recv_id == null)
+        || (configuration.name != null && configuration.name.startsWith(UUFI_FLOW_PREFIX));
   }
 
   private static void checkSubscription(ProjectSubscriptionName subscriptionName) {
@@ -231,7 +239,7 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   }
 
   private void checkPublisher() {
-    publish(makeHelloBundle());
+    publish(uufiOutput ? makeUufiHelloBundle() : makeHelloBundle());
   }
 
   private List<Subscriber> getSubscribers(Set<String> names) {

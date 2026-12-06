@@ -147,6 +147,9 @@ class ButlerService:
             envelope["publishTime"] = datetime.utcnow().isoformat() + "Z"
             payload = data
 
+        if isinstance(envelope, dict) and envelope.get("plane") == "control":
+            return
+
         try:
             res = self.dispatcher.dispatch(envelope, payload)
             target = res.get("target", "unknown")

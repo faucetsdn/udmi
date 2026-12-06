@@ -48,9 +48,12 @@ def run_discovery(conn_spec, registry_id, device_id, target_families, site_model
         "principal": source_id,
         "content": content,
     }
-    if connection.project:
+    if connection.provider == "pubsub" and connection.project:
         msg["projectId"] = connection.project
 
     topics = connection.get_discovery_topics(device_id)
-    topic_message_pairs = [(t, msg) for t in topics]
+    topic_message_pairs = [
+        (t, msg if ("/uufi/" in t and not t.startswith("/devices/")) else content)
+        for t in topics
+    ]
     connection.publish_messages(topic_message_pairs)

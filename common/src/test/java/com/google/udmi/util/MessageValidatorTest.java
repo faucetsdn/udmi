@@ -9,6 +9,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.File;
 import java.util.List;
 import org.junit.Test;
+import udmi.schema.UufiControl;
+import udmi.schema.UufiSession;
 
 /**
  * Unit tests for MessageValidator.
@@ -134,5 +136,11 @@ public class MessageValidatorTest {
               + " must not define root 'control' property (reserved for control_uufi.json)",
           properties != null && properties.has("control"));
     }
+  }
+
+  @Test
+  public void uufiSchemasResolveToExpectedClasses() {
+    assertEquals(UufiSession.class, Common.classForSchema("session_uufi"));
+    assertEquals(UufiControl.class, Common.classForSchema("control_uufi"));
   }
 }

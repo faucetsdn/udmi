@@ -221,7 +221,8 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertEquals(CLIENT_PRINCIPAL, ok.getKey().principal);
     assertNull(ok.getValue().get("payload"));
     Map<String, Object> body = (Map<String, Object>) ok.getValue().get("content");
-    assertEquals(UDMI_VERSION, body.get("uufi_version"));
+    assertEquals(UDMI_VERSION, body.get("version"));
+    assertFalse(body.containsKey("uufi_version"));
     assertEquals(ContainerBase.FUNCTIONS_VERSION_MIN, body.get("functions_min"));
     assertEquals(ContainerBase.FUNCTIONS_VERSION_MAX, body.get("functions_max"));
     assertNotNull(body.get("timestamp"));

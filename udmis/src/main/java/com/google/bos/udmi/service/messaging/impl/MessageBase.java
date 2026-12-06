@@ -30,6 +30,7 @@ import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.AtomicDouble;
+import com.google.udmi.util.CleanDateFormat;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MessageValidator;
 import java.time.Duration;
@@ -53,11 +54,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
+import udmi.schema.Category;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
+import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.UdmiConfig;
+import udmi.schema.UufiControl;
+import udmi.schema.UufiControlBlock;
 
 /**
  * Base class for supporting a variety of messaging interfaces.
@@ -75,6 +80,7 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
   public static final double QUEUE_THROTTLE_MARK = 0.6;
   static final String TERMINATE_MARKER = "terminate";
   private static final String DEFAULT_NAMESPACE = "default-namespace";
+  private static final String UDMIS_SOURCE = "udmis";
   private static final Set<Object> HANDLED_QUEUES = new HashSet<>();
   private static final long DEFAULT_POLL_TIME_SEC = 1;
   private static final long AWAIT_TERMINATION_SEC = 10;
@@ -150,6 +156,30 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     bundle.envelope.subType = SubType.CONFIG;
     bundle.envelope.subFolder = SubFolder.UDMI;
     bundle.envelope.publishTime = new Date();
+    return bundle;
+  }
+
+  protected Bundle makeUufiHelloBundle() {
+    final Date now = CleanDateFormat.cleanDate();
+    udmi.schema.Entry status = new udmi.schema.Entry();
+    status.category = Category.SYSTEM_BASE_START;
+    status.level = Category.SYSTEM_BASE_START_VALUE;
+    status.message = "UUFI publisher started (" + containerId + ")";
+    status.timestamp = now;
+
+    UufiControl control = new UufiControl();
+    control.timestamp = now;
+    control.version = UdmiServicePod.UDMI_VERSION;
+    control.control = new UufiControlBlock();
+    control.control.result = null;
+    control.control.status = status;
+
+    Bundle bundle = new Bundle(control);
+    bundle.envelope.plane = Plane.CONTROL;
+    bundle.envelope.source = UDMIS_SOURCE;
+    bundle.envelope.subType = SubType.CONFIG;
+    bundle.envelope.subFolder = SubFolder.UDMI;
+    bundle.envelope.publishTime = now;
     return bundle;
   }
 
