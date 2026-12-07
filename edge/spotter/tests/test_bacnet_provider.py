@@ -20,7 +20,7 @@ from edge.spotter.src.providers.bacnet import (
     _parse_bacnet_device_address,
     _parse_bacnet_networks,
 )
-from udmi.schema import FamilyDiscoveryConfig
+from udmi.schema import DiscoveryEvents, FamilyDiscoveryConfig
 from udmi.schema.common import Depth
 
 
@@ -408,10 +408,10 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     provider.start_scan(cfg, lambda k, ev: published.append((k, ev)))
 
     mock_client.discover.assert_called_once_with(
-        networks=[6100], limits=(150, 250), global_broadcast=True, reset=True
+        networks=[6100], limits=(150, 250), global_broadcast=False, reset=True
     )
     mock_client.whois.assert_called_once_with(
-        "6100:* 1000 1999", global_broadcast=True
+        "6100:* 1000 1999", global_broadcast=False
     )
     # Numeric ordering: 200 before 1000
     self.assertEqual([k for k, _ in published], ["self", "200", "1000", "self"])
@@ -719,6 +719,372 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     provider._issue_who_is(mock_client, deadline=time.monotonic() - 1.0)
     mock_client.discover.assert_not_called()
     mock_client.whois.assert_not_called()
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_routed_network_suppresses_global_broadcast_and_bare_ip_fallback(
+      self, mock_bac0
+  ):
+    """Routed DNET scans drop bare-IP replies and avoid DNET misattribution."""
+    mock_client = MagicMock()
+    mock_client.routing_table = {
+        "192.168.1.1": _make_router(
+            source_network=100,
+            destination_networks={6100: 0},
+            address="192.168.1.1",
+        )
+    }
+    mock_client.discoveredDevices = {
+        ("192.168.1.50", 200): "LocalBareIp",
+        ("6100:10", 300): "RoutedMstp",
+    }
+    mock_bac0.lite.return_value = mock_client
+
+    provider = BacnetFamilyProvider(unchanged_threshold_sec=0)
+    published = []
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z",
+        depth=Depth.entries,
+        networks=["6100"],
+    )
+    provider.start_scan(cfg, lambda k, ev: published.append((k, ev)))
+
+    mock_client.discover.assert_called_once_with(
+        networks=[6100], global_broadcast=False, reset=True
+    )
+    self.assertEqual([k for k, _ in published], ["self", "300", "self"])
+    self.assertEqual(published[1][1].network, "6100")
+    self.assertEqual(published[1][1].families["mstp"].addr, "10")
+
+    # Direct discover_device with routed active network leaves bare IP unset
+    provider._active_networks = [6100]
+    try:
+      ev = provider.discover_device("192.168.1.50", 200, cfg)
+      self.assertIsNone(ev.network)
+    finally:
+      provider._active_networks = []
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_per_scan_cancel_and_token_prevent_straggler_leakage(
+      self, mock_bac0
+  ):
+    """Per-scan cancel_event and token block stragglers across scans."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    provider = BacnetFamilyProvider()
+    published = []
+
+    old_cancel = threading.Event()
+    old_cancel.set()
+    with provider._publish_lock:
+      provider._scan_token = 2
+      provider._scan_finished = False
+    fresh_cancel = threading.Event()
+    provider._cancelled = fresh_cancel
+
+    stale_ev = DiscoveryEvents(family="bacnet", addr="99")
+    self.assertFalse(
+        provider._publish_discovery_item(
+            "99",
+            stale_ev,
+            lambda k, e: published.append((k, e)),
+            cancel_event=old_cancel,
+            scan_token=1,
+        )
+    )
+    self.assertFalse(
+        provider._publish_discovery_item(
+            "99",
+            stale_ev,
+            lambda k, e: published.append((k, e)),
+            cancel_event=fresh_cancel,
+            scan_token=1,
+        )
+    )
+    self.assertTrue(
+        provider._publish_discovery_item(
+            "100",
+            DiscoveryEvents(family="bacnet", addr="100"),
+            lambda k, e: published.append((k, e)),
+            cancel_event=fresh_cancel,
+            scan_token=2,
+        )
+    )
+    self.assertEqual([k for k, _ in published], ["100"])
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_targeted_netblock_exits_immediately_after_resolver_finishes(
+      self, mock_bac0
+  ):
+    """Targeted IP scan returns on resolver exit even with 300s threshold."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    mock_client.read.side_effect = NoResponseFromController("no reply")
+
+    provider = BacnetFamilyProvider(unchanged_threshold_sec=300)
+    published = []
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z",
+        depth=Depth.entries,
+        addrs=["192.168.1.5"],
+    )
+    t0 = time.monotonic()
+    provider.start_scan(cfg, lambda k, ev: published.append((k, ev)))
+    elapsed = time.monotonic() - t0
+    self.assertLess(elapsed, 2.5)
+    self.assertEqual([ev.event_no for _, ev in published], [0, -1])
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_start_scan_emits_end_marker_when_scan_step_raises(self, mock_bac0):
+    """start_scan still emits negative completion marker if scan fails."""
+    mock_client = MagicMock()
+    mock_client.discover.side_effect = RuntimeError("who-is failed")
+    mock_bac0.lite.return_value = mock_client
+
+    provider = BacnetFamilyProvider()
+    published = []
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z", depth=Depth.entries
+    )
+    with self.assertRaises(RuntimeError):
+      provider.start_scan(cfg, lambda k, ev: published.append((k, ev)))
+    self.assertEqual([ev.event_no for _, ev in published], [0, -1])
+    self.assertFalse(provider._cancelled.is_set())
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_read_properties_individually_aborts_on_mid_sequence_timeout(
+      self, mock_bac0
+  ):
+    """Fallback breaks on timeout at any index to avoid 30s+ stalls."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    provider = BacnetFamilyProvider()
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z", depth=Depth.system
+    )
+
+    # objectName UnknownPropertyError followed by timeout -> 2 calls, status 500
+    def unknown_then_timeout(req, **_kw):
+      if req.endswith("objectName"):
+        raise UnknownPropertyError("no objectName")
+      raise BacnetTimeout("timed out")
+
+    mock_client.readMultiple.side_effect = SegmentationNotSupported("no seg")
+    mock_client.read.side_effect = unknown_then_timeout
+    err_ev = provider.discover_device("192.168.1.50", 1234, cfg)
+    self.assertIsNotNone(err_ev.status)
+    self.assertEqual(mock_client.read.call_count, 2)
+
+    # objectName succeeds then vendorName times out -> 2 calls, partial system
+    def name_then_timeout(req, **_kw):
+      if req.endswith("objectName"):
+        return "AHU-Partial"
+      raise NoResponseFromController("dropped")
+
+    mock_client.read.reset_mock()
+    mock_client.read.side_effect = name_then_timeout
+    partial_ev = provider.discover_device("192.168.1.50", 1234, cfg)
+    self.assertEqual(partial_ev.system.name, "AHU-Partial")
+    self.assertIsNone(partial_ev.status)
+    self.assertEqual(mock_client.read.call_count, 2)
+
+  def test_discover_buckets_stops_before_second_probe_when_cancelled(self):
+    """_discover_buckets checks cancel_event between network/router probes."""
+    mock_client = MagicMock()
+    cancel_ev = threading.Event()
+    mock_client.what_is_network_number.side_effect = cancel_ev.set
+    provider = BacnetFamilyProvider()
+    published = []
+    provider._discover_buckets(
+        mock_client,
+        "2026-12-04T00:00:00Z",
+        lambda k, ev: published.append((k, ev)),
+        cancel_event=cancel_ev,
+    )
+    mock_client.what_is_network_number.assert_called_once()
+    mock_client.whois_router_to_network.assert_not_called()
+    self.assertEqual(published, [])
+
+  def test_global_device_producer_handles_concurrent_dict_mutation(self):
+    """Concurrent I-Am dict mutation retries instead of aborting scan."""
+
+    class MutatingDict:
+      """Simulates RuntimeError during concurrent bacpypes iteration."""
+
+      def __init__(self):
+        self.calls = 0
+
+      def keys(self):
+        self.calls += 1
+        if self.calls == 1:
+          raise RuntimeError("dictionary changed size during iteration")
+        return [("192.168.1.25", 777)]
+
+    mock_client = MagicMock()
+    mock_client.discoveredDevices = MutatingDict()
+    provider = BacnetFamilyProvider()
+    devices = provider._global_device_producer(mock_client)
+    self.assertEqual(devices, {("192.168.1.25", 777)})
+    self.assertEqual(mock_client.discoveredDevices.calls, 2)
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_point_rpm_disabled_after_device_or_first_point_failure(
+      self, mock_bac0
+  ):
+    """Skips point RPM when device RPM fell back or first point RPM fails."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    mock_client.readMultiple.side_effect = SegmentationNotSupported("no seg")
+    mock_client.read.side_effect = (
+        lambda req, **_kw: "AHU" if req.endswith("objectName") else None
+    )
+
+    pt1 = _make_point(
+        name="P1",
+        desc="D1",
+        obj_type="analogValue",
+        addr="1",
+        bacnet_props={},
+    )
+    prop_mock_1 = PropertyMock(return_value={"priorityArray": [None] * 16})
+    type(pt1).bacnet_properties = prop_mock_1
+
+    mock_dev = MagicMock()
+    mock_dev.points = [pt1]
+    mock_bac0.device.return_value = mock_dev
+
+    provider = BacnetFamilyProvider()
+    ev = provider.discover_device(
+        "192.168.1.50",
+        1234,
+        FamilyDiscoveryConfig(
+            generation="2026-12-04T00:00:00Z", depth=Depth.details
+        ),
+    )
+    prop_mock_1.assert_not_called()
+    self.assertFalse(ev.refs["AV/1"].writable)
+
+    # Standalone enumerate_refs disables point RPM after first segmentation err
+    pt_a = _make_point(
+        name="PA",
+        desc="DA",
+        obj_type="analogInput",
+        addr="1",
+        bacnet_props={},
+    )
+    pt_b = _make_point(
+        name="PB",
+        desc="DB",
+        obj_type="analogValue",
+        addr="2",
+        bacnet_props={},
+    )
+    prop_a = PropertyMock(
+        side_effect=RuntimeError("Segmentation not supported")
+    )
+    prop_b = PropertyMock(return_value={"priorityArray": [None] * 16})
+    type(pt_a).bacnet_properties = prop_a
+    type(pt_b).bacnet_properties = prop_b
+    mock_dev.points = [pt_a, pt_b]
+
+    refs = provider.enumerate_refs("192.168.1.50 1234")
+    prop_a.assert_called_once()
+    prop_b.assert_not_called()
+    self.assertIn("AI/1", refs)
+    self.assertFalse(refs["AV/2"].writable)
+
+    # BAC0 Point.update_bacnet_properties() wraps empty SegmentationNotSupported
+    # in Exception("Problem reading : ..."), keeping original on __context__.
+    def raise_wrapped_bac0_seg():
+      # pylint: disable=broad-exception-raised,raise-missing-from
+      try:
+        raise SegmentationNotSupported()
+      except SegmentationNotSupported:
+        raise Exception("Problem reading : PA | ")
+
+    pt_wrap_a = _make_point(
+        name="PA",
+        desc="DA",
+        obj_type="analogInput",
+        addr="1",
+        bacnet_props={},
+    )
+    pt_wrap_b = _make_point(
+        name="PB",
+        desc="DB",
+        obj_type="analogValue",
+        addr="2",
+        bacnet_props={},
+    )
+    prop_wrap_a = PropertyMock(side_effect=raise_wrapped_bac0_seg)
+    prop_wrap_b = PropertyMock(return_value={"priorityArray": [None] * 16})
+    type(pt_wrap_a).bacnet_properties = prop_wrap_a
+    type(pt_wrap_b).bacnet_properties = prop_wrap_b
+    mock_dev.points = [pt_wrap_a, pt_wrap_b]
+
+    refs = provider.enumerate_refs("192.168.1.50 1234")
+    prop_wrap_a.assert_called_once()
+    prop_wrap_b.assert_not_called()
+    self.assertIn("AI/1", refs)
+    self.assertFalse(refs["AV/2"].writable)
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_status_flags_normalized_to_booleans(self, mock_bac0):
+    """Integer BitString statusFlags values normalize to JSON booleans."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    pt = _make_point(
+        name="AI-SF",
+        desc="With int statusFlags",
+        obj_type="analogInput",
+        addr="3",
+        bacnet_props={"statusFlags": [0, 1, 0, 1]},
+    )
+    mock_dev = MagicMock()
+    mock_dev.points = [pt]
+    mock_bac0.device.return_value = mock_dev
+
+    provider = BacnetFamilyProvider()
+    refs = provider.enumerate_refs("192.168.1.50 1234")
+    sf = refs["AI/3"].ancillary["status-flags"]
+    self.assertEqual(sf, [False, True, False, True])
+    self.assertTrue(all(isinstance(v, bool) for v in sf))
+
+  def test_resolve_single_ip_ignores_late_reply_after_cancel(self):
+    """Cancelled _resolve_single_ip does not leak late devices on return."""
+    cancel_ev = threading.Event()
+    mock_client = MagicMock()
+
+    def slow_read(*_args):
+      cancel_ev.set()
+      return ("device", 9876)
+
+    mock_client.read.side_effect = slow_read
+    provider = BacnetFamilyProvider()
+    provider._resolve_single_ip(mock_client, "192.168.1.50", cancel_ev)
+    self.assertEqual(provider._targeted_devices_found, set())
+
+  def test_iter_bacnet_ip_targets_deduplicates_cidrs_and_ports(self):
+    """Deduplicates overlapping CIDRs and equivalent ip / ip:default_port."""
+    targets = _parse_bacnet_addrs(
+        [
+            "192.168.1.0/30",
+            "192.168.1.1",
+            "192.168.1.1:47808",
+            "192.168.1.2:47809",
+            "192.168.1.2",
+            "10.0.0.5:47808",
+            "10.0.0.5",
+        ]
+    )[1]
+    self.assertEqual(
+        list(_iter_bacnet_ip_targets(targets)),
+        [
+            "192.168.1.1",
+            "192.168.1.2",
+            "192.168.1.2:47809",
+            "10.0.0.5",
+        ],
+    )
 
 
 if __name__ == "__main__":
