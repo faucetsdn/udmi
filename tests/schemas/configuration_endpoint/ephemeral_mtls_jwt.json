@@ -5,7 +5,6 @@
   "port": 8883,
   "client_id": "/r/ZZ-TRI-FECTA/d/AHU-1",
   "generation": "2026-09-22T08:00:00Z",
-  "expiry": "2026-09-22T08:15:00Z",
   "auth_provider": {
     "jwt": {
       "audience": "example-project",

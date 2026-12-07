@@ -2,8 +2,8 @@
   "timestamp": "2026-09-22T08:00:02Z",
   "version": "1.5.7",
   "generation": "2026-09-22T08:00:00Z",
-  "blob": "firmware_patch",
+  "blob": "_iot_endpoint_config",
   "event_no": -2,
-  "data": "H4sIAAAAAAAA/wMAAAAAAAAAAAA=",
-  "sha256": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a"
+  "data": "dG9rZW4=",
+  "sha256": "87a5305bf7beabbd5bfc6abed9d8eb4edecde24666828594a1cafafdf8e5f0ed"
 }

@@ -1,2 +1,0 @@
-1 schema violations found
-  $.expiry: does not match the date-time pattern must be a valid RFC 3339 date-time

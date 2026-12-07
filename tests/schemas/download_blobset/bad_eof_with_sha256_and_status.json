@@ -2,9 +2,9 @@
   "timestamp": "2026-09-22T08:00:02Z",
   "version": "1.5.7",
   "generation": "2026-09-22T08:00:00Z",
-  "blob": "firmware_patch",
+  "blob": "_iot_endpoint_config",
   "event_no": -2,
-  "sha256": "ac73670af3abed54ac6fb4695131f4099be9fbe39d6076c5d0264a6bbdae9d83",
+  "sha256": "87a5305bf7beabbd5bfc6abed9d8eb4edecde24666828594a1cafafdf8e5f0ed",
   "status": {
     "message": "Both sha256 and status on EOF",
     "category": "blobset.blob.fetch",

@@ -1,14 +1,14 @@
 {
   "$udmi_version": "1.5.7",
   "title": "Blobset Download",
-  "description": "Ephemeral cloud-to-device blob delivery (whole or chunked opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)",
+  "description": "Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)",
   "$section": "Messages",
   "type": "object",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
     "timestamp": {
-      "description": "RFC 3339 UTC timestamp the download payload or marker was generated",
+      "description": "RFC 3339 UTC timestamp the download chunk or marker was generated",
       "type": "string",
       "format": "date-time",
       "examples": ["2026-09-22T08:00:00Z"]
@@ -29,24 +29,18 @@
       "pattern": "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "event_no": {
-      "description": "Optional chunk sequence number: omitted for whole single-message blobs; for chunked transfers, `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)",
+      "description": "Chunk sequence number: `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)",
       "type": "integer"
     },
     "data": {
-      "description": "Standard RFC 4648 Base64-encoded opaque blob payload without line breaks or spaces (or chunk payload when `event_no > 0`)",
+      "description": "Standard RFC 4648 Base64-encoded opaque blob chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)",
       "type": "string",
       "minLength": 1
     },
     "sha256": {
-      "description": "Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (required on whole blobs and terminal `event_no < 0` EOF markers)",
+      "description": "Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (present on terminal `event_no < 0` EOF marker)",
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
-    },
-    "expiry": {
-      "description": "Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires (allowed only on whole blobs and terminal `event_no < 0` EOF markers with `sha256`)",
-      "type": "string",
-      "format": "date-time",
-      "examples": ["2026-09-22T08:10:00Z"]
     },
     "status": {
       "description": "Optional status entry reporting an error or abort condition on a terminal `event_no < 0` marker",
@@ -57,38 +51,11 @@
     "timestamp",
     "version",
     "generation",
-    "blob"
+    "blob",
+    "event_no"
   ],
   "not": {
     "anyOf": [
-      {
-        "not": {
-          "required": [
-            "event_no"
-          ]
-        },
-        "anyOf": [
-          {
-            "not": {
-              "required": [
-                "data"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "sha256"
-              ]
-            }
-          },
-          {
-            "required": [
-              "status"
-            ]
-          }
-        ]
-      },
       {
         "required": [
           "event_no"
@@ -139,24 +106,7 @@
       },
       {
         "required": [
-          "event_no",
-          "expiry"
-        ],
-        "properties": {
-          "event_no": {
-            "minimum": 0
-          }
-        }
-      },
-      {
-        "required": [
           "sha256",
-          "status"
-        ]
-      },
-      {
-        "required": [
-          "expiry",
           "status"
         ]
       },
@@ -187,6 +137,6 @@
     ]
   },
   "message": {
-    "not": "whole blobs (event_no omitted) require data and sha256 without status; chunked blobs require data iff event_no > 0, forbid sha256, status, and expiry when event_no >= 0, forbid expiry with status, and require exactly one of sha256 or status when event_no < 0"
+    "not": "data is required iff event_no > 0, sha256 and status are only allowed on terminal event_no < 0, and terminal event_no < 0 requires exactly one of sha256 or status"
   }
 }

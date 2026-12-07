@@ -1,2 +1,2 @@
 1 schema violations found
-  whole blobs (event_no omitted) require data and sha256 without status; chunked blobs require data iff event_no > 0, forbid sha256, status, and expiry when event_no >= 0, forbid expiry with status, and require exactly one of sha256 or status when event_no < 0
+  data is required iff event_no > 0, sha256 and status are only allowed on terminal event_no < 0, and terminal event_no < 0 requires exactly one of sha256 or status

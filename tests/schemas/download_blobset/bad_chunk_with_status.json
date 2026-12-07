@@ -1,0 +1,14 @@
+{
+  "timestamp": "2026-09-22T08:00:01Z",
+  "version": "1.5.7",
+  "generation": "2026-09-22T08:00:00Z",
+  "blob": "_iot_endpoint_config",
+  "event_no": 1,
+  "data": "dG9rZW4=",
+  "status": {
+    "message": "Unexpected status on data chunk",
+    "category": "blobset.blob.fetch",
+    "timestamp": "2026-09-22T08:00:01Z",
+    "level": 500
+  }
+}

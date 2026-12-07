@@ -298,12 +298,6 @@
         "display": "show",
         "style": "bold"
       }
-    },
-    "expiry": {
-      "description": "RFC 3339 UTC timestamp after which an ephemeral endpoint credential expires",
-      "type": "string",
-      "format": "date-time",
-      "examples": ["2026-09-22T08:10:00Z"]
     }
   },
   "required": [

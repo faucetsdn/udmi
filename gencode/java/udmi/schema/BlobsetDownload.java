@@ -11,19 +11,19 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 /**
  * Blobset Download
  * <p>
- * Ephemeral cloud-to-device blob delivery (whole or chunked opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)
+ * Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class BlobsetDownload {
 
     /**
-     * RFC 3339 UTC timestamp the download payload or marker was generated
+     * RFC 3339 UTC timestamp the download chunk or marker was generated
      * (Required)
      * 
      */
     @JsonProperty("timestamp")
-    @JsonPropertyDescription("RFC 3339 UTC timestamp the download payload or marker was generated")
+    @JsonPropertyDescription("RFC 3339 UTC timestamp the download chunk or marker was generated")
     public Date timestamp;
     /**
      * Version of the UDMI schema
@@ -50,33 +50,27 @@ public class BlobsetDownload {
     @JsonPropertyDescription("Target blob key matching `config.blobset.blobs.<blob>` (leading underscore for universal system blobs)")
     public String blob;
     /**
-     * Optional chunk sequence number: omitted for whole single-message blobs; for chunked transfers, `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)
+     * Chunk sequence number: `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)
+     * (Required)
      * 
      */
     @JsonProperty("event_no")
-    @JsonPropertyDescription("Optional chunk sequence number: omitted for whole single-message blobs; for chunked transfers, `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)")
+    @JsonPropertyDescription("Chunk sequence number: `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)")
     public Integer event_no;
     /**
-     * Standard RFC 4648 Base64-encoded opaque blob payload without line breaks or spaces (or chunk payload when `event_no > 0`)
+     * Standard RFC 4648 Base64-encoded opaque blob chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)
      * 
      */
     @JsonProperty("data")
-    @JsonPropertyDescription("Standard RFC 4648 Base64-encoded opaque blob payload without line breaks or spaces (or chunk payload when `event_no > 0`)")
+    @JsonPropertyDescription("Standard RFC 4648 Base64-encoded opaque blob chunk payload without line breaks or spaces (required when `event_no > 0`, omitted when `event_no <= 0`)")
     public String data;
     /**
-     * Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (required on whole blobs and terminal `event_no < 0` EOF markers)
+     * Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (present on terminal `event_no < 0` EOF marker)
      * 
      */
     @JsonProperty("sha256")
-    @JsonPropertyDescription("Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (required on whole blobs and terminal `event_no < 0` EOF markers)")
+    @JsonPropertyDescription("Expected SHA-256 lowercase hex digest of the complete decoded blob bytes (present on terminal `event_no < 0` EOF marker)")
     public String sha256;
-    /**
-     * Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires (allowed only on whole blobs and terminal `event_no < 0` EOF markers with `sha256`)
-     * 
-     */
-    @JsonProperty("expiry")
-    @JsonPropertyDescription("Optional RFC 3339 UTC timestamp after which an ephemeral downloaded payload expires (allowed only on whole blobs and terminal `event_no < 0` EOF markers with `sha256`)")
-    public Date expiry;
     /**
      * Entry
      * <p>
@@ -94,7 +88,6 @@ public class BlobsetDownload {
         result = ((result* 31)+((this.data == null)? 0 :this.data.hashCode()));
         result = ((result* 31)+((this.sha256 == null)? 0 :this.sha256 .hashCode()));
         result = ((result* 31)+((this.event_no == null)? 0 :this.event_no.hashCode()));
-        result = ((result* 31)+((this.expiry == null)? 0 :this.expiry.hashCode()));
         result = ((result* 31)+((this.version == null)? 0 :this.version.hashCode()));
         result = ((result* 31)+((this.timestamp == null)? 0 :this.timestamp.hashCode()));
         result = ((result* 31)+((this.status == null)? 0 :this.status.hashCode()));
@@ -110,7 +103,7 @@ public class BlobsetDownload {
             return false;
         }
         BlobsetDownload rhs = ((BlobsetDownload) other);
-        return ((((((((((this.generation == rhs.generation)||((this.generation!= null)&&this.generation.equals(rhs.generation)))&&((this.blob == rhs.blob)||((this.blob!= null)&&this.blob.equals(rhs.blob))))&&((this.data == rhs.data)||((this.data!= null)&&this.data.equals(rhs.data))))&&((this.sha256 == rhs.sha256)||((this.sha256 != null)&&this.sha256 .equals(rhs.sha256))))&&((this.event_no == rhs.event_no)||((this.event_no!= null)&&this.event_no.equals(rhs.event_no))))&&((this.expiry == rhs.expiry)||((this.expiry!= null)&&this.expiry.equals(rhs.expiry))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))))&&((this.status == rhs.status)||((this.status!= null)&&this.status.equals(rhs.status))));
+        return (((((((((this.generation == rhs.generation)||((this.generation!= null)&&this.generation.equals(rhs.generation)))&&((this.blob == rhs.blob)||((this.blob!= null)&&this.blob.equals(rhs.blob))))&&((this.data == rhs.data)||((this.data!= null)&&this.data.equals(rhs.data))))&&((this.sha256 == rhs.sha256)||((this.sha256 != null)&&this.sha256 .equals(rhs.sha256))))&&((this.event_no == rhs.event_no)||((this.event_no!= null)&&this.event_no.equals(rhs.event_no))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))))&&((this.status == rhs.status)||((this.status!= null)&&this.status.equals(rhs.status))));
     }
 
 }

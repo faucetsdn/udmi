@@ -9,10 +9,10 @@ dedicated out-of-band data-plane channels alongside `config`, `state`, `events`,
 1. **`upload` (Device → Cloud)**: Outbound bulk, chunked binary or file transfers routed directly
    to cloud object storage (e.g. GCS). Bypasses `udmi_target` and operational time-series/state
    databases to avoid message bus fan-out amplification.
-2. **`download` (Cloud → Device)**: Inbound ephemeral delivery of whole or chunked opaque blobs
-   (e.g. mTLS private keys, BACnet/SC certificates, short-lived discovery tokens, or binary files)
-   delivered directly over MQTT (`QoS = 0`, `retain = false`) without persisting payloads in Git
-   site models, operational databases, or Pub/Sub fan-out topics.
+2. **`download` (Cloud → Device)**: Inbound ephemeral delivery of chunked opaque blobs (e.g. mTLS
+   private keys, BACnet/SC certificates, short-lived discovery tokens, or binary files) delivered
+   directly over MQTT (`QoS = 0`, `retain = false`) without persisting payloads in Git site
+   models, operational databases, or Pub/Sub fan-out topics.
 
 ## Channel Matrix
 
@@ -22,20 +22,21 @@ Message `subType` values classify both directionality and the storage/routing pl
 | :--- | :--- | :--- | :--- |
 | **Sticky (Declarative / Framing)** | `state` (reported reality) | `config` (desired state) | Operational state DB / Git site model; retained on MQTT broker |
 | **Stream (Operational)** | `events` (telemetry) | `commands` (RPC verbs) | Time-series DB / Pub/Sub fan-out (`udmi_target`); fire-and-forget |
-| **Transfer (Out-of-Band)** | `upload` (chunked file transfer) | `download` (whole or chunked blobs / secrets) | Object storage (`upload`, `QoS = 1`, `retain = false`) / direct ephemeral MQTT (`download`, `QoS = 0`, `retain = false`); no operational DB persistence |
+| **Transfer (Out-of-Band)** | `upload` (chunked file transfer) | `download` (chunked blobs / secrets) | Object storage (`upload`, `QoS = 1`, `retain = false`) / direct ephemeral MQTT (`download`, `QoS = 0`, `retain = false`); no operational DB persistence |
 
 ## Control-Plane Framing (`config` & `state`)
 
 Neither `upload` nor `download` operates as an unframed standalone stream. Every transfer on
 `upload/<subFolder>` or `download/<subFolder>` is strictly framed by its corresponding
-`config.<subFolder>` and `state.<subFolder>` subblocks:
+`config.<subFolder>` and `state.<subFolder>` subblocks and uses UDMI's canonical
+[discovery](discovery.md) sequence numbering (`event_no`: `0` start, `1..N` chunks, `-(N+1)` EOF):
 
 * **`config.<subFolder>`** declares the desired operation, `generation` timestamp, target
   parameters, and (for downloads) the expected cryptographic hash (`sha256`).
 * **`state.<subFolder>`** reports the device's execution phase (`pending` / `active` / `stopped`
   or `apply` / `final`), progress (`active_count`), and terminal `status`.
-* **`upload/<subFolder>`** and **`download/<subFolder>`** carry only the raw data chunks or
-  ephemeral payloads correlated with the active `generation`.
+* **`upload/<subFolder>`** and **`download/<subFolder>`** carry only the raw data chunks and
+  start/EOF markers correlated with the active `generation`.
 
 ---
 
@@ -154,9 +155,12 @@ workers:
 ([_🧬schema_](../../gencode/docs/download_blobset.html))
 
 `download/blobset` delivers arbitrary opaque blobs—endpoint configurations, certificates, bearer
-tokens, or binary files—as standard RFC 4648 Base64-encoded bytes (without line breaks or spaces),
-either in a single whole-blob message or chunked using `event_no`, matching how
-[`config.blobset`](blob_updates.md) treats all blobs as opaque byte streams verified by `sha256`.
+tokens, or binary files—as standard RFC 4648 Base64-encoded chunks (without line breaks or spaces)
+using the exact same `event_no` framing (`0`, `1..N`, `-(N+1)`) as `upload/discovery` and
+[`discovery.md`](discovery.md), matching how [`config.blobset`](blob_updates.md) treats all blobs
+as opaque byte streams verified by `sha256`. A small single-chunk payload (such as an
+`_iot_endpoint_config` key-rotation update or a bearer token) is simply `N = 1` (`event_no = 0`,
+`event_no = 1`, `event_no = -2`).
 
 ### Framing, Chunking & Crash Recovery Flow (`download/blobset`)
 
@@ -195,28 +199,23 @@ is framed by `config.blobset` and `state.blobset`.
      blob bytes from its vault, PKI, or object store and publishes directly to
      `/devices/{deviceId}/download/blobset` with `blob: "<key>"`, `generation: "<T>"`, and
      **`QoS = 0, retain = false`**.
-   * **Whole (single-message) blobs** (tokens, small credentials, `_iot_endpoint_config`): omit
-     `event_no` and include both Base64-encoded `data` and full-payload `sha256` (`status`
-     omitted; optional `expiry`). If the cloud cannot fetch the whole blob (e.g. vault/PKI
-     unavailable), it signals failure with an abort marker (`event_no = -1` and `status`, omitting
-     `data`, `sha256`, and `expiry`).
-   * **Chunked blobs** (files or certificate bundles exceeding MQTT message size limits): use the
-     same `event_no` framing as `upload/discovery`:
-     * **Start marker**: `event_no = 0` (`data`, `sha256`, `expiry`, and `status` omitted).
-     * **Data chunks**: `event_no = 1 .. N` (Base64-encoded `data` required; `sha256`, `expiry`,
-       and `status` omitted).
+   * All transfers (including 1-chunk blobs) use UDMI's canonical `event_no` framing:
+     * **Start marker**: `event_no = 0` (`data`, `sha256`, and `status` omitted).
+     * **Data chunks**: `event_no = 1 .. N` (Base64-encoded `data` required; `sha256` and `status`
+       omitted).
      * **Mandatory termination (EOF) marker**: `event_no = -(N + 1)` (`data` omitted; requires
-       **exactly one** of `sha256`—with optional `expiry`—for normal completion, or `status`—with
-       `expiry` omitted—if aborted).
+       **exactly one** of `sha256`—the lowercase SHA-256 hex digest of the complete concatenated
+       decoded bytes—or `status`—an error `Entry` if the cloud cannot fetch or must abort the
+       transfer, e.g. `event_no = -1` when aborted before any chunk is sent).
 4. **Verification, Failure Handling & Completion (`state.blobset`)**:
    * **Unsolicited message guard**: The device **MUST** ignore or reject any `download/blobset`
      message unless `config.blobset.blobs.<blob>` exists and declares
      `url == "download://blobset/<blob>"` (matching the message's `blob` key) and a matching
      `generation`.
-   * **Happy path**: The device verifies that the SHA-256 digest of the decoded bytes (from `data`
-     for whole blobs, or concatenated chunks `1 .. N` for chunked blobs) matches both the download
-     payload's `sha256` and `config.blobset.blobs.<blob>.sha256`, applies the blob to the handler
-     for `<blob>`, and reports
+   * **Happy path**: Once chunks `1 .. N` and `event_no = -(N + 1)` with `sha256` are received,
+     the device verifies that the SHA-256 digest of the concatenated decoded bytes matches both
+     the EOF marker's `sha256` and `config.blobset.blobs.<blob>.sha256`, applies the blob to the
+     handler for `<blob>`, and reports
      `state.blobset.blobs.<blob> = { "phase": "final", "generation": "<T>" }`.
    * **Abort / verification failure**: On receiving an abort marker (`event_no < 0` with
      `status`), detecting missing chunks at EOF, or observing a `sha256` mismatch, the device
@@ -245,34 +244,23 @@ is framed by `config.blobset` and `state.blobset`.
 * Device- or workflow-specific targets (such as `discovery_auth`, `bacnet_sc_config`, or
   `firmware_patch`) use non-underscore snake-case blob keys matching
   `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`.
-* **Ephemeral `expiry` & refresh**: Optional RFC 3339 UTC timestamp allowed only on whole blobs
-  and terminal `event_no < 0` EOF markers with `sha256` (or inside an `EndpointConfiguration`
-  payload). Once `expiry` is reached, the device **MUST** purge the credential from memory and, if
-  still required by `config.blobset`, transition `state.blobset.blobs.<key>.phase` back to
-  `"apply"`. To avoid a QoS 0 delivery race, when refreshing an expired credential (proactively
-  before `expiry` or in response to `phase: "apply"`), the cloud **MUST** update
-  `config.blobset.blobs.<key>` with a new `generation` and `sha256` first, and wait for the
-  device's `state.blobset.blobs.<key>` report with `phase: "apply"` and the new `generation`
-  before publishing the refreshed `download/blobset` payload.
-* **Revocation & superseded `generation`**:
-  * If `config.blobset.blobs.<key>` is removed before `expiry`, the device **MUST** immediately
-    purge the in-memory secret (and any buffered chunks) and remove `<key>` from
-    `state.blobset.blobs`.
-  * If `config.blobset.blobs.<key>.generation` changes while a chunked download for an older
-    `generation` is still in progress, the device **MUST** discard partial chunks for the
-    superseded `generation` and report `phase: "apply"` for the new `generation`.
+* **Rotation, revocation & superseded `generation`**:
+  * When rotating a credential or updating a blob, the cloud **MUST** update
+    `config.blobset.blobs.<key>` with a new `generation` and `sha256` first, and wait for the
+    device's `state.blobset.blobs.<key>` report with `phase: "apply"` and the new `generation`
+    before publishing the new `download/blobset` transfer (avoiding a QoS 0 delivery race).
+  * If `config.blobset.blobs.<key>` is removed, the device **MUST** immediately purge any
+    in-memory secret and buffered chunks and remove `<key>` from `state.blobset.blobs`.
+  * If `config.blobset.blobs.<key>.generation` changes while a download for an older `generation`
+    is still in progress, the device **MUST** discard partial chunks for the superseded
+    `generation` and report `phase: "apply"` for the new `generation`.
 * **Endpoint payloads (`_iot_endpoint_config`)**: When `blob` is `_iot_endpoint_config`, the
   decoded bytes are a UTF-8 JSON document conforming to
   [`configuration_endpoint.json`](../../schema/configuration_endpoint.json)
-  (`EndpointConfiguration`), which includes optional `expiry`, `auth_provider.jwt.token`, and
+  (`EndpointConfiguration`), which includes optional `auth_provider.jwt.token` and
   `auth_provider.mtls` (`private_key` + `certificate` paired via Draft-07 `dependencies`, plus
-  optional `ca_certificate`).
-  * Inline `auth_provider.mtls` PEM fields take precedence over top-level file paths (`key_file`,
-    `cert_file`, `ca_file`) when both are present.
-  * For `_iot_endpoint_config`, `EndpointConfiguration.expiry` is covered by
-    `config.blobset.blobs.<key>.sha256` and is preferred over the outer `download/blobset.expiry`
-    (which is not covered by the `data` digest); if both are present and differ, the device
-    **MUST** enforce the earlier of the two timestamps.
+  optional `ca_certificate`). Inline `auth_provider.mtls` PEM fields take precedence over
+  top-level file paths (`key_file`, `cert_file`, `ca_file`) when both are present.
 
 ### Backward Compatibility (`data:` vs. `download://`)
 
@@ -285,36 +273,20 @@ is framed by `config.blobset` and `state.blobset`.
 
 ### `download/blobset` Examples
 
-#### Whole Blob (`_iot_endpoint_config` JSON bytes)
+#### Start Marker (`event_no = 0`)
 
-<!--example:download_blobset/whole_endpoint.json-->
+<!--example:download_blobset/start.json-->
 ```json
 {
   "timestamp": "2026-09-22T08:00:00Z",
   "version": "1.5.7",
   "generation": "2026-09-22T08:00:00Z",
   "blob": "_iot_endpoint_config",
-  "data": "eyJwcm90b2NvbCI6Im1xdHQiLCJob3N0bmFtZSI6Im1xdHQuZXhhbXBsZS5jb20iLCJjbGllbnRfaWQiOiIvci9aWi1UUkktRkVDVEEvZC9BSFUtMSJ9",
-  "sha256": "87a5305bf7beabbd5bfc6abed9d8eb4edecde24666828594a1cafafdf8e5f0ed"
+  "event_no": 0
 }
 ```
 
-#### Ephemeral Token Blob (`discovery_auth` with `expiry`)
-
-<!--example:download_blobset/whole_token.json-->
-```json
-{
-  "timestamp": "2026-09-22T08:00:00Z",
-  "version": "1.5.7",
-  "generation": "2026-09-22T08:00:00Z",
-  "blob": "discovery_auth",
-  "data": "ZXlKaGJHY2lPaUpGVXpJMU5pSXNJblI1Y0NJNklrcFhWQ0o5LmV5SmhkV1FpT2lKbGVHRnRjR3hsSW4wLnNpZw==",
-  "sha256": "548e82aa699d37205f16c57a867eb1d2d5010a781bf21a54d7c2e62f8a271478",
-  "expiry": "2026-09-22T08:10:00Z"
-}
-```
-
-#### Chunked File Blob (`firmware_patch`, Chunk `event_no = 1` & EOF `event_no = -2`)
+#### Data Chunk (`event_no = 1`, `_iot_endpoint_config` JSON bytes)
 
 <!--example:download_blobset/chunk.json-->
 ```json
@@ -322,11 +294,13 @@ is framed by `config.blobset` and `state.blobset`.
   "timestamp": "2026-09-22T08:00:01Z",
   "version": "1.5.7",
   "generation": "2026-09-22T08:00:00Z",
-  "blob": "firmware_patch",
+  "blob": "_iot_endpoint_config",
   "event_no": 1,
-  "data": "H4sIAAAAAAAA/wMAAAAAAAAAAAA="
+  "data": "eyJwcm90b2NvbCI6Im1xdHQiLCJob3N0bmFtZSI6Im1xdHQuZXhhbXBsZS5jb20iLCJjbGllbnRfaWQiOiIvci9aWi1UUkktRkVDVEEvZC9BSFUtMSJ9"
 }
 ```
+
+#### Termination Marker (`event_no = -2`, 1-chunk blob EOF)
 
 <!--example:download_blobset/eof.json-->
 ```json
@@ -334,8 +308,8 @@ is framed by `config.blobset` and `state.blobset`.
   "timestamp": "2026-09-22T08:00:02Z",
   "version": "1.5.7",
   "generation": "2026-09-22T08:00:00Z",
-  "blob": "firmware_patch",
+  "blob": "_iot_endpoint_config",
   "event_no": -2,
-  "sha256": "ac73670af3abed54ac6fb4695131f4099be9fbe39d6076c5d0264a6bbdae9d83"
+  "sha256": "87a5305bf7beabbd5bfc6abed9d8eb4edecde24666828594a1cafafdf8e5f0ed"
 }
 ```
