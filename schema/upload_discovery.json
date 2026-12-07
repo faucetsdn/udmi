@@ -29,7 +29,7 @@
       "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "scan": {
-      "description": "Optional name of the configured scan in `config.discovery.scans` that produced this upload",
+      "description": "Name of the configured scan in `config.discovery.scans` that produced this upload",
       "type": "string",
       "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
@@ -57,6 +57,7 @@
     "version",
     "generation",
     "family",
+    "scan",
     "event_no"
   ],
   "not": {

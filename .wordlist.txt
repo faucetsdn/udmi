@@ -97,7 +97,6 @@ Onboarding
 Ontologies
 Optionality
 PCAP
-PEM
 PID
 PIDs
 PKI
@@ -146,7 +145,6 @@ UI
 UNK
 URI
 URIs
-UTF
 UUFI
 UUID
 Untrusted
@@ -321,7 +319,6 @@ pubsub
 py
 reachability
 reconciler
-redirections
 repo
 responder
 responders

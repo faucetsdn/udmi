@@ -50,11 +50,12 @@ public class DiscoveryUpload {
     @JsonPropertyDescription("Protocol family identifier for this discovery upload (e.g. `bacnet`, `ipv4`, `ethmac`)")
     public String family;
     /**
-     * Optional name of the configured scan in `config.discovery.scans` that produced this upload
+     * Name of the configured scan in `config.discovery.scans` that produced this upload
+     * (Required)
      * 
      */
     @JsonProperty("scan")
-    @JsonPropertyDescription("Optional name of the configured scan in `config.discovery.scans` that produced this upload")
+    @JsonPropertyDescription("Name of the configured scan in `config.discovery.scans` that produced this upload")
     public String scan;
     /**
      * Chunk sequence number: `0` for start marker, `1..N` for data chunks, and `-(N+1)` for mandatory stream termination (EOF)

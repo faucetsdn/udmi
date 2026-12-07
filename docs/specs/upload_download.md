@@ -2,17 +2,17 @@
 
 # Upload and Download Channels
 
-As UDMI expands into active edge operations—such as remote packet capture (PCAP) streaming,
-authenticated vendor discovery, and automated credential rotation—the protocol defines two
-dedicated out-of-band data-plane channels alongside `config`, `state`, `events`, and `commands`:
+As UDMI expands into active edge operations—such as remote packet capture (PCAP) streaming and
+ephemeral delivery of secret-bearing blobs—the protocol defines two dedicated out-of-band
+data-plane channels alongside `config`, `state`, `events`, and `commands`:
 
 1. **`upload` (Device → Cloud)**: Outbound bulk, chunked binary or file transfers routed directly
    to cloud object storage (e.g. GCS). Bypasses `udmi_target` and operational time-series/state
    databases to avoid message bus fan-out amplification.
-2. **`download` (Cloud → Device)**: Inbound ephemeral delivery of chunked opaque blobs (e.g. mTLS
-   private keys, BACnet/SC certificates, short-lived discovery tokens, or binary files) delivered
-   directly over MQTT (`QoS = 0`, `retain = false`) without persisting payloads in Git site
-   models, operational databases, or Pub/Sub fan-out topics.
+2. **`download` (Cloud → Device)**: Inbound ephemeral delivery of chunked opaque blobs (e.g.
+   secret-bearing credentials, tokens, or binary files) delivered directly over MQTT (`QoS = 0`,
+   `retain = false`) without persisting payloads in Git site models, operational databases, or
+   Pub/Sub fan-out topics.
 
 ## Channel Matrix
 
@@ -49,16 +49,15 @@ Neither `upload` nor `download` operates as an unframed standalone stream. Every
 
 1. **Trigger & Target Framing (`config.discovery`)**:
    * The cloud configures a trace capture as a named scan under `config.discovery.scans.<scan>`
-     (or, for legacy family-keyed configs, under `config.discovery.families.<family>`) with
-     `depth: "trace"`, a `generation` timestamp, `scan_duration_sec`, and `trace` parameters
+     with `depth: "trace"`, a `generation` timestamp, `scan_duration_sec`, and `trace` parameters
      (`interface`, `filter`, `max_bytes`).
    * The cloud control plane derives the target object storage path and MIME content type
      (e.g. `application/vnd.tcpdump.pcap`) from the framing configuration rather than repeating
      metadata in every chunk.
 2. **Lifecycle Reporting (`state.discovery`)**:
    * When the device accepts the trace configuration, it updates the matching sub-entry
-     `state.discovery.scans.<scan>` (or `state.discovery.families.<family>` for legacy family
-     scans) with the matching `generation` and transitions `phase` from `pending` to `active`.
+     `state.discovery.scans.<scan>` with the matching `generation` and transitions `phase` from
+     `pending` to `active`.
    * As data chunks are emitted, `active_count` tracks the number of data chunks published.
    * On completion (or abort), the device transitions `phase` to `stopped` (with `active_count`
      equal to total data chunks `N`, or an error `Entry` in `status` on failure).
@@ -66,10 +65,9 @@ Neither `upload` nor `download` operates as an unframed standalone stream. Every
    * Devices publish chunks with **`QoS = 1` and `retain = false`** so transient packet loss does
      not stall stream assembly (deterministic per-`event_no` staging makes duplicate delivery
      idempotent).
-   * Devices **MUST** populate `scan` whenever the upload is triggered by
-     `config.discovery.scans.<scan>` (omitting `scan` only for legacy
-     `config.discovery.families.<family>` configs) so concurrent named scans for the same `family`
-     and `generation` never collide in multi-pod staging.
+   * Devices **MUST** populate `scan` matching the named scan key in `config.discovery.scans.<scan>`
+     so concurrent named scans for the same `family` and `generation` never collide in multi-pod
+     staging.
    * All `data` fields **MUST** use standard RFC 4648 Base64 encoding without line breaks or
      spaces.
    * Following UDMI's canonical discovery sequence framing:
@@ -89,7 +87,7 @@ workers:
 1. **Per-Chunk Staging**: Before staging a data chunk (`event_no > 0`), the worker checks the
    shared session store and drops the chunk without staging if the session is already marked
    aborted, failed, or completed. Otherwise, it decodes `data` and writes it to a deterministic
-   staging object keyed by registry, device, subfolder, family/scan, generation, and zero-padded
+   staging object keyed by registry, device, subfolder, scan, generation, and zero-padded
    `event_no`.
 2. **Shared Session Coordination**: Each worker records receipt of `event_no` in the shared
    session store; the worker receiving `event_no = -(N + 1)` with `sha256` records
@@ -154,13 +152,11 @@ workers:
 **Schema:** [`download_blobset.json`](../../schema/download_blobset.json)
 ([_🧬schema_](../../gencode/docs/download_blobset.html))
 
-`download/blobset` delivers arbitrary opaque blobs—endpoint configurations, certificates, bearer
-tokens, or binary files—as standard RFC 4648 Base64-encoded chunks (without line breaks or spaces)
-using the exact same `event_no` framing (`0`, `1..N`, `-(N+1)`) as `upload/discovery` and
-[`discovery.md`](discovery.md), matching how [`config.blobset`](blob_updates.md) treats all blobs
-as opaque byte streams verified by `sha256`. A small single-chunk payload (such as an
-`_iot_endpoint_config` key-rotation update or a bearer token) is simply `N = 1` (`event_no = 0`,
-`event_no = 1`, `event_no = -2`).
+`download/blobset` delivers arbitrary opaque blobs as standard RFC 4648 Base64-encoded chunks
+(without line breaks or spaces) using the exact same `event_no` framing (`0`, `1..N`, `-(N+1)`) as
+`upload/discovery` and [`discovery.md`](discovery.md), matching how
+[`config.blobset`](blob_updates.md) treats all blobs as opaque byte streams verified by `sha256`. A
+small single-chunk payload is simply `N = 1` (`event_no = 0`, `event_no = 1`, `event_no = -2`).
 
 ### Framing, Chunking & Crash Recovery Flow (`download/blobset`)
 
@@ -237,39 +233,29 @@ is framed by `config.blobset` and `state.blobset`.
 * **No Pub/Sub Fan-Out**: Cloud services publish `download/blobset` directly to the MQTT broker
   rather than routing secrets through durable fan-out topics.
 
-### Blob Keys, Lifecycle & `EndpointConfiguration`
+### Blob Keys & Lifecycle
 
 * Universal system-level targets use UDMI's leading-underscore convention in
   `schema/common.json#/definitions/blobsets` (such as `_iot_endpoint_config`).
-* Device- or workflow-specific targets (such as `discovery_auth`, `bacnet_sc_config`, or
-  `firmware_patch`) use non-underscore snake-case blob keys matching
+* Device- or workflow-specific targets use non-underscore snake-case blob keys matching
   `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`.
-* **Rotation, revocation & superseded `generation`**:
-  * When rotating a credential or updating a blob, the cloud **MUST** update
-    `config.blobset.blobs.<key>` with a new `generation` and `sha256` first, and wait for the
-    device's `state.blobset.blobs.<key>` report with `phase: "apply"` and the new `generation`
-    before publishing the new `download/blobset` transfer (avoiding a QoS 0 delivery race).
+* **Updates, revocation & superseded `generation`**:
+  * When updating a blob, the cloud **MUST** update `config.blobset.blobs.<key>` with a new
+    `generation` and `sha256` first, and wait for the device's `state.blobset.blobs.<key>` report
+    with `phase: "apply"` and the new `generation` before publishing the new `download/blobset`
+    transfer (avoiding a QoS 0 delivery race).
   * If `config.blobset.blobs.<key>` is removed, the device **MUST** immediately purge any
     in-memory secret and buffered chunks and remove `<key>` from `state.blobset.blobs`.
   * If `config.blobset.blobs.<key>.generation` changes while a download for an older `generation`
     is still in progress, the device **MUST** discard partial chunks for the superseded
     `generation` and report `phase: "apply"` for the new `generation`.
-* **Endpoint payloads (`_iot_endpoint_config`)**: When `blob` is `_iot_endpoint_config`, the
-  decoded bytes are a UTF-8 JSON document conforming to
-  [`configuration_endpoint.json`](../../schema/configuration_endpoint.json)
-  (`EndpointConfiguration`), which includes optional `auth_provider.jwt.token` and
-  `auth_provider.mtls` (`private_key` + `certificate` paired via Draft-07 `dependencies`, plus
-  optional `ca_certificate`). Inline `auth_provider.mtls` PEM fields take precedence over
-  top-level file paths (`key_file`, `cert_file`, `ca_file`) when both are present.
 
 ### Backward Compatibility (`data:` vs. `download://`)
 
-* **Inline `data:` URLs**: Non-secret endpoint redirections (such as changing `hostname`, `port`,
-  or `client_id` while retaining the existing on-device key) continue to work unchanged using
-  `data:application/json;base64,...` in `config.blobset.blobs.<key>.url`.
+* **Inline `data:` URLs**: Non-secret blobs continue to work unchanged using
+  `data:<mediatype>;base64,...` in `config.blobset.blobs.<key>.url`.
 * **Ephemeral `download://` URLs**: Secret-bearing deliveries use `download://blobset/<key>` so
-  secrets are never stored in `config`. All new fields on `EndpointConfiguration` are strictly
-  optional.
+  secrets are never stored in `config`.
 
 ### `download/blobset` Examples
 

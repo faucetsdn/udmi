@@ -1,2 +1,0 @@
-1 schema violations found
-  $.auth_provider.mtls: must have at least 1 properties
