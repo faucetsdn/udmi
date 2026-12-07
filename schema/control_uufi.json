@@ -31,20 +31,12 @@
         "action": {
           "description": "Client-originated control action requested on the target resource channel",
           "type": "string",
-          "enum": [
-            "query",
-            "delete"
-          ]
+          "pattern": "^(query|delete)$"
         },
         "result": {
           "description": "System-originated terminal outcome closing the transaction; absence indicates a non-terminal message",
           "type": "string",
-          "enum": [
-            "deleted",
-            "missing",
-            "conflict",
-            "error"
-          ]
+          "pattern": "^(deleted|missing|conflict|error)$"
         },
         "status": {
           "$ref": "file:entry.json"

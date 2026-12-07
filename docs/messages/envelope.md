@@ -22,7 +22,7 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
   in `payload` (`string`). Embedded-JSON transports (such as UUFI over MQTT) carry the parsed JSON
   object directly in `content` (`object`). The envelope schema enforces mutual exclusion so an
   envelope cannot set both `payload` and `content`.
-* **`plane`**: Optional enum (`"data"` or `"control"`) separating domain payloads from
+* **`plane`**: Optional string matching `^(data|control)$` separating domain payloads from
   control-plane directives (`schema/control_uufi.json`). Required on all UUFI frames and absent on
   Reflector and Device UDMI messages.
 * **`principal`**: Caller or endpoint principal identifier matching

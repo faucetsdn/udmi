@@ -45,17 +45,15 @@ import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Entry;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.Level;
 import udmi.schema.Metadata;
+import udmi.schema.SetupUdmiConfig;
 import udmi.schema.SystemModel;
+import udmi.schema.UdmiConfig;
 import udmi.schema.UufiControl;
 import udmi.schema.UufiControlBlock;
-import udmi.schema.UufiControlBlock.Action;
-import udmi.schema.UufiControlBlock.Result;
-import udmi.schema.UufiSession;
 
 /**
  * Ingress request-reply processor for the Unified UDMI Functional Interface (UUFI).
@@ -64,6 +62,12 @@ import udmi.schema.UufiSession;
 public class UufiIngressProcessor extends ProcessorBase {
 
   static final String UDMIS_SOURCE = "udmis";
+  static final String ACTION_QUERY = "query";
+  static final String ACTION_DELETE = "delete";
+  static final String RESULT_DELETED = "deleted";
+  static final String RESULT_MISSING = "missing";
+  static final String RESULT_CONFLICT = "conflict";
+  static final String RESULT_ERROR = "error";
   private static final String CONTROL_KEY = "control";
   private static final String CONTROL_ACTION_KEY = "action";
   private static final String CONTROL_RESULT_KEY = "result";
@@ -179,7 +183,7 @@ public class UufiIngressProcessor extends ProcessorBase {
         && (ctrl.has(CONTROL_RESULT_KEY) || ctrl.has(CONTROL_STATUS_KEY));
   }
 
-  private static Action validateControlAction(JsonNode bodyNode) {
+  private static String validateControlAction(JsonNode bodyNode) {
     if (!(bodyNode instanceof ObjectNode)) {
       throw new InvalidRequestException("UUFI control payload must be a JSON object");
     }
@@ -194,6 +198,11 @@ public class UufiIngressProcessor extends ProcessorBase {
     }
     if (parsed == null || parsed.control == null || parsed.control.action == null) {
       throw new InvalidRequestException("UUFI control request requires control.action");
+    }
+    if (!ACTION_QUERY.equals(parsed.control.action)
+        && !ACTION_DELETE.equals(parsed.control.action)) {
+      throw new InvalidRequestException(
+          "Unsupported UUFI control action: " + parsed.control.action);
     }
     if (parsed.control.result != null || parsed.control.status != null) {
       throw new InvalidRequestException(
@@ -500,15 +509,17 @@ public class UufiIngressProcessor extends ProcessorBase {
           Common.SUBSET_KEY, innerEnvelope.subSetKey);
       replyCoords = innerEnvelope;
 
-      if (innerEnvelope.plane == Plane.CONTROL) {
+      if (Common.PLANE_CONTROL.equals(innerEnvelope.plane)) {
         if (isSystemControlNode(bodyNode)) {
           warn("Dropping client-originated UUFI control response for %s/%s (principal=%s, txn=%s)",
               innerEnvelope.subType, innerEnvelope.subFolder, reqPrincipal, reqTxnId);
           return;
         }
         handleControlRequest(innerEnvelope, bodyNode, reqPrincipal, reqTxnId);
-      } else {
+      } else if (Common.PLANE_DATA.equals(innerEnvelope.plane)) {
         handleDataRequest(innerEnvelope, bodyNode, reqPrincipal, reqTxnId);
+      } else {
+        throw new InvalidRequestException("Unsupported UUFI plane: " + innerEnvelope.plane);
       }
     } catch (ConfigConflictException e) {
       info("UUFI config CAS conflict for %s/%s (principal=%s, txn=%s): %s",
@@ -576,10 +587,10 @@ public class UufiIngressProcessor extends ProcessorBase {
             fullConfig, innerEnvelope.subFolder, innerEnvelope.subSetKey, scopedSpec)
         : extractSubBlockPayload(fullConfig, innerEnvelope.subFolder);
     Envelope replyEnvelope = makeReplyEnvelope(
-        innerEnvelope, Plane.DATA, reqPrincipal, reqTxnId);
+        innerEnvelope, Common.PLANE_DATA, reqPrincipal, reqTxnId);
     replyEnvelope.updateFrom = versionToken(mutation.configVersion());
     if (ackPayload instanceof UufiControl) {
-      replyEnvelope.plane = Plane.CONTROL;
+      replyEnvelope.plane = Common.PLANE_CONTROL;
     }
     publishUufiFrame(this, pubSubProtocol, replyEnvelope, ackPayload);
   }
@@ -599,7 +610,8 @@ public class UufiIngressProcessor extends ProcessorBase {
     busEnvelope.updateFrom = null;
     busEnvelope.content = null;
     publish(busEnvelope, eventMap);
-    Envelope ackEnvelope = makeReplyEnvelope(innerEnvelope, Plane.DATA, reqPrincipal, reqTxnId);
+    Envelope ackEnvelope = makeReplyEnvelope(
+        innerEnvelope, Common.PLANE_DATA, reqPrincipal, reqTxnId);
     publishUufiFrame(this, pubSubProtocol, ackEnvelope, eventMap);
   }
 
@@ -619,13 +631,13 @@ public class UufiIngressProcessor extends ProcessorBase {
 
   private void handleControlRequest(Envelope innerEnvelope, JsonNode bodyNode,
       String reqPrincipal, String reqTxnId) {
-    Action action = validateControlAction(bodyNode);
+    String action = validateControlAction(bodyNode);
     authorizer.authorize(reqPrincipal, innerEnvelope, action);
-    if (action == Action.QUERY) {
+    if (ACTION_QUERY.equals(action)) {
       handleQuery(innerEnvelope, reqPrincipal, reqTxnId);
       return;
     }
-    if (action == Action.DELETE && innerEnvelope.subType == SubType.CONFIG) {
+    if (ACTION_DELETE.equals(action) && innerEnvelope.subType == SubType.CONFIG) {
       handleConfigDelete(innerEnvelope, reqPrincipal, reqTxnId);
       return;
     }
@@ -633,7 +645,7 @@ public class UufiIngressProcessor extends ProcessorBase {
         ? innerEnvelope.subType + "/" + innerEnvelope.subFolder + "/" + innerEnvelope.subSetKey
         : innerEnvelope.subType + "/" + innerEnvelope.subFolder;
     throw new InvalidRequestException(
-        "Unsupported UUFI control action '" + action.value() + "' for " + target);
+        "Unsupported UUFI control action '" + action + "' for " + target);
   }
 
   private void handleConfigDelete(Envelope innerEnvelope, String reqPrincipal, String reqTxnId) {
@@ -651,15 +663,15 @@ public class UufiIngressProcessor extends ProcessorBase {
           iotAccess, innerEnvelope, this::debug);
     }
     Envelope replyEnvelope = makeReplyEnvelope(
-        innerEnvelope, Plane.CONTROL, reqPrincipal, reqTxnId);
+        innerEnvelope, Common.PLANE_CONTROL, reqPrincipal, reqTxnId);
     replyEnvelope.updateFrom = versionToken(mutation.configVersion());
     final UufiControl ctrlReply;
     if (mutation.configJson() != null) {
       reflectConfigUpdate(innerEnvelope, mutation.configJson(), null, clearSubSetKey);
       publishMergedConfig(innerEnvelope, mutation.configJson());
-      ctrlReply = makeControlResult(Result.DELETED);
+      ctrlReply = makeControlResult(RESULT_DELETED);
     } else {
-      ctrlReply = makeControlResult(Result.MISSING);
+      ctrlReply = makeControlResult(RESULT_MISSING);
     }
     publishUufiFrame(this, pubSubProtocol, replyEnvelope, ctrlReply);
   }
@@ -693,13 +705,14 @@ public class UufiIngressProcessor extends ProcessorBase {
           "UUFI session query on config/udmi must not include deviceRegistryId, deviceId, "
               + "or subSetKey");
     }
-    UufiSession session = new UufiSession();
+    UdmiConfig session = new UdmiConfig();
     session.timestamp = CleanDateFormat.cleanDate();
     session.version = UDMI_VERSION;
-    session.functions_min = ContainerBase.FUNCTIONS_VERSION_MIN;
-    session.functions_max = ContainerBase.FUNCTIONS_VERSION_MAX;
+    session.setup = new SetupUdmiConfig();
+    session.setup.functions_min = ContainerBase.FUNCTIONS_VERSION_MIN;
+    session.setup.functions_max = ContainerBase.FUNCTIONS_VERSION_MAX;
     Envelope replyEnvelope = makeReplyEnvelope(
-        requestEnvelope, Plane.DATA, reqPrincipal, reqTxnId);
+        requestEnvelope, Common.PLANE_DATA, reqPrincipal, reqTxnId);
     publishUufiFrame(this, pubSubProtocol, replyEnvelope, session);
   }
 
@@ -716,11 +729,11 @@ public class UufiIngressProcessor extends ProcessorBase {
     Map.Entry<Long, String> entry = iotAccess.fetchConfig(registryId, deviceId);
     Object replyPayload;
     if (entry == null || Strings.isNullOrEmpty(entry.getValue())) {
-      replyPayload = makeControlResult(Result.MISSING);
+      replyPayload = makeControlResult(RESULT_MISSING);
     } else {
       Map<String, Object> fullDoc = toMap(entry.getValue());
       if (requestEnvelope.subFolder == SubFolder.UPDATE && fullDoc.isEmpty()) {
-        replyPayload = makeControlResult(Result.MISSING);
+        replyPayload = makeControlResult(RESULT_MISSING);
       } else if (spec != null) {
         replyPayload = extractScopedEntryPayload(
             fullDoc, requestEnvelope.subFolder, requestEnvelope.subSetKey, spec);
@@ -728,7 +741,8 @@ public class UufiIngressProcessor extends ProcessorBase {
         replyPayload = extractSubBlockPayload(fullDoc, requestEnvelope.subFolder);
       }
     }
-    Plane replyPlane = replyPayload instanceof UufiControl ? Plane.CONTROL : Plane.DATA;
+    String replyPlane = replyPayload instanceof UufiControl
+        ? Common.PLANE_CONTROL : Common.PLANE_DATA;
     Envelope replyEnvelope = makeReplyEnvelope(
         requestEnvelope, replyPlane, reqPrincipal, reqTxnId);
     replyEnvelope.updateFrom = versionToken(entry != null ? entry.getKey() : null);
@@ -747,11 +761,11 @@ public class UufiIngressProcessor extends ProcessorBase {
     String stateJson = iotAccess.fetchState(registryId, deviceId);
     Object replyPayload;
     if (Strings.isNullOrEmpty(stateJson)) {
-      replyPayload = makeControlResult(Result.MISSING);
+      replyPayload = makeControlResult(RESULT_MISSING);
     } else {
       Map<String, Object> fullDoc = toMap(stateJson);
       if (requestEnvelope.subFolder == SubFolder.UPDATE && fullDoc.isEmpty()) {
-        replyPayload = makeControlResult(Result.MISSING);
+        replyPayload = makeControlResult(RESULT_MISSING);
       } else if (spec != null) {
         replyPayload = extractScopedEntryPayload(
             fullDoc, requestEnvelope.subFolder, requestEnvelope.subSetKey, spec);
@@ -759,7 +773,8 @@ public class UufiIngressProcessor extends ProcessorBase {
         replyPayload = extractSubBlockPayload(fullDoc, requestEnvelope.subFolder);
       }
     }
-    Plane replyPlane = replyPayload instanceof UufiControl ? Plane.CONTROL : Plane.DATA;
+    String replyPlane = replyPayload instanceof UufiControl
+        ? Common.PLANE_CONTROL : Common.PLANE_DATA;
     Envelope replyEnvelope = makeReplyEnvelope(
         requestEnvelope, replyPlane, reqPrincipal, reqTxnId);
     publishUufiFrame(this, pubSubProtocol, replyEnvelope, replyPayload);
@@ -778,8 +793,8 @@ public class UufiIngressProcessor extends ProcessorBase {
     CloudModel deviceModel = iotAccess.fetchDevice(registryId, deviceId);
     if (deviceModel == null) {
       publishUufiFrame(this, pubSubProtocol,
-          makeReplyEnvelope(requestEnvelope, Plane.CONTROL, reqPrincipal, reqTxnId),
-          makeControlResult(Result.MISSING));
+          makeReplyEnvelope(requestEnvelope, Common.PLANE_CONTROL, reqPrincipal, reqTxnId),
+          makeControlResult(RESULT_MISSING));
       return;
     }
     if (requestEnvelope.subFolder == SubFolder.SYSTEM) {
@@ -787,8 +802,8 @@ public class UufiIngressProcessor extends ProcessorBase {
           ? deviceModel.metadata.get("udmi_metadata") : null;
       if (Strings.isNullOrEmpty(metadataStr)) {
         publishUufiFrame(this, pubSubProtocol,
-            makeReplyEnvelope(requestEnvelope, Plane.CONTROL, reqPrincipal, reqTxnId),
-            makeControlResult(Result.MISSING));
+            makeReplyEnvelope(requestEnvelope, Common.PLANE_CONTROL, reqPrincipal, reqTxnId),
+            makeControlResult(RESULT_MISSING));
         return;
       }
       final Metadata metadata;
@@ -801,8 +816,8 @@ public class UufiIngressProcessor extends ProcessorBase {
       SystemModel systemModel = metadata != null ? metadata.system : null;
       if (systemModel == null) {
         publishUufiFrame(this, pubSubProtocol,
-            makeReplyEnvelope(requestEnvelope, Plane.CONTROL, reqPrincipal, reqTxnId),
-            makeControlResult(Result.MISSING));
+            makeReplyEnvelope(requestEnvelope, Common.PLANE_CONTROL, reqPrincipal, reqTxnId),
+            makeControlResult(RESULT_MISSING));
         return;
       }
       Envelope replyCoords = deepCopy(requestEnvelope);
@@ -813,14 +828,15 @@ public class UufiIngressProcessor extends ProcessorBase {
       payloadMap.put(Common.TIMESTAMP_KEY, isoConvert());
       payloadMap.put(Common.VERSION_KEY, ofNullable(deviceModel.version).orElse(UDMI_VERSION));
       publishUufiFrame(this, pubSubProtocol,
-          makeReplyEnvelope(replyCoords, Plane.DATA, reqPrincipal, reqTxnId), payloadMap);
+          makeReplyEnvelope(replyCoords, Common.PLANE_DATA, reqPrincipal, reqTxnId), payloadMap);
     } else {
       Map<String, Object> payloadMap = scrubCloudModelMap(toMap(deviceModel));
       payloadMap.putIfAbsent(Common.TIMESTAMP_KEY, isoConvert());
       payloadMap.putIfAbsent(
           Common.VERSION_KEY, ofNullable(deviceModel.version).orElse(UDMI_VERSION));
       publishUufiFrame(this, pubSubProtocol,
-          makeReplyEnvelope(requestEnvelope, Plane.DATA, reqPrincipal, reqTxnId), payloadMap);
+          makeReplyEnvelope(requestEnvelope, Common.PLANE_DATA, reqPrincipal, reqTxnId),
+          payloadMap);
     }
   }
 
@@ -829,7 +845,7 @@ public class UufiIngressProcessor extends ProcessorBase {
     Map<String, Object> subBlock = getSubMapNull(fullDocument, subFolder.value());
     Map<String, Object> container = getSubMapNull(subBlock, spec.containerField());
     if (container == null || container.get(subSetKey) == null) {
-      return makeControlResult(Result.MISSING);
+      return makeControlResult(RESULT_MISSING);
     }
     return toMap(container.get(subSetKey));
   }
@@ -840,7 +856,7 @@ public class UufiIngressProcessor extends ProcessorBase {
     }
     Object subBlock = fullDocument.get(subFolder.value());
     if (subBlock == null) {
-      return makeControlResult(Result.MISSING);
+      return makeControlResult(RESULT_MISSING);
     }
     Map<String, Object> subMap = toMap(subBlock);
     if (!subMap.containsKey(Common.VERSION_KEY) && fullDocument.get(Common.VERSION_KEY) != null) {
@@ -853,7 +869,7 @@ public class UufiIngressProcessor extends ProcessorBase {
     return subMap;
   }
 
-  private UufiControl makeControlResult(Result result) {
+  private UufiControl makeControlResult(String result) {
     UufiControl control = new UufiControl();
     control.timestamp = CleanDateFormat.cleanDate();
     control.version = UDMI_VERSION;
@@ -873,7 +889,7 @@ public class UufiIngressProcessor extends ProcessorBase {
     String message = ofNullable(Common.getExceptionMessage(e))
         .orElse(e.getClass().getSimpleName());
     String detail = buildErrorDetail(e);
-    sendControlReply(requestEnvelope, principal, transactionId, Result.CONFLICT,
+    sendControlReply(requestEnvelope, principal, transactionId, RESULT_CONFLICT,
         Category.SYSTEM_CONFIG_APPLY, Level.WARNING.value(), message, detail,
         versionToken(e.getActualVersion()));
   }
@@ -883,12 +899,12 @@ public class UufiIngressProcessor extends ProcessorBase {
     String message = ofNullable(Common.getExceptionMessage(e))
         .orElse(e.getClass().getSimpleName());
     String detail = buildErrorDetail(e);
-    sendControlReply(requestEnvelope, principal, transactionId, Result.ERROR, category,
+    sendControlReply(requestEnvelope, principal, transactionId, RESULT_ERROR, category,
         Level.ERROR.value(), message, detail, null);
   }
 
   private void sendControlReply(Envelope requestEnvelope, String principal,
-      String transactionId, @Nullable Result result, String category, int level, String message,
+      String transactionId, @Nullable String result, String category, int level, String message,
       @Nullable String detail, @Nullable String updateFrom) {
     if (!isValidPrincipal(principal)) {
       debug("Suppressing UUFI control reply because principal is absent or invalid");
@@ -925,12 +941,12 @@ public class UufiIngressProcessor extends ProcessorBase {
     control.control.status = status;
 
     Envelope replyEnvelope = makeReplyEnvelope(
-        requestEnvelope, Plane.CONTROL, principal, transactionId);
+        requestEnvelope, Common.PLANE_CONTROL, principal, transactionId);
     replyEnvelope.updateFrom = updateFrom;
     publishUufiFrame(this, pubSubProtocol, replyEnvelope, control);
   }
 
-  private Envelope makeReplyEnvelope(Envelope requestEnvelope, Plane plane, String principal,
+  private Envelope makeReplyEnvelope(Envelope requestEnvelope, String plane, String principal,
       @Nullable String transactionId) {
     Envelope reply = copyCoordinates(requestEnvelope);
     reply.gatewayId = null;

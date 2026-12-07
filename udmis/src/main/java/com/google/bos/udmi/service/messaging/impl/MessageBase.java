@@ -1,6 +1,7 @@
 package com.google.bos.udmi.service.messaging.impl;
 
 import static com.google.api.client.util.Preconditions.checkState;
+import static com.google.udmi.util.Common.PLANE_CONTROL;
 import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
@@ -57,7 +58,6 @@ import org.jetbrains.annotations.TestOnly;
 import udmi.schema.Category;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.UdmiConfig;
@@ -175,7 +175,7 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     control.control.status = status;
 
     Bundle bundle = new Bundle(control);
-    bundle.envelope.plane = Plane.CONTROL;
+    bundle.envelope.plane = PLANE_CONTROL;
     bundle.envelope.source = UDMIS_SOURCE;
     bundle.envelope.subType = SubType.CONFIG;
     bundle.envelope.subFolder = SubFolder.UDMI;

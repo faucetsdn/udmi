@@ -20,7 +20,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import udmi.schema.CloudModel;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.PointsetEvents;
@@ -153,7 +152,7 @@ public class UufiBroadcastProcessorTest extends ProcessorTestBase {
         actualChannels,
         "Expected state/system, state/pointset, model/system, and events/pointset once each");
     for (Entry<Envelope, Map<String, Object>> entry : broadcasts) {
-      assertEquals(Plane.DATA, entry.getKey().plane);
+      assertEquals("data", entry.getKey().plane);
       assertEquals("udmis", entry.getKey().source);
       assertNull(entry.getKey().principal, "Broadcasts must never leak principal");
       assertFalse(entry.getValue().containsKey("principal"));

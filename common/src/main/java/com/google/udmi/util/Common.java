@@ -59,6 +59,8 @@ public abstract class Common {
   public static final String SUBSET_KEY = "subSetKey";
   public static final String CONTENT_KEY = "content";
   public static final String PLANE_KEY = "plane";
+  public static final String PLANE_DATA = "data";
+  public static final String PLANE_CONTROL = "control";
   public static final String UPDATE_FROM_KEY = "updateFrom";
   public static final String PRINCIPAL_KEY = "principal";
   public static final String DEVICE_GUID_KEY = "deviceGuid";

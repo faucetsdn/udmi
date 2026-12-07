@@ -1,7 +1,7 @@
 {
   "$udmi_version": "1.5.7",
   "title": "Udmi Config",
-  "description": "Config for a UDMI reflector client",
+  "description": "Config for a UDMI reflector or UUFI client",
   "type": "object",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,

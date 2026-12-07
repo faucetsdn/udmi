@@ -433,7 +433,7 @@ public class BasicTest extends TestBase {
     actionCtrl.timestamp = new Date();
     actionCtrl.version = TestCommon.UDMI_VERSION;
     actionCtrl.control = new UufiControlBlock();
-    actionCtrl.control.action = UufiControlBlock.Action.DELETE;
+    actionCtrl.control.action = "delete";
 
     MessageBundle actionBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, actionCtrl);
     actionBundle.attributes.put("plane", "control");
@@ -445,7 +445,7 @@ public class BasicTest extends TestBase {
     resultCtrl.timestamp = new Date();
     resultCtrl.version = TestCommon.UDMI_VERSION;
     resultCtrl.control = new UufiControlBlock();
-    resultCtrl.control.result = UufiControlBlock.Result.MISSING;
+    resultCtrl.control.result = "missing";
 
     MessageBundle resultBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, resultCtrl);
     resultBundle.attributes.put("plane", "control");
@@ -457,7 +457,7 @@ public class BasicTest extends TestBase {
     conflictCtrl.timestamp = new Date();
     conflictCtrl.version = TestCommon.UDMI_VERSION;
     conflictCtrl.control = new UufiControlBlock();
-    conflictCtrl.control.result = UufiControlBlock.Result.CONFLICT;
+    conflictCtrl.control.result = "conflict";
     conflictCtrl.control.status = new Entry();
     conflictCtrl.control.status.message = "stale updateFrom";
     conflictCtrl.control.status.category = Category.SYSTEM_CONFIG_APPLY;
@@ -476,7 +476,7 @@ public class BasicTest extends TestBase {
     deletedCtrl.timestamp = new Date();
     deletedCtrl.version = TestCommon.UDMI_VERSION;
     deletedCtrl.control = new UufiControlBlock();
-    deletedCtrl.control.result = UufiControlBlock.Result.DELETED;
+    deletedCtrl.control.result = "deleted";
 
     MessageBundle deletedBundle = getMessageBundle(CONFIG_SUBTYPE, POINTSET_SUBFOLDER, deletedCtrl);
     deletedBundle.attributes.put("plane", "control");
@@ -508,7 +508,7 @@ public class BasicTest extends TestBase {
     queryCtrl.timestamp = new Date();
     queryCtrl.version = TestCommon.UDMI_VERSION;
     queryCtrl.control = new UufiControlBlock();
-    queryCtrl.control.action = UufiControlBlock.Action.QUERY;
+    queryCtrl.control.action = "query";
 
     MessageBundle stateQuery = getMessageBundle(STATE_SUBTYPE, POINTSET_SUBFOLDER, queryCtrl);
     stateQuery.attributes.put("plane", "control");

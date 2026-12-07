@@ -68,7 +68,7 @@
       "side_id": "${UDMI_PREFIX}udmi_uufi",
       "enabled": "${UDMI_UUFI}"
     },
-    "uufi_events": {
+    "uufi_stream": {
       "recv_id": "${UDMI_PREFIX}udmi_target-uufi",
       "send_id": "${UDMI_PREFIX}udmi_uufi",
       "enabled": "${UDMI_UUFI}"

@@ -62,14 +62,12 @@ public class UdmiServicePod extends ContainerBase {
   private static final Map<String, UdmiComponent> COMPONENT_MAP = new ConcurrentHashMap<>();
   private static final Set<Class<? extends ProcessorBase>> PROCESSOR_CLASSES = ImmutableSet.of(
       TargetProcessor.class, ReflectProcessor.class, StateProcessor.class, ControlProcessor.class,
-      BitboxAdapter.class, DistributorPipe.class, UufiIngressProcessor.class);
+      BitboxAdapter.class, DistributorPipe.class, UufiIngressProcessor.class,
+      UufiBroadcastProcessor.class);
   private static final Map<String, Class<? extends ProcessorBase>> PROCESSORS = new HashMap<>();
 
   static {
     PROCESSOR_CLASSES.forEach(clazz -> PROCESSORS.put(ContainerBase.getName(clazz), clazz));
-    PROCESSORS.put("uufi_state", UufiBroadcastProcessor.class);
-    PROCESSORS.put("uufi_events", UufiBroadcastProcessor.class);
-    PROCESSORS.put("uufi_model", UufiBroadcastProcessor.class);
   }
 
   /**

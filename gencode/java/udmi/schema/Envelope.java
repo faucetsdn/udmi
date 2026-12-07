@@ -67,7 +67,7 @@ public class Envelope {
      */
     @JsonProperty("plane")
     @JsonPropertyDescription("Message plane separating domain payloads from control-plane directives")
-    public Envelope.Plane plane;
+    public java.lang.String plane;
     @JsonProperty("source")
     public java.lang.String source;
     @JsonProperty("gatewayId")
@@ -133,50 +133,6 @@ public class Envelope {
         }
         Envelope rhs = ((Envelope) other);
         return (((((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.plane == rhs.plane)||((this.plane!= null)&&this.plane.equals(rhs.plane))))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.content == rhs.content)||((this.content!= null)&&this.content.equals(rhs.content))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
-    }
-
-
-    /**
-     * Message plane separating domain payloads from control-plane directives
-     * 
-     */
-    public enum Plane {
-
-        DATA("data"),
-        CONTROL("control");
-        private final java.lang.String value;
-        private final static Map<java.lang.String, Envelope.Plane> CONSTANTS = new HashMap<java.lang.String, Envelope.Plane>();
-
-        static {
-            for (Envelope.Plane c: values()) {
-                CONSTANTS.put(c.value, c);
-            }
-        }
-
-        Plane(java.lang.String value) {
-            this.value = value;
-        }
-
-        @Override
-        public java.lang.String toString() {
-            return this.value;
-        }
-
-        @JsonValue
-        public java.lang.String value() {
-            return this.value;
-        }
-
-        @JsonCreator
-        public static Envelope.Plane fromValue(java.lang.String value) {
-            Envelope.Plane constant = CONSTANTS.get(value);
-            if (constant == null) {
-                throw new IllegalArgumentException(value);
-            } else {
-                return constant;
-            }
-        }
-
     }
 
     public enum SubFolder {

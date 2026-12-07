@@ -33,14 +33,11 @@ import udmi.schema.Category;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.UdmiConfig;
 import udmi.schema.UufiControl;
 import udmi.schema.UufiControlBlock;
-import udmi.schema.UufiControlBlock.Action;
-import udmi.schema.UufiControlBlock.Result;
 
 /**
  * Tests for PubSub message pipe including UUFI verbatim attribute parity.
@@ -82,7 +79,7 @@ public class PubSubPipeTest extends MessagePipeTestBase {
 
     try {
       Envelope uufiEnv = new Envelope();
-      uufiEnv.plane = Plane.CONTROL;
+      uufiEnv.plane = "control";
       uufiEnv.subType = SubType.STATE;
       uufiEnv.subFolder = SubFolder.POINTSET;
       uufiEnv.deviceRegistryId = "ZZ-TRI-FECTA";
@@ -94,11 +91,11 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       queryControl.version = "1.5.7";
       queryControl.timestamp = new Date();
       queryControl.control = new UufiControlBlock();
-      queryControl.control.action = Action.QUERY;
+      queryControl.control.action = "query";
       pipe.publish(new Bundle(uufiEnv, queryControl));
 
       Envelope controlEnv = new Envelope();
-      controlEnv.plane = Plane.CONTROL;
+      controlEnv.plane = "control";
       controlEnv.subType = SubType.CONFIG;
       controlEnv.subFolder = SubFolder.POINTSET;
       controlEnv.transactionId = "UUFI:txn-2";
@@ -109,7 +106,7 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       missingControl.version = "1.5.7";
       missingControl.timestamp = new Date();
       missingControl.control = new UufiControlBlock();
-      missingControl.control.result = Result.MISSING;
+      missingControl.control.result = "missing";
       pipe.publish(new Bundle(controlEnv, missingControl));
 
       ArgumentCaptor<PubsubMessage> captor = ArgumentCaptor.forClass(PubsubMessage.class);
@@ -122,14 +119,14 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       assertEquals("app@", queryMsg.getAttributesMap().get("principal"));
       UufiControl decodedQuery =
           fromString(UufiControl.class, queryMsg.getData().toStringUtf8());
-      assertEquals(Action.QUERY, decodedQuery.control.action);
+      assertEquals("query", decodedQuery.control.action);
 
       PubsubMessage controlMsg = captor.getAllValues().get(2);
       assertEquals("7", controlMsg.getAttributesMap().get("updateFrom"));
       assertEquals("GAT-1", controlMsg.getAttributesMap().get("gatewayId"));
       UufiControl decodedControl =
           fromString(UufiControl.class, controlMsg.getData().toStringUtf8());
-      assertEquals(Result.MISSING, decodedControl.control.result);
+      assertEquals("missing", decodedControl.control.result);
 
       // Receive wire "null" and bare string -> error bundle preserving subFolder, no duplicate
       AckReplyConsumer ack = mock(AckReplyConsumer.class);
@@ -173,7 +170,7 @@ public class PubSubPipeTest extends MessagePipeTestBase {
       assertEquals("\n  {\"set_value\": 22.5, \"units\": null}  ", polledValid.payload);
       assertEquals("udmis", polledValid.envelope.source,
           "UUFI PubSub pipe must not rewrite source with 'pubsub+'");
-      assertEquals(Plane.DATA, polledValid.envelope.plane);
+      assertEquals("data", polledValid.envelope.plane);
 
       // Non-UTC publishTime offset rejected before Date conversion erases offset
       PubsubMessage inboundNonUtc = PubsubMessage.newBuilder()
@@ -335,14 +332,14 @@ public class PubSubPipeTest extends MessagePipeTestBase {
     MessageValidator validator = MessageValidator.strictFromClasspath("schema");
 
     PubsubMessage uufiSidecar = captureStartupMessage("uufi", null, "udmi_uufi");
-    PubsubMessage uufiEvents = captureStartupMessage("uufi_events", "udmi_target-uufi",
+    PubsubMessage uufiStream = captureStartupMessage("uufi_stream", "udmi_target-uufi",
         "udmi_uufi");
     PubsubMessage uufiMain = captureStartupMessage("uufi", "udmi_uufi-udmis", "udmi_target");
     PubsubMessage statePipe = captureStartupMessage("state", "udmi_state-udmis", "udmi_target");
 
     assertAll(
         () -> assertUufiStartupBroadcast(validator, uufiSidecar, "uufi"),
-        () -> assertUufiStartupBroadcast(validator, uufiEvents, "uufi_events"),
+        () -> assertUufiStartupBroadcast(validator, uufiStream, "uufi_stream"),
         () -> assertLegacyStartupHello(uufiMain),
         () -> assertLegacyStartupHello(statePipe)
     );

@@ -183,7 +183,7 @@ class TestUUFIProvider(unittest.TestCase):
             )
 
     def test_single_channel_session_query_handshake(self):
-        """Verifies single-channel control query on /uufi/c/config/udmi returning session_uufi."""
+        """Verifies single-channel control query on /uufi/c/config/udmi returning config_udmi."""
         def _reply():
             time.sleep(0.05)
             sent = self.provider.get_published_messages()[-1]
@@ -196,7 +196,50 @@ class TestUUFIProvider(unittest.TestCase):
             self.assertNotIn("deviceRegistryId", req)
             # Self-echo must be ignored and not buffered
             self.provider.inject_inbound_message(sent["topic"], req)
-            # Valid UufiSession reply
+            # Valid UdmiConfig (config_udmi.json) reply
+            self.provider.inject_inbound_message(
+                sent["topic"],
+                {
+                    "plane": "data",
+                    "subType": "config",
+                    "subFolder": "udmi",
+                    "transactionId": req["transactionId"],
+                    "source": "udmis",
+                    "principal": self.provider.principal,
+                    "publishTime": "2026-12-05T00:00:00Z",
+                    "content": {
+                        "timestamp": "2026-12-05T00:00:00Z",
+                        "version": "1.5.7",
+                        "setup": {
+                            "functions_min": 9,
+                            "functions_max": 12,
+                        },
+                    },
+                },
+            )
+
+        t = threading.Thread(target=_reply)
+        t.start()
+        res = self.provider.handshake(timeout_sec=2.0)
+        t.join()
+
+        self.assertEqual(res["status"], "ACTIVE")
+        self.assertEqual(res["version"], "1.5.7")
+        self.assertNotIn("uufi_version", res)
+        self.assertEqual(res["functions_min"], 9)
+        self.assertEqual(res["functions_max"], 12)
+        self.assertEqual(self.provider.health()["version"], "1.5.7")
+        self.assertNotIn("uufi_version", self.provider.health())
+        self.assertEqual(res["reply_topic"], "/uufi/c/config/udmi")
+        self.assertIn("transaction_id", res)
+        self.assertEqual(self.provider.poll_events()["events"], [])
+
+    def test_handshake_rejects_flat_session_payload_without_setup(self):
+        """Verifies handshake fails fast if functions_min/max are not nested under setup."""
+        def _reply():
+            time.sleep(0.05)
+            sent = self.provider.get_published_messages()[-1]
+            req = sent["envelope"]
             self.provider.inject_inbound_message(
                 sent["topic"],
                 {
@@ -218,19 +261,9 @@ class TestUUFIProvider(unittest.TestCase):
 
         t = threading.Thread(target=_reply)
         t.start()
-        res = self.provider.handshake(timeout_sec=2.0)
+        with self.assertRaises(RuntimeError):
+            self.provider.handshake(timeout_sec=2.0)
         t.join()
-
-        self.assertEqual(res["status"], "ACTIVE")
-        self.assertEqual(res["version"], "1.5.7")
-        self.assertNotIn("uufi_version", res)
-        self.assertEqual(res["functions_min"], 9)
-        self.assertEqual(res["functions_max"], 12)
-        self.assertEqual(self.provider.health()["version"], "1.5.7")
-        self.assertNotIn("uufi_version", self.provider.health())
-        self.assertEqual(res["reply_topic"], "/uufi/c/config/udmi")
-        self.assertIn("transaction_id", res)
-        self.assertEqual(self.provider.poll_events()["events"], [])
 
     def test_publish_config_defaults_wait_for_ack_and_excludes_rpc_from_buffer(self):
         """Verifies wait_for_ack=True default, snake_case keys, and clean _event_buffer."""
@@ -799,7 +832,10 @@ class TestUUFIProvider(unittest.TestCase):
                 "subFolder": "udmi",
                 "source": "udmis",
                 "publishTime": "2026-12-06T00:00:04Z",
-                "content": {"version": "1.5.7", "functions_min": 9, "functions_max": 12},
+                "content": {
+                    "version": "1.5.7",
+                    "setup": {"functions_min": 9, "functions_max": 12},
+                },
             },
         )
         self.assertEqual(len(prefixed.poll_events()["events"]), 2)

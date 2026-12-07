@@ -164,7 +164,6 @@ public class Validator {
       SubFolder.DISCOVERY.value(), "state_discovery_family",
       SubFolder.BLOBSET.value(), "state_blobset_blob");
   private static final String CONTROL_UUFI_SCHEMA = "control_uufi";
-  private static final String SESSION_UUFI_SCHEMA = "session_uufi";
   private static final String UNSUPPORTED_SUBSET_SUFFIX = "_unsupported_subset";
 
   private static final long DEFAULT_INTERVAL_SEC = 60;
@@ -862,7 +861,6 @@ public class Validator {
       String subTypeRaw = ofNullable(attributes.get(SUBTYPE_PROPERTY_KEY))
           .orElse(UNKNOWN_TYPE_DEFAULT);
       boolean lastSeenValid = !CONTROL_UUFI_SCHEMA.equals(schemaName)
-          && !SESSION_UUFI_SCHEMA.equals(schemaName)
           && !SCOPED_STATE_SCHEMAS.containsValue(schemaName)
           && LAST_SEEN_SUBTYPES.contains(SubType.fromValue(subTypeRaw));
       if (lastSeenValid) {
@@ -960,7 +958,6 @@ public class Validator {
 
   private static boolean isUufiSpecialSchema(String schemaName) {
     return CONTROL_UUFI_SCHEMA.equals(schemaName)
-        || SESSION_UUFI_SCHEMA.equals(schemaName)
         || isScopedEntrySchema(schemaName)
         || (schemaName != null && schemaName.endsWith(UNSUPPORTED_SUBSET_SUFFIX));
   }
@@ -1042,15 +1039,12 @@ public class Validator {
   private String messageSchema(Map<String, String> attributes, Object messageObj) {
     if (isUufiMessage(attributes)) {
       String plane = attributes.get(Common.PLANE_KEY);
-      if (Envelope.Plane.CONTROL.value().equals(plane)) {
+      if (Common.PLANE_CONTROL.equals(plane)) {
         return CONTROL_UUFI_SCHEMA;
       }
-      if (Envelope.Plane.DATA.value().equals(plane)) {
+      if (Common.PLANE_DATA.equals(plane)) {
         String subType = attributes.get(SUBTYPE_PROPERTY_KEY);
         String subFolder = attributes.get(SUBFOLDER_PROPERTY_KEY);
-        if (SubType.CONFIG.value().equals(subType) && SubFolder.UDMI.value().equals(subFolder)) {
-          return SESSION_UUFI_SCHEMA;
-        }
         if (!Strings.isNullOrEmpty(attributes.get("deviceId"))
             && !Strings.isNullOrEmpty(attributes.get(Common.SUBSET_KEY))) {
           if (SubType.CONFIG.value().equals(subType)) {

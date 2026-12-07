@@ -25,7 +25,6 @@ import udmi.schema.DiscoveryConfig;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.GatewayConfig;
@@ -124,7 +123,7 @@ public class MessageDispatcherImplTest {
     dispatcher.activate();
 
     Envelope env = new Envelope();
-    env.plane = Plane.DATA;
+    env.plane = "data";
     env.deviceRegistryId = MessagePipeTestBase.TEST_REGISTRY;
     env.deviceId = "AHU-1";
     env.subType = SubType.CONFIG;

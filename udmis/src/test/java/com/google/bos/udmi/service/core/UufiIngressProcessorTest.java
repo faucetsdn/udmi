@@ -39,7 +39,6 @@ import udmi.schema.CloudModel;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.Level;
@@ -216,15 +215,21 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertFalse(replies.containsKey("UUFI:loopback"));
 
     Entry<Envelope, Map<String, Object>> ok = replies.get("UUFI:sess-1");
-    assertEquals(Plane.DATA, ok.getKey().plane);
+    assertEquals("data", ok.getKey().plane);
     assertEquals("udmis", ok.getKey().source);
     assertEquals(CLIENT_PRINCIPAL, ok.getKey().principal);
     assertNull(ok.getValue().get("payload"));
     Map<String, Object> body = (Map<String, Object>) ok.getValue().get("content");
     assertEquals(UDMI_VERSION, body.get("version"));
     assertFalse(body.containsKey("uufi_version"));
-    assertEquals(ContainerBase.FUNCTIONS_VERSION_MIN, body.get("functions_min"));
-    assertEquals(ContainerBase.FUNCTIONS_VERSION_MAX, body.get("functions_max"));
+    assertFalse(body.containsKey("reply"));
+    assertFalse(body.containsKey("last_state"));
+    Map<String, Object> setup = (Map<String, Object>) body.get("setup");
+    assertNotNull(setup);
+    assertEquals(ContainerBase.FUNCTIONS_VERSION_MIN, setup.get("functions_min"));
+    assertEquals(ContainerBase.FUNCTIONS_VERSION_MAX, setup.get("functions_max"));
+    assertFalse(setup.containsKey("hostname"));
+    assertFalse(setup.containsKey("deployed_by"));
     assertNotNull(body.get("timestamp"));
 
     Map<String, Object> badRegCtrl =
@@ -298,11 +303,11 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     });
 
     Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
-    assertEquals(Plane.CONTROL, r.get("UUFI:q0").getKey().plane);
+    assertEquals("control", r.get("UUFI:q0").getKey().plane);
     assertEquals("0", r.get("UUFI:q0").getKey().updateFrom);
 
     Entry<Envelope, Map<String, Object>> w2 = r.get("UUFI:w2");
-    assertEquals(Plane.DATA, w2.getKey().plane);
+    assertEquals("data", w2.getKey().plane);
     assertEquals("2", w2.getKey().updateFrom);
     assertFalse(w2.getValue().containsKey("schemaVersion"));
     assertFalse(w2.getValue().containsKey("configVersion"));
@@ -312,7 +317,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertFalse(w2Content.containsKey("timestamp"));
 
     Entry<Envelope, Map<String, Object>> stale = r.get("UUFI:w3-stale");
-    assertEquals(Plane.CONTROL, stale.getKey().plane);
+    assertEquals("control", stale.getKey().plane);
     assertEquals("2", stale.getKey().updateFrom);
     Map<String, Object> staleCtrl =
         (Map<String, Object>) ((Map<String, Object>) stale.getValue().get("content"))
@@ -415,7 +420,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
         "UUFI:ctrl-on-data", "UUFI:ev-denied", "UUFI:non-sticky")) {
       Entry<Envelope, Map<String, Object>> entry = r.get(txn);
       assertNotNull(entry, "Expected control error reply for " + txn);
-      assertEquals(Plane.CONTROL, entry.getKey().plane);
+      assertEquals("control", entry.getKey().plane);
       Map<String, Object> ctrl =
           (Map<String, Object>) ((Map<String, Object>) entry.getValue().get("content"))
               .get("control");
@@ -460,9 +465,9 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     });
 
     Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
-    assertEquals(Plane.DATA, r.get("UUFI:st-hit").getKey().plane);
+    assertEquals("data", r.get("UUFI:st-hit").getKey().plane);
     assertEquals(Map.of("value_state", "applied"), r.get("UUFI:st-hit").getValue().get("content"));
-    assertEquals(Plane.CONTROL, r.get("UUFI:st-miss").getKey().plane);
+    assertEquals("control", r.get("UUFI:st-miss").getKey().plane);
     assertEquals("12345678-1234-1234-1234-123456789abc", r.get("UUFI:mdl-sys").getKey().deviceGuid);
     Map<String, Object> cloudBody = (Map<String, Object>) r.get("UUFI:mdl-cloud").getValue()
         .get("content");
@@ -513,7 +518,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     sideSub.activate();
     try {
       Envelope evEnv = new Envelope();
-      evEnv.plane = Plane.DATA;
+      evEnv.plane = "data";
       evEnv.subType = SubType.EVENTS;
       evEnv.subFolder = SubFolder.POINTSET;
       evEnv.deviceRegistryId = REG;
@@ -527,7 +532,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
 
       // Missing required publishTime on PubSub rejected (transport parity)
       Envelope missingTs = new Envelope();
-      missingTs.plane = Plane.CONTROL;
+      missingTs.plane = "control";
       missingTs.subType = SubType.CONFIG;
       missingTs.subFolder = SubFolder.UDMI;
       missingTs.principal = PS_PRINCIPAL;
@@ -547,12 +552,49 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertEquals(2, sideEnvs.size());
     Envelope ackEnv = sideEnvs.stream()
         .filter(e -> "UUFI:ps-ev-1".equals(e.transactionId)).findFirst().orElseThrow();
-    assertEquals(Plane.DATA, ackEnv.plane);
+    assertEquals("data", ackEnv.plane);
     assertEquals("udmis", ackEnv.source);
     assertEquals(PS_PRINCIPAL, ackEnv.principal);
 
     Envelope noTsErr = sideEnvs.stream()
         .filter(e -> "UUFI:ps-no-ts".equals(e.transactionId)).findFirst().orElseThrow();
-    assertEquals(Plane.CONTROL, noTsErr.plane);
+    assertEquals("control", noTsErr.plane);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void unknownPlaneAndActionStringsParseCleanlyAndFailRuntimeValidation() {
+    // Unknown plane/action/result strings deserialize without brittle Jackson enum failures.
+    Envelope parsedEnv = JsonUtil.fromString(Envelope.class,
+        "{\"deviceRegistryId\":\"" + REG + "\",\"plane\":\"future_plane\"}");
+    assertEquals("future_plane", parsedEnv.plane);
+    udmi.schema.UufiControl parsedCtrl = JsonUtil.fromString(udmi.schema.UufiControl.class,
+        "{\"version\":\"1.5.7\",\"timestamp\":\"" + TS
+            + "\",\"control\":{\"action\":\"future_action\",\"result\":\"future_result\"}}");
+    assertEquals("future_action", parsedCtrl.control.action);
+    assertEquals("future_result", parsedCtrl.control.result);
+
+    activeTestInstance(() -> {
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(mqttFrame("future_plane", "config", "pointset", REG, DEV, null,
+              "UUFI:bad-plane", CLIENT_PRINCIPAL, "c1", controlAction("query"))));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(mqttFrame("control", "config", "pointset", REG, DEV, null,
+              "UUFI:bad-action", CLIENT_PRINCIPAL, "c1", controlAction("future_action"))));
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    for (String txn : List.of("UUFI:bad-plane", "UUFI:bad-action")) {
+      Entry<Envelope, Map<String, Object>> entry = r.get(txn);
+      assertNotNull(entry, "Expected control error reply for " + txn);
+      assertEquals("control", entry.getKey().plane);
+      Map<String, Object> ctrl =
+          (Map<String, Object>) ((Map<String, Object>) entry.getValue().get("content"))
+              .get("control");
+      assertEquals("error", ctrl.get("result"));
+      Map<String, Object> status = (Map<String, Object>) ctrl.get("status");
+      assertEquals(Category.VALIDATION_DEVICE_SCHEMA, status.get("category"));
+      assertEquals(Level.ERROR.value(), status.get("level"));
+    }
   }
 }

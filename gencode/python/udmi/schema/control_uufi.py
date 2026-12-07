@@ -4,31 +4,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
 from typing import Optional
 
 from ._base import DataModel
 from .entry import Entry
-
-
-class Action(Enum):
-    """
-    Client-originated control action requested on the target resource channel
-    """
-
-    query = 'query'
-    delete = 'delete'
-
-
-class Result(Enum):
-    """
-    System-originated terminal outcome closing the transaction; absence indicates a non-terminal message
-    """
-
-    deleted = 'deleted'
-    missing = 'missing'
-    conflict = 'conflict'
-    error = 'error'
 
 
 @dataclass
@@ -37,8 +16,8 @@ class Control(DataModel):
     UUFI control-plane payload block
     """
 
-    action: Optional[Action] = None
-    result: Optional[Result] = None
+    action: Optional[str] = None
+    result: Optional[str] = None
     status: Optional[Entry] = None
 
 

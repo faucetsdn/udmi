@@ -21,7 +21,6 @@ import java.util.Set;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.SystemModel;
@@ -34,7 +33,7 @@ import udmi.schema.SystemModel;
  * {@code source="udmis"} and no {@code principal}. Raw {@code state}, monolithic
  * {@code state/update}, {@code config/*}, and {@code model/cloud} are not broadcast.
  */
-@ComponentName("uufi_broadcast")
+@ComponentName("uufi_stream")
 public class UufiBroadcastProcessor extends ProcessorBase {
 
   private static final Set<SubFolder> BROADCAST_SUBFOLDERS = Set.of(
@@ -163,7 +162,7 @@ public class UufiBroadcastProcessor extends ProcessorBase {
   private static Envelope makeBroadcastEnvelope(Envelope source) {
     Envelope uufiEnvelope = copyCoordinates(source);
     uufiEnvelope.gatewayId = null;
-    uufiEnvelope.plane = Plane.DATA;
+    uufiEnvelope.plane = Common.PLANE_DATA;
     uufiEnvelope.source = UDMIS_SOURCE;
     uufiEnvelope.principal = null;
     uufiEnvelope.updateFrom = null;

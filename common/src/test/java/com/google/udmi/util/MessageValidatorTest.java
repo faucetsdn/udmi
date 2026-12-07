@@ -9,8 +9,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.File;
 import java.util.List;
 import org.junit.Test;
+import udmi.schema.UdmiConfig;
 import udmi.schema.UufiControl;
-import udmi.schema.UufiSession;
 
 /**
  * Unit tests for MessageValidator.
@@ -140,7 +140,7 @@ public class MessageValidatorTest {
 
   @Test
   public void uufiSchemasResolveToExpectedClasses() {
-    assertEquals(UufiSession.class, Common.classForSchema("session_uufi"));
+    assertEquals(UdmiConfig.class, Common.classForSchema("config_udmi"));
     assertEquals(UufiControl.class, Common.classForSchema("control_uufi"));
   }
 }

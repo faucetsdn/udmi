@@ -51,10 +51,7 @@
     "plane": {
       "description": "Message plane separating domain payloads from control-plane directives",
       "type": "string",
-      "enum": [
-        "data",
-        "control"
-      ]
+      "pattern": "^(data|control)$"
     },
     "source": {
       "type": "string"

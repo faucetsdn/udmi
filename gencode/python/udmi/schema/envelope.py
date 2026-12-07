@@ -10,15 +10,6 @@ from typing import Any, Dict, Optional
 from ._base import DataModel
 
 
-class Plane(Enum):
-    """
-    Message plane separating domain payloads from control-plane directives
-    """
-
-    data = 'data'
-    control = 'control'
-
-
 class SubFolder(Enum):
     udmi = 'udmi'
     update = 'update'
@@ -69,7 +60,7 @@ class Envelope(DataModel):
     projectId: Optional[str] = None
     payload: Optional[str] = None
     content: Optional[Dict[str, Any]] = None
-    plane: Optional[Plane] = None
+    plane: Optional[str] = None
     source: Optional[str] = None
     gatewayId: Optional[str] = None
     transactionId: Optional[str] = None

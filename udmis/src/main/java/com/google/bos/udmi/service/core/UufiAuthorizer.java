@@ -3,7 +3,6 @@ package com.google.bos.udmi.service.core;
 import org.jetbrains.annotations.Nullable;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.SubType;
-import udmi.schema.UufiControlBlock.Action;
 
 /**
  * Modular authorization policy interface for inbound UUFI requests.
@@ -26,7 +25,7 @@ public interface UufiAuthorizer {
    *
    * @throws AuthorizationException if the operation is not permitted
    */
-  void authorize(String principal, Envelope envelope, @Nullable Action action);
+  void authorize(String principal, Envelope envelope, @Nullable String action);
 
   /**
    * Exception raised when an inbound UUFI request is denied by policy.
@@ -44,7 +43,7 @@ public interface UufiAuthorizer {
   final class DefaultUufiAuthorizer implements UufiAuthorizer {
 
     @Override
-    public void authorize(String principal, Envelope envelope, @Nullable Action action) {
+    public void authorize(String principal, Envelope envelope, @Nullable String action) {
       if (action != null) {
         return;
       }

@@ -1,2 +1,2 @@
 1 schema violations found
-  $.control.result: does not have a value in the enumeration [deleted, missing, conflict, error]
+  $.control.result: does not match the regex pattern ^(deleted|missing|conflict|error)$

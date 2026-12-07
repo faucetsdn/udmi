@@ -1439,12 +1439,9 @@
                 d="M4 8a.5.5 0 0 1 .5-.5h5.793L8.146 5.354a.5.5 0 1 1 .708-.708l3 3a.5.5 0 0 1 0 .708l-3 3a.5.5 0 0 1-.708-.708L10.293 8.5H4.5A.5.5 0 0 1 4 8z"
             />
         </svg>
-    <a href="#control_action" onclick="anchorLink('control_action')">action</a></div><span class="badge badge-dark value-type">Type: enum (of string)</span><br/>
+    <a href="#control_action" onclick="anchorLink('control_action')">action</a></div><span class="badge badge-dark value-type">Type: string</span><br/>
 <span class="description"><p>Client-originated control action requested on the target resource channel</p>
-</span><div class="enum-value" id="control_action_enum">
-            <h4>Must be one of:</h4>
-            <ul class="list-group"><li class="list-group-item enum-item">"query"</li><li class="list-group-item enum-item">"delete"</li></ul>
-            </div>
+</span><span class="pattern-value" id="control_action_pattern">Must match regular expression: <code>^(query|delete)$</code></span>
         
 
         
@@ -1483,12 +1480,9 @@
                 d="M4 8a.5.5 0 0 1 .5-.5h5.793L8.146 5.354a.5.5 0 1 1 .708-.708l3 3a.5.5 0 0 1 0 .708l-3 3a.5.5 0 0 1-.708-.708L10.293 8.5H4.5A.5.5 0 0 1 4 8z"
             />
         </svg>
-    <a href="#control_result" onclick="anchorLink('control_result')">result</a></div><span class="badge badge-dark value-type">Type: enum (of string)</span><br/>
+    <a href="#control_result" onclick="anchorLink('control_result')">result</a></div><span class="badge badge-dark value-type">Type: string</span><br/>
 <span class="description"><p>System-originated terminal outcome closing the transaction; absence indicates a non-terminal message</p>
-</span><div class="enum-value" id="control_result_enum">
-            <h4>Must be one of:</h4>
-            <ul class="list-group"><li class="list-group-item enum-item">"deleted"</li><li class="list-group-item enum-item">"missing"</li><li class="list-group-item enum-item">"conflict"</li><li class="list-group-item enum-item">"error"</li></ul>
-            </div>
+</span><span class="pattern-value" id="control_result_pattern">Must match regular expression: <code>^(deleted|missing|conflict|error)$</code></span>
         
 
         

@@ -14,7 +14,6 @@
 * [**events_streams**](events_streams.html) - Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).
 * [**events_system**](events_system.html) - Used for system events such as logging. [System Event Documentation](../../docs/messages/system.md#event)
 * [**events_udmi**](events_udmi.html) - Used for udmi events such as logging.
-* [**session_uufi**](session_uufi.html) - UUFI session capability and liveness response returned on /uufi/c/config/udmi
 * [**state**](state.html) - [State](../../docs/messages/state.md) message, defined by [`state.json`]
 
 ## Site Model

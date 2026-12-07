@@ -29,7 +29,7 @@ Every UUFI body is a **JSON object**, and the tuple `{ source, principal, plane,
 | **Client → System** (`source != "udmis"`) | valid | `"control"` | `result` / `status` *(no `action`)* | *N/A* | **Invalid (Client Control Reply):** Dropped and logged **without reply** (prevents control loops). |
 | **System → Client** (`source == "udmis"`) | absent | `"data"` | *N/A* | `<subType>_<subFolder>.json` | **Stream (Broadcast):** Unsolicited `events/*`, split `state/*` (excluding `error`), or split `model/system` update. |
 | **System → Client** (`source == "udmis"`) | absent | `"control"` | `status` / `result` | `control_uufi.json` | **Control Stream (Broadcast):** Unsolicited broadcast control notice. |
-| **System → Client** (`source == "udmis"`) | matches caller | `"data"` | *N/A* | `<subType>_<subFolder>.json`, entry schema, or `session_uufi.json` | **Success Ack / Query Hit:** Applied or queried domain object; closes pending `transactionId`. |
+| **System → Client** (`source == "udmis"`) | matches caller | `"data"` | *N/A* | `<subType>_<subFolder>.json` *(or entry schema)* | **Success Ack / Query Hit:** Applied or queried domain object; closes pending `transactionId`. |
 | **System → Client** (`source == "udmis"`) | matches caller | `"control"` | `status` *(no `result`, `level <= 499`)* | `control_uufi.json` | **Control Progress:** Non-terminal advisory update; **keeps `transactionId` open**. |
 | **System → Client** (`source == "udmis"`) | matches caller | `"control"` | `result` *(optional `status`)* | `control_uufi.json` | **Terminal Control Ack:** Closes pending `transactionId` with `"deleted"`, `"missing"`, `"conflict"`, or `"error"`. |
 
@@ -106,16 +106,16 @@ UUFI uses a single-channel control query on `[/{prefix}]/uufi/c/config/udmi` (re
      │    Required: plane, subType, subFolder, principal,             │
      │              transactionId, source, publishTime                │
      │                                                                │
-     │◄── (2) plane: "data", schema/session_uufi.json ────────────────│
+     │◄── (2) plane: "data", schema/config_udmi.json ─────────────────│
      │    Channel: [/{prefix}]/uufi/c/config/udmi                     │
      │    Envelope: source="udmis", matching principal & transactionId│
-     │    Body: { timestamp, version, functions_min, functions_max }  │
+     │    Body: { timestamp, version, setup: { functions_min, max } } │
      ▼                                                                ▼
 ```
 
 - Session queries MUST omit `deviceRegistryId`, `deviceId`, and `subSetKey`.
 - `principal` and `transactionId` are mandatory; there is no fallback from `principal` to `source`.
-- Only the central System responds to session queries. Clients correlate replies strictly by `source == "udmis"`, `principal`, and `transactionId`, and verify compatibility against `[functions_min, functions_max]`.
+- Only the central System responds to session queries. Clients correlate replies strictly by `source == "udmis"`, `principal`, and `transactionId`, and verify compatibility against `[setup.functions_min, setup.functions_max]`.
 
 ## 4. Message Encapsulation & Scoped Semantics
 
@@ -170,7 +170,7 @@ UUFI configuration updates perform **scoped full replacement** — there are no 
 
 | Operation | `subType` | Allowed `subFolder` | `subSetKey` | Direction | `plane` & Payload |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Session Query | `config` | `udmi` | forbidden | Request / Reply | Request: `control` (`action: "query"`). Reply: `data` (`session_uufi.json`). |
+| Session Query | `config` | `udmi` | forbidden | Request / Reply | Request: `control` (`action: "query"`). Reply: `data` (`config_udmi.json`). |
 | Full / Sub-block Config Write | `config` | `update`, `system`, `gateway`, `discovery`, `localnet`, `blobset`, `pointset` | omitted | Request / Reply | Request: `data` (`config.json` / `config_<subFolder>.json`). Reply: `data` Ack with `updateFrom`, or `control` (`conflict` / `error`). |
 | Scoped Entry Config Write | `config` | `pointset`, `discovery`, `blobset` | required | Request / Reply | Request: `data` (bare value-only entry). Reply: `data` entry Ack with `updateFrom`, or `control` (`conflict` / `error`). |
 | Scoped Config Delete | `config` | `system`, `gateway`, `discovery`, `localnet`, `blobset`, `pointset` *(entry delete: `pointset`, `discovery`, `blobset`)* | optional | Request / Reply | Request: `control` (`action: "delete"`). Reply: `control` (`deleted` / `missing` / `conflict` / `error`) with `updateFrom`. |
@@ -279,8 +279,10 @@ Reply:
   "content": {
     "timestamp": "2026-12-05T10:00:01Z",
     "version": "1.5.7",
-    "functions_min": 9,
-    "functions_max": 12
+    "setup": {
+      "functions_min": 9,
+      "functions_max": 12
+    }
   }
 }
 ```
@@ -431,7 +433,7 @@ Omit `subSetKey` to delete the entire `pointset` sub-block. The System replies o
 | :--- | :--- |
 | **Message Envelope** | `schema/envelope.json` |
 | **Control-Plane Directive / Reply** | `schema/control_uufi.json` |
-| **Session Query Reply** | `schema/session_uufi.json` |
+| **Session Query Reply** | `schema/config_udmi.json` |
 | **System / Cloud Model** | `schema/model_system.json`, `schema/model_cloud.json` |
 | **Full & Sub-block Config** | `schema/config.json`, `schema/config_<subFolder>.json` |
 | **Scoped Config Entries (`subSetKey`)** | `schema/config_pointset_point.json`, `schema/config_discovery_family.json`, `schema/config_blobset_blob.json` |

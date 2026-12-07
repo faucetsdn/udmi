@@ -15,8 +15,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
+import com.google.bos.udmi.service.pod.ContainerBase;
 import com.google.common.base.Strings;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -25,7 +28,6 @@ import udmi.schema.Basic;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Protocol;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 
@@ -164,7 +166,7 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
         "Proxy device config messages should be retained");
 
     Envelope uufiConfig = new Envelope();
-    uufiConfig.plane = Plane.DATA;
+    uufiConfig.plane = "data";
     uufiConfig.subType = SubType.CONFIG;
     uufiConfig.subFolder = SubFolder.POINTSET;
     Bundle uufiBundle = new Bundle(uufiConfig, Map.of());
@@ -294,5 +296,24 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     wildcardReg.subFolder = SubFolder.POINTSET;
     assertThrows(IllegalStateException.class,
         () -> SimpleMqttPipe.makeUufiTopic("default", wildcardReg));
+  }
+
+  @Test
+  public void resolveSubscribeTopicsExpandsMultiSubstitutionAndPrefix() {
+    var expander = new ContainerBase() {
+      Set<String> expand(String raw) {
+        return multiSubstitution(raw);
+      }
+    };
+    Set<String> expandedStream = expander.expand("!{events,state,model}/#");
+    assertEquals(
+        List.of("/r/+/d/+/events/#", "/r/+/d/+/model/#", "/r/+/d/+/state/#"),
+        SimpleMqttPipe.resolveSubscribeTopics("default", expandedStream));
+    assertEquals(
+        List.of("/org/env/uufi/#"),
+        SimpleMqttPipe.resolveSubscribeTopics("org/env", expander.expand("/uufi/#")));
+    assertEquals(
+        List.of(),
+        SimpleMqttPipe.resolveSubscribeTopics("default", expander.expand(null)));
   }
 }

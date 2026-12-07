@@ -9,7 +9,6 @@ import static com.google.udmi.util.Common.SOURCE_KEY;
 import static com.google.udmi.util.Common.TRANSACTION_KEY;
 import static com.google.udmi.util.Common.UPDATE_FROM_KEY;
 import static com.google.udmi.util.GeneralUtils.catchToElse;
-import static com.google.udmi.util.GeneralUtils.catchToNull;
 import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
 import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
@@ -33,7 +32,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.PrintWriter;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -52,7 +53,6 @@ import udmi.schema.Basic;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.EndpointConfiguration.Transport;
 import udmi.schema.Envelope;
-import udmi.schema.Envelope.Plane;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.IotAccess.IotProvider;
@@ -85,7 +85,7 @@ public class SimpleMqttPipe extends MessageBase {
       Executors.newSingleThreadScheduledExecutor();
   private final ScheduledFuture<?> scheduledFuture;
   private final CertManager certManager;
-  private final String recvId;
+  private final List<String> subscribeTopics;
   private final CountDownLatch connectLatch = new CountDownLatch(1);
   private final boolean publishMessages;
   private final String sendTopicChannel;
@@ -98,7 +98,7 @@ public class SimpleMqttPipe extends MessageBase {
     endpoint = config;
     String namespaceRaw = variableSubstitution(endpoint.topic_prefix);
     namespace = ifTrueGet(isNotEmpty(namespaceRaw), namespaceRaw, DEFAULT_NAMESPACE);
-    recvId = variableSubstitution(endpoint.recv_id);
+    subscribeTopics = resolveSubscribeTopics(namespace, multiSubstitution(endpoint.recv_id));
 
     publishMessages = endpoint.send_id != null;
     String sendId = variableSubstitution(endpoint.send_id);
@@ -531,27 +531,40 @@ public class SimpleMqttPipe extends MessageBase {
         && bundle.envelope.plane == null;
   }
 
+  static List<String> resolveSubscribeTopics(String topicNamespace, Set<String> recvIds) {
+    if (recvIds == null || recvIds.isEmpty()) {
+      return List.of();
+    }
+    String cleanNs = normalizeUufiPrefix(topicNamespace);
+    return recvIds.stream()
+        .map(rawRecvId -> {
+          String effectiveRecvId = (rawRecvId.startsWith("/uufi") && isNotEmpty(cleanNs))
+              ? "/" + cleanNs + rawRecvId : rawRecvId;
+          return effectiveRecvId.startsWith("/")
+              ? effectiveRecvId : format(SUB_BASE_FORMAT, effectiveRecvId);
+        })
+        .sorted()
+        .toList();
+  }
+
   private void subscribeToMessages() {
-    if (endpoint.recv_id == null) {
+    if (subscribeTopics.isEmpty()) {
       info("No recv_id defined, not subscribing for component " + endpoint.name);
       return;
     }
-    String cleanNs = normalizeUufiPrefix(namespace);
-    String effectiveRecvId = (recvId.startsWith("/uufi") && isNotEmpty(cleanNs))
-        ? "/" + cleanNs + recvId : recvId;
-    String subscribeTopic = effectiveRecvId.startsWith("/")
-        ? effectiveRecvId : format(SUB_BASE_FORMAT, effectiveRecvId);
-    try {
-      synchronized (mqttClient) {
-        boolean connected = mqttClient.isConnected();
-        trace("Subscribing %s, active=%s connected=%s", clientId, isActive(), connected);
-        if (isActive() && connected) {
-          mqttClient.subscribe(subscribeTopic);
-          info("Subscribed %s to topic %s", clientId, subscribeTopic);
+    synchronized (mqttClient) {
+      boolean connected = mqttClient.isConnected();
+      trace("Subscribing %s, active=%s connected=%s", clientId, isActive(), connected);
+      if (isActive() && connected) {
+        for (String subscribeTopic : subscribeTopics) {
+          try {
+            mqttClient.subscribe(subscribeTopic);
+            info("Subscribed %s to topic %s", clientId, subscribeTopic);
+          } catch (Exception e) {
+            throw new RuntimeException("While subscribing to mqtt topic: " + subscribeTopic, e);
+          }
         }
       }
-    } catch (Exception e) {
-      throw new RuntimeException("While subscribing to mqtt topic: " + subscribeTopic, e);
     }
   }
 
@@ -641,10 +654,8 @@ public class SimpleMqttPipe extends MessageBase {
               v -> envelopeMap.put(SOURCE_KEY, v));
           ifNotNullThen(textField(parsedBody, UPDATE_FROM_KEY),
               v -> envelopeMap.put(UPDATE_FROM_KEY, v));
-          String rawPlane = textField(parsedBody, PLANE_KEY);
-          if (rawPlane != null && catchToNull(() -> Plane.fromValue(rawPlane)) != null) {
-            envelopeMap.put(PLANE_KEY, rawPlane);
-          }
+          ifNotNullThen(textField(parsedBody, PLANE_KEY),
+              v -> envelopeMap.put(PLANE_KEY, v));
           receiveValidatedRawObject(envelopeMap, payload);
           return;
         }

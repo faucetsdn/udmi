@@ -910,11 +910,13 @@ class UUFIProvider:
                 if slot and slot.get("response"):
                     resp_content = slot["response"]["content"]
                     version = resp_content.get("version")
-                    functions_min = resp_content.get("functions_min")
-                    functions_max = resp_content.get("functions_max")
+                    setup = resp_content.get("setup")
+                    functions_min = setup.get("functions_min") if isinstance(setup, dict) else None
+                    functions_max = setup.get("functions_max") if isinstance(setup, dict) else None
                     if (
                         not isinstance(version, str)
                         or not version
+                        or not isinstance(setup, dict)
                         or not isinstance(functions_min, int)
                         or isinstance(functions_min, bool)
                         or not isinstance(functions_max, int)

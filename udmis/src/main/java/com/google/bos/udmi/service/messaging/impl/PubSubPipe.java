@@ -68,7 +68,7 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   public static final String SOURCE_KEY = "source";
   public static final String PUBSUB_SOURCE = "pubsub";
   private static final String UUFI_FLOW_NAME = "uufi";
-  private static final String UUFI_FLOW_PREFIX = "uufi_";
+  private static final String UUFI_STREAM_FLOW_NAME = "uufi_stream";
   private final Publisher publisher;
   private final String projectId;
   private final String topicId;
@@ -104,7 +104,7 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
 
   private static boolean isUufiOutputFlow(EndpointConfiguration configuration) {
     return (UUFI_FLOW_NAME.equals(configuration.name) && configuration.recv_id == null)
-        || (configuration.name != null && configuration.name.startsWith(UUFI_FLOW_PREFIX));
+        || UUFI_STREAM_FLOW_NAME.equals(configuration.name);
   }
 
   private static void checkSubscription(ProjectSubscriptionName subscriptionName) {
