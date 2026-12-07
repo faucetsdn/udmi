@@ -350,7 +350,11 @@ def _iter_bacnet_ip_targets(
         key = (ip_str, default_port)
         if key not in seen:
           seen.add(key)
-          yield ip_str
+          yield (
+              ip_str
+              if default_port == DEFAULT_BACNET_PORT
+              else f"{ip_str}:{default_port}"
+          )
     else:
       parsed = _parse_ipv4_endpoint(target, default_port=default_port)
       if parsed is not None:
@@ -358,7 +362,11 @@ def _iter_bacnet_ip_targets(
         key = (ip_str, port)
         if key not in seen:
           seen.add(key)
-          yield ip_str if port == default_port else f"{ip_str}:{port}"
+          yield (
+              ip_str
+              if port == DEFAULT_BACNET_PORT
+              else f"{ip_str}:{port}"
+          )
       else:
         raw_key = (str(target), default_port)
         if raw_key not in seen:
@@ -840,7 +848,7 @@ class BacnetFamilyProvider(FamilyProvider):
     if active_cancel.is_set():
       return
 
-    default_port = int(self.bacnet_port or DEFAULT_BACNET_PORT)
+    local_port = int(self.bacnet_port or DEFAULT_BACNET_PORT)
     network_endpoints: Dict[int, Optional[Tuple[str, int]]] = {}
 
     def _record_net(net: Any, endpoint: Optional[Tuple[str, int]]) -> None:
@@ -864,8 +872,11 @@ class BacnetFamilyProvider(FamilyProvider):
     if isinstance(routing_table, dict):
       for router_key, router_obj in routing_table.items():
         endpoint = _parse_ipv4_endpoint(
-            getattr(router_obj, "address", None), default_port=default_port
-        ) or _parse_ipv4_endpoint(router_key, default_port=default_port)
+            getattr(router_obj, "address", None),
+            default_port=DEFAULT_BACNET_PORT,
+        ) or _parse_ipv4_endpoint(
+            router_key, default_port=DEFAULT_BACNET_PORT
+        )
         src_net = getattr(router_obj, "source_network", None)
         if src_net is not None:
           _record_net(src_net, None)
@@ -883,7 +894,7 @@ class BacnetFamilyProvider(FamilyProvider):
       ipv4_family = (
           FamilyDiscovery(addr=endpoint[0], port=endpoint[1])
           if endpoint is not None
-          else FamilyDiscovery(port=default_port)
+          else FamilyDiscovery(port=local_port)
       )
       event = DiscoveryEvents(
           generation=generation,
@@ -1282,9 +1293,8 @@ class BacnetFamilyProvider(FamilyProvider):
     generation = getattr(discovery_config, "generation", None)
     depth_val = self._resolve_depth(discovery_config)
 
-    default_port = int(self.bacnet_port or DEFAULT_BACNET_PORT)
     network, families_map = _parse_bacnet_device_address(
-        device_address, default_port=default_port
+        device_address, default_port=DEFAULT_BACNET_PORT
     )
     if (
         network is None

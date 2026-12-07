@@ -1175,6 +1175,60 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     self.assertIsNotNone(err_ev.status)
     self.assertEqual(err_ev.status.level, 500)
 
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_non_default_bacnet_port_targets_devices_and_buckets(
+      self, mock_bac0
+  ):
+    """Non-default bacnet_port preserves bacpypes 47808 address default."""
+    targets = _parse_bacnet_addrs(
+        [
+            "192.168.1.5:47809",
+            "192.168.1.6",
+            "192.168.1.5/32",
+            "192.168.1.7:47808",
+        ]
+    )[1]
+    self.assertEqual(
+        list(_iter_bacnet_ip_targets(targets, default_port=47809)),
+        ["192.168.1.5:47809", "192.168.1.6:47809", "192.168.1.7"],
+    )
+
+    mock_client = MagicMock()
+    mock_client.known_network_numbers = {6100}
+    mock_client.routing_table = {
+        "192.168.1.1": _make_router(
+            source_network=6100,
+            destination_networks={9288: 0},
+            address="192.168.1.1",
+        )
+    }
+    mock_bac0.lite.return_value = mock_client
+
+    provider = BacnetFamilyProvider(bacnet_port=47809)
+    cfg_entries = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z", depth=Depth.entries
+    )
+    ev_default = provider.discover_device("192.168.1.5", 100, cfg_entries)
+    self.assertEqual(ev_default.families["ipv4"].port, 47808)
+    ev_explicit = provider.discover_device(
+        "192.168.1.5:47809", 101, cfg_entries
+    )
+    self.assertEqual(ev_explicit.families["ipv4"].port, 47809)
+
+    published = []
+    provider.start_scan(
+        FamilyDiscoveryConfig(
+            generation="2026-12-04T00:00:00Z", depth=Depth.buckets
+        ),
+        lambda k, ev: published.append((k, ev)),
+    )
+    by_net = {
+        ev.network: ev for _, ev in published if ev.network is not None
+    }
+    self.assertEqual(by_net["6100"].families["ipv4"].port, 47809)
+    self.assertEqual(by_net["9288"].families["ipv4"].addr, "192.168.1.1")
+    self.assertEqual(by_net["9288"].families["ipv4"].port, 47808)
+
 
 if __name__ == "__main__":
   unittest.main()
