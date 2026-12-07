@@ -687,6 +687,7 @@ class BacnetFamilyProvider(FamilyProvider):
             scan_token=scan_token,
         )
       else:
+        resolver_thread: Optional[threading.Thread] = None
         if ip_targets:
           resolver_thread = threading.Thread(
               target=self._resolve_targeted_ips,
@@ -717,6 +718,7 @@ class BacnetFamilyProvider(FamilyProvider):
             kwargs={
                 "cancel_event": cancel_event,
                 "scan_token": scan_token,
+                "resolver_thread": resolver_thread,
             },
             name="BACnet-Consumer",
             daemon=True,
@@ -1068,6 +1070,7 @@ class BacnetFamilyProvider(FamilyProvider):
       *,
       cancel_event: Optional[threading.Event] = None,
       scan_token: Optional[int] = None,
+      resolver_thread: Optional[threading.Thread] = None,
   ) -> None:
     """Consumes new devices, polls properties, and publishes events."""
     active_cancel = cancel_event or self._cancelled
@@ -1077,8 +1080,6 @@ class BacnetFamilyProvider(FamilyProvider):
         try:
           # Check resolver liveness before polling producer so the last
           # resolved device is never missed.
-          with self._lock:
-            resolver_thread = self._resolver_thread
           resolving = resolver_thread is not None and resolver_thread.is_alive()
           new_devices = producer() - self._devices_published
           if not new_devices:
@@ -1138,8 +1139,6 @@ class BacnetFamilyProvider(FamilyProvider):
           return
         active_cancel.wait(timeout=1.0)
     finally:
-      with self._lock:
-        resolver_thread = self._resolver_thread
       if resolver_thread and resolver_thread.is_alive():
         active_cancel.set()
         resolver_thread.join(timeout=2.0)
@@ -1171,6 +1170,8 @@ class BacnetFamilyProvider(FamilyProvider):
         val = client.read(
             f"{device_address} device {device_id} {prop}", timeout=3
         )
+        if val == "Property Not Implemented":
+          val = None
         results.append(val)
         if val is not None:
           any_success = True
@@ -1470,7 +1471,10 @@ class BacnetFamilyProvider(FamilyProvider):
           try:
             fetched_props = point.bacnet_properties
             if isinstance(fetched_props, dict):
-              bacnet_props = fetched_props
+              if fetched_props:
+                bacnet_props = fetched_props
+              else:
+                point_rpm_enabled = False
           except Exception as prop_err:  # pylint: disable=broad-exception-caught
             if _is_rpm_or_timeout_error(prop_err):
               point_rpm_enabled = False

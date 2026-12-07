@@ -1027,6 +1027,25 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     self.assertIn("AI/1", refs)
     self.assertFalse(refs["AV/2"].writable)
 
+    # BAC0 silent timeout returns {} without raising; trip point_rpm_enabled
+    pt_empty_a = _make_point(
+        name="EA", desc="DA", obj_type="analogInput", addr="1", bacnet_props={}
+    )
+    pt_empty_b = _make_point(
+        name="EB", desc="DB", obj_type="analogValue", addr="2", bacnet_props={}
+    )
+    prop_empty_a = PropertyMock(return_value={})
+    prop_empty_b = PropertyMock(return_value={"priorityArray": [None] * 16})
+    type(pt_empty_a).bacnet_properties = prop_empty_a
+    type(pt_empty_b).bacnet_properties = prop_empty_b
+    mock_dev.points = [pt_empty_a, pt_empty_b]
+
+    refs = provider.enumerate_refs("192.168.1.50 1234")
+    prop_empty_a.assert_called_once()
+    prop_empty_b.assert_not_called()
+    self.assertIn("AI/1", refs)
+    self.assertFalse(refs["AV/2"].writable)
+
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_status_flags_normalized_to_booleans(self, mock_bac0):
     """Integer BitString statusFlags values normalize to JSON booleans."""
@@ -1085,6 +1104,76 @@ class TestBacnetProviderCompliance(unittest.TestCase):
             "10.0.0.5",
         ],
     )
+
+  def test_devices_consumer_isolates_per_scan_resolver_thread(self):
+    """Straggler _devices_consumer does not join a newer scan's resolver."""
+    provider = BacnetFamilyProvider(unchanged_threshold_sec=0)
+    provider._active_is_ip_targeted = True
+    old_cancel = threading.Event()
+    old_resolver = threading.Thread(target=lambda: None)
+    old_resolver.start()
+    old_resolver.join()
+
+    stop_new_resolver = threading.Event()
+    new_resolver = threading.Thread(
+        target=stop_new_resolver.wait, kwargs={"timeout": 2.0}
+    )
+    new_resolver.start()
+    try:
+      with provider._lock:
+        provider._resolver_thread = new_resolver
+      provider._devices_consumer(
+          MagicMock(),
+          set,
+          FamilyDiscoveryConfig(depth=Depth.entries),
+          lambda _k, _e: None,
+          cancel_event=old_cancel,
+          scan_token=1,
+          resolver_thread=old_resolver,
+      )
+      self.assertTrue(new_resolver.is_alive())
+      self.assertFalse(old_cancel.is_set())
+    finally:
+      stop_new_resolver.set()
+      new_resolver.join(timeout=2.0)
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_read_properties_individually_normalizes_property_not_implemented(
+      self, mock_bac0
+  ):
+    """Normalizes BAC0's 'Property Not Implemented' sentinel to None."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    mock_client.readMultiple.side_effect = SegmentationNotSupported("no seg")
+
+    def rp_with_sentinel(req, **_kw):
+      prop = req.split()[-1]
+      if prop == "objectName":
+        return "AHU-3"
+      if prop == "description":
+        return "Property Not Implemented"
+      return None
+
+    mock_client.read.side_effect = rp_with_sentinel
+    provider = BacnetFamilyProvider()
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z", depth=Depth.system
+    )
+    ev = provider.discover_device("192.168.1.50", 1234, cfg)
+    self.assertEqual(ev.system.name, "AHU-3")
+    self.assertIsNone(ev.system.description)
+
+    # Sentinel alone does not count as success when all other properties fail
+    def rp_only_sentinel(req, **_kw):
+      if req.endswith("description"):
+        return "Property Not Implemented"
+      raise UnknownPropertyError("unknown")
+
+    mock_client.read.side_effect = rp_only_sentinel
+    err_ev = provider.discover_device("192.168.1.50", 1234, cfg)
+    self.assertIsNone(err_ev.system)
+    self.assertIsNotNone(err_ev.status)
+    self.assertEqual(err_ev.status.level, 500)
 
 
 if __name__ == "__main__":
