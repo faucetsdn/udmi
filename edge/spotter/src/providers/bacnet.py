@@ -16,6 +16,8 @@ try:
   from BAC0.core.io.IOExceptions import (
       NoResponseFromController,
       SegmentationNotSupported,
+      Timeout as BacnetTimeout,
+      UnknownPropertyError,
       UnrecognizedService,
   )
 except ImportError:
@@ -23,6 +25,8 @@ except ImportError:
   DeviceDisconnected = ()
   NoResponseFromController = RuntimeError
   SegmentationNotSupported = ()
+  BacnetTimeout = ()
+  UnknownPropertyError = ()
   UnrecognizedService = ()
 
 try:
@@ -50,6 +54,7 @@ RESOLVE_CONCURRENCY = 3
 DEFAULT_UNCHANGED_THRESHOLD_SEC = 300
 _POSITIVE_INT_REGEX = re.compile(r"^[1-9][0-9]*$")
 _COLON_MAC_REGEX = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+_HEX_MAC_REGEX = re.compile(r"^(?:0[xX])?([0-9a-fA-F]{12})$")
 
 if BAC0:
   BAC0.log_level("silence")
@@ -393,12 +398,17 @@ def _parse_bacnet_device_address(
 ) -> Tuple[Optional[str], Dict[str, FamilyDiscovery]]:
   """Parses BAC0 device address into (network, families_map).
 
-  Distinguishes BACnet/IP ('<ipv4>' or '<ipv4>:<port>') from routed BACnet
-  Ethernet MACs ('<net>:<6-byte-mac>') and MS/TP ('<net>:<mac>').
+  Distinguishes direct and routed BACnet/IP ('<ipv4>[:<port>]' or
+  '<net>:<ipv4>[:<port>]'), routed Ethernet MACs ('<net>:<6-byte-mac>' or
+  '<net>:0x<12-hex>'), and MS/TP ('<net>:<mac>'), stripping optional '@route'.
   """
   raw_addr = str(device_address).strip()
   if not raw_addr:
     return None, {}
+  if "@" in raw_addr:
+    raw_addr = raw_addr.split("@", 1)[0].strip()
+    if not raw_addr:
+      return None, {}
 
   endpoint = _parse_ipv4_endpoint(raw_addr, default_port=default_port)
   if endpoint is not None:
@@ -415,8 +425,21 @@ def _parse_bacnet_device_address(
     suffix = raw_addr.split(":", 1)[1].strip()
     network = _extract_network_from_address(raw_addr)
     if network is not None and suffix:
+      routed_ep = _parse_ipv4_endpoint(suffix, default_port=default_port)
+      if routed_ep is not None:
+        ip_str, port = routed_ep
+        families_map = {"ipv4": FamilyDiscovery(addr=ip_str, port=port)}
+        mac = get_mac_for_ip(ip_str, arp_file=arp_file)
+        if mac:
+          families_map["ethmac"] = FamilyDiscovery(addr=mac)
+        return network, families_map
       if _COLON_MAC_REGEX.match(suffix):
         return network, {"ethmac": FamilyDiscovery(addr=suffix.lower())}
+      hex_match = _HEX_MAC_REGEX.match(suffix)
+      if hex_match:
+        mac_hex = hex_match.group(1).lower()
+        colon_mac = ":".join(mac_hex[i : i + 2] for i in range(0, 12, 2))
+        return network, {"ethmac": FamilyDiscovery(addr=colon_mac)}
       return network, {"mstp": FamilyDiscovery(addr=suffix)}
 
   return None, {}
@@ -517,6 +540,15 @@ class BacnetFamilyProvider(FamilyProvider):
       publish_func: Callable[[str, DiscoveryEvents], None],
   ) -> None:
     """Starts a discovery scan for the BACnet protocol family."""
+    generation = getattr(discovery_config, "generation", None)
+    depth_val = self._resolve_depth(discovery_config)
+    addrs = getattr(discovery_config, "addrs", None)
+    networks = getattr(discovery_config, "networks", None)
+    scan_duration_sec = getattr(discovery_config, "scan_duration_sec", None)
+
+    parsed_networks = _parse_bacnet_networks(networks)
+    instance_ranges, ip_targets = _parse_bacnet_addrs(addrs)
+
     self._cancelled.clear()
     with self._publish_lock:
       self._scan_finished = False
@@ -525,41 +557,39 @@ class BacnetFamilyProvider(FamilyProvider):
     with self._targeted_lock:
       self._targeted_devices_found.clear()
 
-    generation = getattr(discovery_config, "generation", None)
-    depth_val = self._resolve_depth(discovery_config)
-    addrs = getattr(discovery_config, "addrs", None)
-    networks = getattr(discovery_config, "networks", None)
-    scan_duration_sec = getattr(discovery_config, "scan_duration_sec", None)
-
-    self._active_networks = _parse_bacnet_networks(networks)
-    instance_ranges, ip_targets = _parse_bacnet_addrs(addrs)
-    self._active_instance_ranges = instance_ranges
-    self._active_is_ip_targeted = bool(ip_targets)
-
-    client = self._ensure_bacnet_client()
-
-    LOGGER.info(
-        "Starting BACnet discovery scan (generation: %s, depth: %s,"
-        " networks: %s, addrs: %s)...",
-        generation,
-        depth_val,
-        self._active_networks,
-        addrs,
-    )
-
-    scan_start_mono = time.monotonic()
-
-    # Emit start event (event_no: 0)
-    publish_func(
-        "self",
-        DiscoveryEvents(
-            generation=generation,
-            family="bacnet",
-            event_no=0,
-        ),
-    )
-
     try:
+      self._active_networks = parsed_networks
+      self._active_instance_ranges = instance_ranges
+      self._active_is_ip_targeted = bool(ip_targets)
+
+      client = self._ensure_bacnet_client()
+
+      LOGGER.info(
+          "Starting BACnet discovery scan (generation: %s, depth: %s,"
+          " networks: %s, addrs: %s)...",
+          generation,
+          depth_val,
+          self._active_networks,
+          addrs,
+      )
+
+      scan_start_mono = time.monotonic()
+      deadline = (
+          scan_start_mono + float(scan_duration_sec)
+          if scan_duration_sec and float(scan_duration_sec) > 0
+          else None
+      )
+
+      # Emit start event (event_no: 0)
+      publish_func(
+          "self",
+          DiscoveryEvents(
+              generation=generation,
+              family="bacnet",
+              event_no=0,
+          ),
+      )
+
       if depth_val == "buckets":
         self._discover_buckets(client, generation, publish_func)
       else:
@@ -575,7 +605,7 @@ class BacnetFamilyProvider(FamilyProvider):
           resolver_thread.start()
           device_producer = self._targeted_device_producer
         else:
-          self._issue_who_is(client)
+          self._issue_who_is(client, deadline=deadline)
           device_producer = functools.partial(
               self._global_device_producer, client
           )
@@ -590,18 +620,20 @@ class BacnetFamilyProvider(FamilyProvider):
           self._scan_thread = scan_thread
         scan_thread.start()
 
-        if scan_duration_sec and float(scan_duration_sec) > 0:
-          elapsed = time.monotonic() - scan_start_mono
-          remaining = max(0.01, float(scan_duration_sec) - elapsed)
+        if deadline is not None:
+          remaining = max(0.01, deadline - time.monotonic())
           scan_thread.join(timeout=remaining)
         else:
           scan_thread.join()
     finally:
       self.stop_scan()
-
-    with self._publish_lock:
-      self._scan_finished = True
-      end_event_no = -(self._event_count + 1)
+      with self._publish_lock:
+        self._scan_finished = True
+        end_event_no = -(self._event_count + 1)
+      self._active_networks = []
+      self._active_instance_ranges = []
+      self._active_is_ip_targeted = False
+      self._cancelled.clear()
 
     publish_func(
         "self",
@@ -612,7 +644,9 @@ class BacnetFamilyProvider(FamilyProvider):
         ),
     )
 
-  def _issue_who_is(self, client: Any) -> None:
+  def _issue_who_is(
+      self, client: Any, deadline: Optional[float] = None
+  ) -> None:
     """Issues global or network/range-filtered Who-Is discovery broadcasts."""
     if not self._active_instance_ranges:
       if self._active_networks:
@@ -628,15 +662,41 @@ class BacnetFamilyProvider(FamilyProvider):
     target_nets: Any = (
         self._active_networks if self._active_networks else "known"
     )
+    has_whois = callable(getattr(client, "whois", None))
     for idx, (low, high) in enumerate(self._active_instance_ranges):
-      if self._cancelled.is_set():
+      if self._cancelled.is_set() or (
+          deadline is not None and time.monotonic() >= deadline
+      ):
         return
-      client.discover(
-          networks=target_nets,
-          limits=(low, high),
-          global_broadcast=True,
-          reset=(idx == 0),
-      )
+      if idx == 0 or not has_whois:
+        client.discover(
+            networks=target_nets,
+            limits=(low, high),
+            global_broadcast=True,
+            reset=(idx == 0),
+        )
+        continue
+
+      effective_nets: List[int] = []
+      if self._active_networks:
+        effective_nets = [
+            n for n in self._active_networks if n < MAX_BACNET_NETWORK + 1
+        ]
+      else:
+        known = getattr(client, "known_network_numbers", None)
+        if isinstance(known, (list, set, tuple)):
+          effective_nets = [
+              int(n) for n in known if int(n) < MAX_BACNET_NETWORK + 1
+          ]
+      if effective_nets:
+        for net in effective_nets:
+          if self._cancelled.is_set() or (
+              deadline is not None and time.monotonic() >= deadline
+          ):
+            return
+          client.whois(f"{net}:* {low} {high}", global_broadcast=True)
+      else:
+        client.whois(f"{low} {high}", global_broadcast=True)
 
   def _discover_buckets(
       self,
@@ -916,15 +976,28 @@ class BacnetFamilyProvider(FamilyProvider):
     results: List[Any] = []
     any_success = False
     last_err: Optional[Exception] = None
-    for prop in _DEVICE_PROP_NAMES:
+    for idx, prop in enumerate(_DEVICE_PROP_NAMES):
+      if self._cancelled.is_set():
+        break
       try:
-        val = client.read(f"{device_address} device {device_id} {prop}")
+        val = client.read(
+            f"{device_address} device {device_id} {prop}", timeout=3
+        )
         results.append(val)
         if val is not None:
           any_success = True
+      except UnknownPropertyError as rp_err:
+        last_err = rp_err
+        results.append(None)
       except Exception as rp_err:  # pylint: disable=broad-exception-caught
         last_err = rp_err
         results.append(None)
+        is_timeout = (
+            isinstance(rp_err, (NoResponseFromController, BacnetTimeout))
+            or "timeout" in str(rp_err).lower()
+        )
+        if idx == 0 and is_timeout:
+          raise rp_err from cause
     if not any_success:
       if last_err is not None:
         raise last_err from cause
@@ -932,7 +1005,8 @@ class BacnetFamilyProvider(FamilyProvider):
           f"No Device Object properties returned for {device_address}/"
           f"{device_id}"
       ) from cause
-    return results
+    results.extend([None] * max(0, len(_DEVICE_PROP_NAMES) - len(results)))
+    return results[: len(_DEVICE_PROP_NAMES)]
 
   def _read_device_properties(
       self, client: Any, device_address: str, device_id: Any
@@ -1141,6 +1215,8 @@ class BacnetFamilyProvider(FamilyProvider):
             f" {device_address}/{device_id}"
         )
       for point in dev.points:
+        if self._cancelled.is_set():
+          break
         raw_type = str(point.properties.type or "")
         point_acronym = BACNET_ACRONYMS.get(raw_type, raw_type.upper())
         std_type = BACNET_STANDARD_TYPES.get(raw_type) or _camel_to_kebab(
@@ -1157,6 +1233,18 @@ class BacnetFamilyProvider(FamilyProvider):
           )
 
         bacnet_props = getattr(point.properties, "bacnet_properties", None)
+        if not isinstance(bacnet_props, dict) or not bacnet_props:
+          try:
+            fetched_props = point.bacnet_properties
+            if isinstance(fetched_props, dict):
+              bacnet_props = fetched_props
+          except Exception as prop_err:  # pylint: disable=broad-exception-caught
+            LOGGER.debug(
+                "Failed reading bacnet_properties for %s/%s: %s",
+                device_address,
+                device_id,
+                prop_err,
+            )
         if isinstance(bacnet_props, dict):
           for raw_k, canonical_k in BACNET_ANCILLARY_PROP_MAP.items():
             if raw_k in bacnet_props and bacnet_props[raw_k] is not None:
@@ -1235,5 +1323,5 @@ def _is_point_writable(
       for key in ("priorityArray", "priority-array", "priority_array"):
         if key in bacnet_props:
           return bacnet_props[key] is not None
-    return True
+    return False
   return False

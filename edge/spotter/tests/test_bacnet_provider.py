@@ -6,10 +6,12 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from BAC0.core.io.IOExceptions import NoResponseFromController
 from BAC0.core.io.IOExceptions import SegmentationNotSupported
+from BAC0.core.io.IOExceptions import Timeout as BacnetTimeout
+from BAC0.core.io.IOExceptions import UnknownPropertyError
 from BAC0.core.io.IOExceptions import UnrecognizedService
 from edge.spotter.src.providers.bacnet import (
     BacnetFamilyProvider,
@@ -234,7 +236,9 @@ class TestBacnetProviderCompliance(unittest.TestCase):
         "protocolVersion": 1,
         "protocolRevision": 14,
     }
-    mock_client.read.side_effect = lambda req: prop_values[req.split()[-1]]
+    mock_client.read.side_effect = (
+        lambda req, **_kw: prop_values[req.split()[-1]]
+    )
 
     provider = BacnetFamilyProvider()
     cfg = FamilyDiscoveryConfig(
@@ -267,7 +271,7 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     # Empty RPM + all individual RP failures or None replies -> error status
     for rp_side_effect in (
         NoResponseFromController("timeout"),
-        lambda _req: None,
+        lambda _req, **_kw: None,
     ):
       mock_client.readMultiple.side_effect = lambda _req: [""]
       mock_client.read.side_effect = rp_side_effect
@@ -336,6 +340,16 @@ class TestBacnetProviderCompliance(unittest.TestCase):
             addr="1",
             units_state=["Occupied", "Unoccupied"],
             last_value=1,
+            bacnet_props={"priorityArray": [None] * 16},
+        ),
+        _make_point(
+            name="UNCMD-AV",
+            desc="Uncmd Value",
+            obj_type="analogValue",
+            addr="13",
+            units_state="degrees-celsius",
+            last_value=19.0,
+            bacnet_props=None,
         ),
     ]
     mock_bac0.device.return_value = mock_dev
@@ -356,6 +370,8 @@ class TestBacnetProviderCompliance(unittest.TestCase):
 
     self.assertIn("AV/12", event.refs)
     self.assertFalse(event.refs["AV/12"].writable)
+    self.assertIn("AV/13", event.refs)
+    self.assertFalse(event.refs["AV/13"].writable)
 
     self.assertIn("BO/21", event.refs)
     self.assertTrue(event.refs["BO/21"].writable)
@@ -391,12 +407,11 @@ class TestBacnetProviderCompliance(unittest.TestCase):
     )
     provider.start_scan(cfg, lambda k, ev: published.append((k, ev)))
 
-    self.assertEqual(mock_client.discover.call_count, 2)
-    mock_client.discover.assert_any_call(
+    mock_client.discover.assert_called_once_with(
         networks=[6100], limits=(150, 250), global_broadcast=True, reset=True
     )
-    mock_client.discover.assert_any_call(
-        networks=[6100], limits=(1000, 1999), global_broadcast=True, reset=False
+    mock_client.whois.assert_called_once_with(
+        "6100:* 1000 1999", global_broadcast=True
     )
     # Numeric ordering: 200 before 1000
     self.assertEqual([k for k, _ in published], ["self", "200", "1000", "self"])
@@ -404,11 +419,14 @@ class TestBacnetProviderCompliance(unittest.TestCase):
 
     # _issue_who_is stops between ranges when cancelled
     mock_client.discover.reset_mock()
+    mock_client.whois.reset_mock()
     mock_client.discover.side_effect = lambda **_kw: provider._cancelled.set()
     provider._cancelled.clear()
+    provider._active_networks = [6100]
     provider._active_instance_ranges = [(1, 10), (20, 30)]
     provider._issue_who_is(mock_client)
     mock_client.discover.assert_called_once()
+    mock_client.whois.assert_not_called()
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_targeted_netblock_waits_and_does_not_misattribute_network(
@@ -486,6 +504,221 @@ class TestBacnetProviderCompliance(unittest.TestCase):
         published[-1][1].event_no, -(len(item_events) + 1)
     )
     mock_client.disconnect.assert_called()
+
+  def test_routed_bacnet_ip_and_0x_ethmac_address_parsing(self):
+    """Parses routed IPv4+port@route and 0x<12-hex> Ethernet MAC addresses."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as f:
+      f.write(
+          "IP address       HW type     Flags       HW address            Mask"
+          "     Device\n"
+          "10.2.3.4         0x1         0x2         11:22:33:44:55:66     *"
+          "        eth0\n"
+      )
+      f.flush()
+      net, fams = _parse_bacnet_device_address(
+          "6100:10.2.3.4:47809@192.168.1.1:47808",
+          default_port=47808,
+          arp_file=f.name,
+      )
+      self.assertEqual(net, "6100")
+      self.assertEqual(fams["ipv4"].addr, "10.2.3.4")
+      self.assertEqual(fams["ipv4"].port, 47809)
+      self.assertEqual(fams["ethmac"].addr, "11:22:33:44:55:66")
+
+      net, fams = _parse_bacnet_device_address(
+          "6100:10.2.3.4", default_port=47808, arp_file=f.name
+      )
+      self.assertEqual(net, "6100")
+      self.assertEqual(fams["ipv4"].addr, "10.2.3.4")
+      self.assertEqual(fams["ipv4"].port, 47808)
+
+    net, fams = _parse_bacnet_device_address(
+        "6100:0xAABBCCDDEEFF@192.168.1.1:47808"
+    )
+    self.assertEqual(net, "6100")
+    self.assertEqual(fams["ethmac"].addr, "aa:bb:cc:dd:ee:ff")
+    self.assertNotIn("mstp", fams)
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_lazy_bacnet_properties_fetch_and_value_writable_rules(
+      self, mock_bac0
+  ):
+    """Lazily triggers point.bacnet_properties and gates VALUE writability."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+
+    pt_cmd = _make_point(
+        name="AV-CMD",
+        desc="Commandable AV",
+        obj_type="analogValue",
+        addr="1",
+        units_state="degreesCelsius",
+        last_value=21.0,
+        bacnet_props={},
+    )
+    type(pt_cmd).bacnet_properties = PropertyMock(
+        return_value={
+            "priorityArray": [None] * 16,
+            "statusFlags": [False, False, False, False],
+        }
+    )
+
+    pt_err = _make_point(
+        name="BV-ERR",
+        desc="Error reading props",
+        obj_type="binaryValue",
+        addr="2",
+        units_state=None,
+        last_value="inactive",
+        bacnet_props={},
+    )
+    type(pt_err).bacnet_properties = PropertyMock(
+        side_effect=RuntimeError("RPM failed")
+    )
+
+    mock_dev = MagicMock()
+    mock_dev.points = [pt_cmd, pt_err]
+    mock_bac0.device.return_value = mock_dev
+
+    provider = BacnetFamilyProvider()
+    refs = provider.enumerate_refs("192.168.1.50 1234")
+    self.assertTrue(refs["AV/1"].writable)
+    self.assertEqual(
+        refs["AV/1"].ancillary["status-flags"], [False, False, False, False]
+    )
+    self.assertFalse(refs["BV/2"].writable)
+    self.assertEqual(refs["BV/2"].possible_values, ["inactive", "active"])
+
+    # Cancellation stops point loop cleanly during an active scan
+    provider._cancelled.set()
+    self.assertEqual(
+        provider.enumerate_refs("192.168.1.50 1234", client=mock_client), {}
+    )
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_read_properties_individually_timeout_and_unknown_prop(
+      self, mock_bac0
+  ):
+    """Aborts early on objectName timeout; tolerates UnknownPropertyError."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    provider = BacnetFamilyProvider()
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z", depth=Depth.system
+    )
+
+    # objectName timeout aborts after 1 ReadProperty call instead of 11
+    for err in (
+        NoResponseFromController("no response"),
+        BacnetTimeout("timed out"),
+    ):
+      mock_client.readMultiple.side_effect = SegmentationNotSupported("no seg")
+      mock_client.read.reset_mock()
+      mock_client.read.side_effect = err
+      event = provider.discover_device("192.168.1.50", 1234, cfg)
+      self.assertIsNotNone(event.status)
+      self.assertEqual(mock_client.read.call_count, 1)
+      self.assertEqual(mock_client.read.call_args.kwargs.get("timeout"), 3)
+
+    # UnknownPropertyError on optional field continues reading remaining props
+    def rp_with_unknown(req, **_kw):
+      prop = req.split()[-1]
+      if prop == "firmwareRevision":
+        raise UnknownPropertyError("unknown firmwareRevision")
+      if prop == "objectName":
+        return "AHU-2"
+      if prop == "vendorName":
+        return "Acme"
+      return None
+
+    mock_client.read.side_effect = rp_with_unknown
+    event = provider.discover_device("192.168.1.50", 1234, cfg)
+    self.assertEqual(event.system.name, "AHU-2")
+    self.assertEqual(event.system.hardware.make, "Acme")
+    self.assertNotIn("firmware-revision", event.system.ancillary or {})
+
+    # Mid-loop cancellation returns padded 11-element list cleanly
+    def rp_cancel_after_first(req, **_kw):
+      provider._cancelled.set()
+      return "AHU-Cancel" if req.endswith("objectName") else None
+
+    mock_client.read.reset_mock()
+    mock_client.read.side_effect = rp_cancel_after_first
+    res = provider._read_properties_individually(
+        mock_client, "192.168.1.50", 1234
+    )
+    self.assertEqual(len(res), 11)
+    self.assertEqual(res[0], "AHU-Cancel")
+    self.assertEqual(mock_client.read.call_count, 1)
+
+  @patch("edge.spotter.src.providers.bacnet.BAC0")
+  def test_start_scan_resets_state_for_post_scan_standalone_calls(
+      self, mock_bac0
+  ):
+    """Validates atomically and clears scan state so standalone calls work."""
+    mock_client = MagicMock()
+    mock_bac0.lite.return_value = mock_client
+    mock_client.discoveredDevices = {("192.168.1.10", 200): "Dev200"}
+    mock_client.readMultiple.return_value = ["AHU", "Acme"] + [None] * 9
+    mock_dev = MagicMock()
+    mock_dev.points = [
+        _make_point(
+            name="P1",
+            desc="Desc",
+            obj_type="analogInput",
+            addr="0",
+            units_state="degreesCelsius",
+            last_value=20.0,
+        )
+    ]
+    mock_bac0.device.return_value = mock_dev
+
+    provider = BacnetFamilyProvider(unchanged_threshold_sec=0)
+    published = []
+    scan_cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z",
+        depth=Depth.entries,
+        networks=["6100"],
+        addrs=["100-300"],
+    )
+    provider.start_scan(scan_cfg, lambda k, ev: published.append((k, ev)))
+    self.assertEqual(provider._active_networks, [])
+    self.assertEqual(provider._active_instance_ranges, [])
+    self.assertFalse(provider._active_is_ip_targeted)
+    self.assertFalse(provider._cancelled.is_set())
+
+    # Invalid config fails atomically before BAC0.lite or mutating state
+    bad_cfg = FamilyDiscoveryConfig(
+        generation="2026-12-04T00:00:00Z",
+        depth=Depth.entries,
+        addrs=["not-valid-target"],
+    )
+    mock_bac0.lite.reset_mock()
+    with self.assertRaises(ValueError):
+      provider.start_scan(bad_cfg, lambda k, ev: published.append((k, ev)))
+    mock_bac0.lite.assert_not_called()
+
+    # Post-scan standalone calls succeed without inheriting stale network=6100
+    ev = provider.discover_device(
+        "192.168.1.50",
+        555,
+        FamilyDiscoveryConfig(
+            generation="2026-12-04T00:00:00Z", depth=Depth.refs
+        ),
+    )
+    self.assertIsNone(ev.network)
+    self.assertEqual(ev.system.name, "AHU")
+    self.assertIn("AI/0", ev.refs)
+
+  def test_issue_who_is_respects_deadline_between_ranges(self):
+    """_issue_who_is stops when scan_duration_sec deadline has elapsed."""
+    mock_client = MagicMock()
+    provider = BacnetFamilyProvider()
+    provider._active_networks = [6100]
+    provider._active_instance_ranges = [(1, 10), (20, 30)]
+    provider._issue_who_is(mock_client, deadline=time.monotonic() - 1.0)
+    mock_client.discover.assert_not_called()
+    mock_client.whois.assert_not_called()
 
 
 if __name__ == "__main__":

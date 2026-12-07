@@ -86,7 +86,7 @@ class TestBacnetFamilyProvider(unittest.TestCase):
     self.assertEqual(refs["AV/1"].name, "zone_temp")
     self.assertEqual(refs["AV/1"].type, "analog-value")
     self.assertEqual(refs["AV/1"].units, "degC")
-    self.assertTrue(refs["AV/1"].writable)
+    self.assertFalse(refs["AV/1"].writable)
     self.assertIsNotNone(refs["AV/1"].ancillary)
     self.assertEqual(refs["AV/1"].ancillary["present-value"], 22.5)
 
