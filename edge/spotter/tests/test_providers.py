@@ -48,12 +48,14 @@ class TestBacnetFamilyProvider(unittest.TestCase):
     self.assertEqual(event.addr, "1234")
     self.assertEqual(event.family, "bacnet")
     self.assertEqual(event.families["ipv4"].addr, "192.168.1.50")
+    self.assertEqual(event.families["ipv4"].port, 47808)
     self.assertEqual(event.system.name, "Main-AHU")
     self.assertEqual(event.system.description, "Air Handler")
-    self.assertEqual(event.system.ancillary["name"], "Main-AHU")
-    self.assertEqual(event.system.ancillary["description"], "Air Handler")
+    self.assertEqual(event.system.ancillary["firmware-revision"], "v1.2.3")
     self.assertEqual(event.system.ancillary["location"], "Roof")
-    self.assertEqual(event.system.ancillary["application_version"], "App-4.0")
+    self.assertEqual(
+        event.system.ancillary["application-software-version"], "App-4.0"
+    )
     self.assertEqual(event.system.hardware.make, "Delta")
     self.assertEqual(event.system.hardware.model, "DSC-1212")
     self.assertEqual(event.system.serial_no, "SN-9999")
@@ -71,6 +73,8 @@ class TestBacnetFamilyProvider(unittest.TestCase):
     mock_point.properties.type = "analogValue"
     mock_point.properties.address = "1"
     mock_point.properties.units_state = "degC"
+    mock_point.properties.bacnet_properties = None
+    mock_point.properties.writable = None
     mock_point.lastValue = 22.5
     mock_dev.points = [mock_point]
     mock_bac0.device.return_value = mock_dev
@@ -78,15 +82,17 @@ class TestBacnetFamilyProvider(unittest.TestCase):
     provider = BacnetFamilyProvider()
     refs = provider.enumerate_refs("192.168.1.50 1234")
 
-    self.assertIn("AV:1", refs)
-    self.assertEqual(refs["AV:1"].name, "zone_temp")
-    self.assertEqual(refs["AV:1"].units, "degC")
-    self.assertIsNotNone(refs["AV:1"].ancillary)
-    self.assertEqual(refs["AV:1"].ancillary["present_value"], "22.5")
+    self.assertIn("AV/1", refs)
+    self.assertEqual(refs["AV/1"].name, "zone_temp")
+    self.assertEqual(refs["AV/1"].type, "analog-value")
+    self.assertEqual(refs["AV/1"].units, "degC")
+    self.assertFalse(refs["AV/1"].writable)
+    self.assertIsNotNone(refs["AV/1"].ancillary)
+    self.assertEqual(refs["AV/1"].ancillary["present-value"], 22.5)
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
   def test_bacnet_refs_disconnected_fails_fast(self, mock_bac0):
-    """Verifies silent BAC0.device timeouts surface as discovery.error status."""
+    """Verifies BAC0.device timeouts surface as enumerate error status."""
     mock_client = MagicMock()
     mock_bac0.lite.return_value = mock_client
     mock_client.readMultiple.return_value = (
@@ -119,8 +125,9 @@ class TestBacnetFamilyProvider(unittest.TestCase):
       event = provider.discover_device("192.168.1.50", 12341, config)
       self.assertIsNone(event.refs)
       self.assertIsNotNone(event.status)
-      self.assertEqual(event.status.category, "discovery.error")
+      self.assertEqual(event.status.category, "discovery.device.enumerate")
       self.assertEqual(event.status.level, 500)
+      self.assertIsNotNone(event.status.timestamp)
       self.assertIn("Point enumeration failed", event.status.message)
 
   @patch("edge.spotter.src.providers.bacnet.BAC0")
