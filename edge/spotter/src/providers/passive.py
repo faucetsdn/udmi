@@ -442,6 +442,7 @@ class PassiveFamilyProvider(FamilyProvider):
     )
 
     start_emitted = False
+    sniffer: Optional[Any] = None
     queue_thread: Optional[threading.Thread] = None
     publisher_thread: Optional[threading.Thread] = None
     try:
@@ -480,7 +481,7 @@ class PassiveFamilyProvider(FamilyProvider):
       queue_thread.start()
       publisher_thread.start()
 
-      sniffer = scapy.sendrecv.AsyncSniffer(
+      candidate_sniffer = scapy.sendrecv.AsyncSniffer(
           prn=pkt_queue.put,
           store=False,
           iface=self.interface,
@@ -490,8 +491,15 @@ class PassiveFamilyProvider(FamilyProvider):
       with self._lock:
         if cancel_event.is_set():
           return
-        self._sniffer = sniffer
+        self._sniffer = candidate_sniffer
+        sniffer = candidate_sniffer
       sniffer.start()
+      if cancel_event.is_set():
+        try:
+          sniffer.stop()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+          LOGGER.debug("Error stopping cancelled Scapy sniffer: %s", err)
+        return
 
       is_mock = hasattr(sniffer, "_mock_call")
       if (
@@ -519,10 +527,30 @@ class PassiveFamilyProvider(FamilyProvider):
       LOGGER.error("Failed to start Scapy sniffer: %s", err)
       raise
     finally:
-      self.stop_scan()
-      if queue_thread and queue_thread.is_alive():
+      cancel_event.set()
+      with self._event_lock:
+        is_current_scan = self._scan_token == scan_token
+      with self._lock:
+        if is_current_scan:
+          if self._sniffer is sniffer:
+            self._sniffer = None
+          if self._queue_thread is queue_thread:
+            self._queue_thread = None
+          if self._publisher_thread is publisher_thread:
+            self._publisher_thread = None
+      if sniffer is not None:
+        try:
+          sniffer.stop()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+          LOGGER.debug("Error stopping Scapy sniffer: %s", err)
+      cur = threading.current_thread()
+      if queue_thread and queue_thread is not cur and queue_thread.is_alive():
         queue_thread.join(timeout=1.0)
-      if publisher_thread and publisher_thread.is_alive():
+      if (
+          publisher_thread
+          and publisher_thread is not cur
+          and publisher_thread.is_alive()
+      ):
         publisher_thread.join(timeout=1.0)
       try:
         self._flush_pending_records(
@@ -565,7 +593,7 @@ class PassiveFamilyProvider(FamilyProvider):
         except Exception as pub_err:  # pylint: disable=broad-exception-caught
           LOGGER.warning("Failed publishing passive end marker: %s", pub_err)
       with self._lock:
-        if self._cancelled is cancel_event:
+        if is_current_scan and self._cancelled is cancel_event:
           self._cancelled = threading.Event()
 
   def stop_scan(self) -> None:

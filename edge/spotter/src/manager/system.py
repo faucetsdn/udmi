@@ -201,15 +201,19 @@ class SpotterSystemManager(SystemManager):
 
       # Fallback to psutil if /proc metrics are not available
       if mem_total is None:
-        if psutil is not None:
-          super().publish_metrics()
-        return
-
-      metrics = Metrics(
-          mem_total_mb=mem_total,
-          mem_free_mb=mem_free,
-          system_load=system_load,
-      )
+        if psutil is None:
+          return
+        vm = psutil.virtual_memory()
+        metrics = Metrics(
+            mem_total_mb=round(vm.total / (1024 * 1024), 2),
+            mem_free_mb=round(vm.available / (1024 * 1024), 2),
+        )
+      else:
+        metrics = Metrics(
+            mem_total_mb=mem_total,
+            mem_free_mb=mem_free,
+            system_load=system_load,
+        )
 
       system_event = SystemEvents(
           timestamp=_format_rfc3339(datetime.now(timezone.utc)),

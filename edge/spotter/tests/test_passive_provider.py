@@ -802,6 +802,121 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertEqual(published, [("self", 0), ("self", -3)])
     self.assertFalse(provider._scan_finished)
 
+  @patch("edge.spotter.src.providers.passive.scapy")
+  def test_concurrent_stop_before_sniffer_start_still_stops_sniffer(
+      self, mock_scapy
+  ):
+    """stop_scan between _sniffer assignment and start() stops local sniffer."""
+    provider = PassiveFamilyProvider(
+        interface="eth0", publish_interval_sec=60.0
+    )
+    events_log = []
+    sniffer = MagicMock()
+
+    def sniffer_start():
+      # Simulate external stop_scan() having cleared _sniffer before start()
+      provider.stop_scan()
+      events_log.append("start")
+
+    def sniffer_stop():
+      events_log.append("stop")
+
+    sniffer.start.side_effect = sniffer_start
+    sniffer.stop.side_effect = sniffer_stop
+    mock_scapy.sendrecv.AsyncSniffer.return_value = sniffer
+
+    published = []
+    provider.start_scan(
+        FamilyDiscoveryConfig(
+            generation="2026-12-08T00:00:00Z", scan_duration_sec=30
+        ),
+        lambda k, ev: published.append((k, ev.event_no)),
+    )
+    start_idx = events_log.index("start")
+    self.assertIn("stop", events_log[start_idx + 1 :])
+    self.assertEqual(published, [("self", 0), ("self", -1)])
+
+  @patch("edge.spotter.src.providers.passive.scapy")
+  def test_overlapping_scan_finally_does_not_stop_newer_scan(
+      self, mock_scapy
+  ):
+    """Superseded scan cleanup must not stop newer scan sniffer or threads."""
+    provider = PassiveFamilyProvider(
+        interface="eth0", publish_interval_sec=60.0
+    )
+    sniffer_ready = threading.Event()
+    sniffer1 = MagicMock()
+    sniffer1.start.side_effect = lambda: (
+        mock_scapy.sendrecv.AsyncSniffer.call_args.kwargs[
+            "started_callback"
+        ](),
+        sniffer_ready.set(),
+    )
+    mock_scapy.sendrecv.AsyncSniffer.return_value = sniffer1
+
+    published = []
+    scan_thread = threading.Thread(
+        target=provider.start_scan,
+        args=(
+            FamilyDiscoveryConfig(
+                generation="2026-12-08T00:00:00Z", scan_duration_sec=30
+            ),
+            lambda k, ev: published.append((k, ev.event_no)),
+        ),
+    )
+    scan_thread.start()
+    self.assertTrue(sniffer_ready.wait(timeout=2.0))
+
+    # Install newer scan state before scan 1 exits finally
+    sniffer2 = MagicMock()
+    thread2 = MagicMock()
+    cancel2 = threading.Event()
+    with provider._event_lock:
+      token1 = provider._scan_token
+      provider._scan_token = token1 + 1
+      provider._scan_finished = False
+    with provider._lock:
+      old_cancel = provider._cancelled
+      provider._cancelled = cancel2
+      provider._sniffer = sniffer2
+      provider._queue_thread = thread2
+      provider._publisher_thread = thread2
+    old_cancel.set()
+    scan_thread.join(timeout=3.0)
+
+    sniffer1.stop.assert_called()
+    sniffer2.stop.assert_not_called()
+    self.assertIs(provider._sniffer, sniffer2)
+    self.assertIs(provider._cancelled, cancel2)
+    self.assertFalse(cancel2.is_set())
+
+  @patch("edge.spotter.src.manager.system.psutil")
+  @patch("edge.spotter.src.manager.system.get_cpu_and_memory_metrics")
+  def test_spotter_system_manager_psutil_fallback_rfc3339_z(
+      self, mock_metrics, mock_psutil
+  ):
+    """psutil fallback emits RFC 3339 UTC Z timestamps without +00:00."""
+    mock_metrics.return_value = {
+        "mem_total_mb": None,
+        "mem_free_mb": None,
+        "load_1m": None,
+    }
+    mock_psutil.virtual_memory.return_value = MagicMock(
+        total=4096 * 1024 * 1024, available=1024 * 1024 * 1024
+    )
+    mgr = SpotterSystemManager(max_mem_pct=90.0)
+    published = []
+    mgr.publish_event = lambda ev, cat: published.append((ev, cat))
+    mgr.publish_metrics()
+
+    self.assertEqual(len(published), 1)
+    ev, cat = published[0]
+    self.assertEqual(cat, "system")
+    self.assertTrue(ev.timestamp.endswith("Z"))
+    self.assertNotIn("+00:00", ev.timestamp)
+    self.assertEqual(ev.metrics.mem_total_mb, 4096.0)
+    self.assertEqual(ev.metrics.mem_free_mb, 1024.0)
+
 
 if __name__ == "__main__":
   unittest.main()
