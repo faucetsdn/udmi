@@ -78,7 +78,7 @@ import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MessageValidator;
 import com.google.udmi.util.SiteModel;
 import com.google.udmi.util.ValidationError;
-import com.networknt.schema.JsonSchema;
+import com.networknt.schema.Schema;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -149,7 +149,7 @@ public class Registrar {
   private static final int UNBIND_SET_SIZE = 1000;
   public static final int BATCH_REPORT_SIZE = 100;
   private boolean autoAltRegistry;
-  private final Map<String, JsonSchema> schemas = new HashMap<>();
+  private final Map<String, Schema> schemas = new HashMap<>();
   private final String generation = JsonUtil.isoConvert();
   private final Set<Summarizer> summarizers = new HashSet<>();
   private final List<String> usageForms = ImmutableList.of(
