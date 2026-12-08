@@ -335,12 +335,16 @@ def build_bacnet_provider(config: Dict[str, Any]) -> BacnetFamilyProvider:
       "bacnet_port": bacnet_cfg.get("port"),
   }
   raw_device_id = bacnet_cfg.get("device_id")
+  raw_device_id_str = (
+      str(raw_device_id) if raw_device_id is not None else ""
+  )
   if (
       raw_device_id is not None
       and not isinstance(raw_device_id, bool)
-      and str(raw_device_id).isdigit()
+      and raw_device_id_str.isascii()
+      and raw_device_id_str.isdigit()
   ):
-    dev_id = int(raw_device_id)
+    dev_id = int(raw_device_id_str)
     if 0 <= dev_id < 4194303:
       kwargs["bacnet_device_id"] = dev_id
     else:

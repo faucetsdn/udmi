@@ -164,6 +164,16 @@ class TestConfigGenerator(unittest.TestCase):
     )
     self.assertEqual(config_nulls["bacnet"], {})
 
+    # Non-ASCII Unicode digits in addr are ignored safely
+    with open(metadata_file, "w", encoding="utf-8") as f:
+      json.dump({"localnet": {"families": {"bacnet": {"addr": "²"}}}}, f)
+    config_unicode = generate_spotter_config(
+        site_path=self.site_path,
+        project_spec="//mqtt/localhost:18883",
+        device_id="DSN-1",
+    )
+    self.assertEqual(config_unicode["bacnet"], {})
+
     with open(metadata_file, "w", encoding="utf-8") as f:
       f.write("{corrupted_json")
     with self.assertRaises(ValueError):

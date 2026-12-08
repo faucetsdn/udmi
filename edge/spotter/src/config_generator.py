@@ -186,12 +186,16 @@ def generate_spotter_config(  # pylint: disable=too-many-positional-arguments,to
         if not bacnet_ip:
           bacnet_ip = bacnet_meta.get("ip")
         raw_bacnet_addr = bacnet_meta.get("addr")
+        raw_addr_str = (
+            str(raw_bacnet_addr) if raw_bacnet_addr is not None else ""
+        )
         if (
             raw_bacnet_addr is not None
             and not isinstance(raw_bacnet_addr, bool)
-            and str(raw_bacnet_addr).isdigit()
+            and raw_addr_str.isascii()
+            and raw_addr_str.isdigit()
         ):
-          addr_int = int(raw_bacnet_addr)
+          addr_int = int(raw_addr_str)
           if 0 <= addr_int < 4194303:
             bacnet_device_id = addr_int
 

@@ -727,6 +727,9 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     bool_provider = build_bacnet_provider({"bacnet": {"device_id": True}})
     self.assertEqual(bool_provider.bacnet_device_id, 4194300)
 
+    unicode_provider = build_bacnet_provider({"bacnet": {"device_id": "²"}})
+    self.assertEqual(unicode_provider.bacnet_device_id, 4194300)
+
   def test_non_null_serialization_omits_none_preserves_falsy(self):
     """Omits None dict entries while preserving lists, 0, and False."""
     cleaned = strip_none_fields({

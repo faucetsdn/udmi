@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 
 CAMEL_TO_HYPHEN_RE = re.compile(r"([a-z0-9])([A-Z])")
+KEBAB_CASE_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 BACNET_REF_RE = re.compile(
     r"^([A-Z][A-Z0-9-]*)/(0|[1-9][0-9]*)(#[_a-z]+)?$"
 )
@@ -76,7 +77,12 @@ def normalize_legacy_event(event: Dict[str, Any]) -> Dict[str, Any]:
   strict UDMI specification-compliant output.
   """
   evt = clean_event(event)
-  if evt.get("event_no", 0) <= 0:
+  event_no = evt.get("event_no")
+  if (
+      not isinstance(event_no, int)
+      or isinstance(event_no, bool)
+      or event_no <= 0
+  ):
     return evt
 
   is_bacnet = evt.get("family") == "bacnet"
@@ -124,14 +130,6 @@ def normalize_legacy_event(event: Dict[str, Any]) -> Dict[str, Any]:
         ref_copy = dict(ref_val)
         if isinstance(ref_copy.get("type"), str):
           ref_copy["type"] = camel_to_hyphen(ref_copy["type"])
-        if "writable" not in ref_copy:
-          rtype = ref_copy.get("type", "")
-          ref_copy["writable"] = ("output" in rtype) or ("value" in rtype)
-        if (
-            "possible_values" not in ref_copy
-            and ref_copy.get("type", "").startswith("binary-")
-        ):
-          ref_copy["possible_values"] = ["inactive", "active"]
         ref_anc = ref_copy.get("ancillary")
         if isinstance(ref_anc, dict) and "present_value" in ref_anc:
           pv = ref_anc.pop("present_value")
@@ -216,10 +214,7 @@ def validate_spotter_spec_compliance(
           if isinstance(ref_val, dict):
             rtype = ref_val.get("type")
             if rtype is not None and (
-                not isinstance(rtype, str)
-                or not rtype
-                or rtype != rtype.lower()
-                or "_" in rtype
+                not isinstance(rtype, str) or not KEBAB_CASE_RE.match(rtype)
             ):
               violations.append(
                   f"Event #{idx} ref '{ref_key}' has non-hyphenated type"
@@ -388,12 +383,29 @@ def compare_events(
     spt_dev = json.loads(json.dumps(spotter_summary["devices"][dev]))
     leg_dev.pop("event_no", None)
     spt_dev.pop("event_no", None)
+    spt_families = spt_dev.get("families")
+    leg_families = leg_dev.get("families")
     if (
-        isinstance(spt_dev.get("families"), dict)
-        and "ethmac" in spt_dev["families"]
-        and "ethmac" not in leg_dev.get("families", {})
+        isinstance(spt_families, dict)
+        and "ethmac" in spt_families
+        and (
+            not isinstance(leg_families, dict)
+            or "ethmac" not in leg_families
+        )
     ):
-      spt_dev["families"].pop("ethmac", None)
+      spt_families.pop("ethmac", None)
+      if not spt_families and "families" not in leg_dev:
+        spt_dev.pop("families", None)
+    if leg_dev.get("family") == "bacnet":
+      leg_refs = leg_dev.get("refs")
+      spt_refs = spt_dev.get("refs")
+      if isinstance(leg_refs, dict) and isinstance(spt_refs, dict):
+        for ref_key, leg_ref in leg_refs.items():
+          spt_ref = spt_refs.get(ref_key)
+          if isinstance(leg_ref, dict) and isinstance(spt_ref, dict):
+            for opt_key in ("writable", "possible_values"):
+              if opt_key not in leg_ref:
+                spt_ref.pop(opt_key, None)
     if leg_dev != spt_dev:
       attribute_mismatches += 1
       if verbose:

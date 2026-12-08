@@ -202,6 +202,7 @@ class TestParityTooling(unittest.TestCase):
             "refs": {
                 "AI/0": {"type": "analog_input", "writable": False},
                 "AV/1": {"type": 123, "writable": True},
+                "BV/2": {"type": "binary input", "writable": False},
             },
         },
         {
@@ -212,12 +213,13 @@ class TestParityTooling(unittest.TestCase):
             "families": {"ethmac": {"addr": "00:11:22:33:44:55"}},
         },
     ])
-    self.assertEqual(len(violations), 5)
+    self.assertEqual(len(violations), 6)
     self.assertIn("explicit null fields", violations[0])
     self.assertIn("Event #0 (addr=100) missing families.ipv4", violations[1])
     self.assertIn("Event #1 (addr=101) missing families.ipv4", violations[2])
     self.assertIn("non-hyphenated type 'analog_input'", violations[3])
     self.assertIn("non-hyphenated type '123'", violations[4])
+    self.assertIn("non-hyphenated type 'binary input'", violations[5])
 
     norm = CFP.normalize_legacy_event({
         "event_no": 1,
@@ -254,15 +256,24 @@ class TestParityTooling(unittest.TestCase):
     self.assertNotIn("port", non_bacnet["families"]["ipv4"])
     self.assertIn("foo:bar", non_bacnet["refs"])
 
-  def test_compare_events_ignores_discovery_order_event_no(self):
-    """Differing event_no values for same device do not fail comparison."""
+    bad_evt_no = CFP.normalize_legacy_event({"event_no": "bad", "x": None})
+    self.assertEqual(bad_evt_no, {"event_no": "bad"})
+    bool_evt_no = CFP.normalize_legacy_event({"event_no": True, "x": None})
+    self.assertEqual(bool_evt_no, {"event_no": True})
+
+  def test_compare_events_field_parity_edge_cases(self):
+    """Covers ethmac-only families, event_no order, and writable defaults."""
     legacy_events = [
         {"event_no": 0, "family": "bacnet", "timestamp": "t0"},
         {
             "event_no": 1,
             "family": "bacnet",
             "addr": "200",
-            "families": {"ipv4": {"addr": "10.0.0.2", "port": 47808}},
+            "network": "9288",
+            "refs": {
+                "AV:0": {"type": "analogValue"},
+                "BI:0": {"type": "binaryInput"},
+            },
         },
         {"event_no": -2, "family": "bacnet"},
     ]
@@ -272,11 +283,29 @@ class TestParityTooling(unittest.TestCase):
             "event_no": 5,
             "family": "bacnet",
             "addr": "200",
-            "families": {"ipv4": {"addr": "10.0.0.2", "port": 47808}},
+            "network": "9288",
+            "families": {"ethmac": {"addr": "00:11:22:33:44:55"}},
+            "refs": {
+                "AV/0": {"type": "analog-value", "writable": False},
+                "BI/0": {
+                    "type": "binary-input",
+                    "writable": False,
+                    "possible_values": ["Off", "On"],
+                },
+            },
         },
         {"event_no": -2, "family": "bacnet"},
     ]
     self.assertTrue(
+        CFP.compare_events(
+            legacy_events,
+            spotter_events,
+            raw_spotter_events=spotter_events,
+        )
+    )
+
+    legacy_events[1]["refs"]["AV:0"]["writable"] = True
+    self.assertFalse(
         CFP.compare_events(
             legacy_events,
             spotter_events,
