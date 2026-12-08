@@ -9,11 +9,11 @@ The **UDMI Spotter Agent** is the reference edge node for Operational Technology
 Spotter runs as a single unified process using the UDMI Python Client Library (`clientlib`), managing three core managers under a single device identity:
 
 1. **`LocalnetManager` & Pluggable Family Providers**:
-   - **`BacnetFamilyProvider`**: Performs active BACnet Who-Is / I-Am discovery, object enumeration, and UDP port extraction.
-   - **`EtherFamilyProvider`**: Performs Layer-2 Ethernet / ARP, nmap XML host parsing, and ICMP ping sweeps.
-   - **`PassiveFamilyProvider`**: Listens for passive broadcast network traffic and extracts discovered device metadata.
+   - **`BacnetFamilyProvider`**: Performs active BACnet Who-Is / I-Am discovery (`buckets`, `entries`, `system`, `details`), `networks` / `addrs` (device IDs/ranges and IPv4/CIDR netblocks), object enumeration, UDP port extraction, and releases UDP `47808` cleanly after each scan.
+   - **`EtherFamilyProvider`**: Performs Layer-2 Ethernet / ARP, `-oX` nmap XML + `-O` OS detection parsing, CIDR/netblock `addrs` sweeps, and ICMP ping sweeps with process-group cleanup.
+   - **`PassiveFamilyProvider`**: Listens for passive broadcast network traffic, decodes BACnet/IP `BVLL` (`Forwarded-NPDU` real controller IP/port behind BBMDs) and `NPDU` (`SNET`/`SADR` routed `MS/TP` frames and `I-Am-Router-To-Network` `DNET` lists) across `0xBAC0`–`0xBACF` with `passive_sec` holdoff, and extracts discovered device metadata.
 2. **`SpotterDiscoveryManager`**:
-   - Manages scheduled and on-demand discovery sweeps.
+   - Manages scheduled and on-demand discovery sweeps across `config.discovery.families.<family>` and named scans (`config.discovery.scans.<name>`), reporting per-scan state in `state.discovery.scans.<name>`, tagging events with `scan`, and enforcing process-wide per-family exclusivity locking for `bacnet`.
    - Streams live remote packet capture traces (`events/streams`) buffered in volatile memory with circuit-breaker protection (zero-disk streaming).
 3. **`SpotterSystemManager`**:
    - Collects host metrics (CPU load, memory, OS distribution) and emits periodic telemetry (`events/system`).
@@ -64,11 +64,12 @@ When `configs_dir` is specified in the primary configuration (e.g. `/opt/discove
 - **Ethernet Concurrency**: `ether.ping_concurrency` configures the maximum parallel ICMP ping worker threads (default: `4`).
 - **Passive Sniffing & Subnet Exclusions**: `ip.subnet_filter` (CIDR format, e.g. `192.168.1.10/24`) and `ip.interface` configure the network capture interface and BPF exclusion filters for broadcast, gateway, and host addresses.
 
-### 3. Transparent Legacy Depth Normalization
-To maintain backward compatibility with legacy edge schedules without polluting the abstract UDMI schema, Spotter normalizes legacy strings at the edge ingestion boundary:
-- `"ping"` $\rightarrow$ `"entries"` (Host presence / IP addresses)
-- `"ports"` $\rightarrow$ `"details"` (Open TCP/UDP ports and attributes)
-- `"services"` $\rightarrow$ `"parts"` (Detailed service and point definitions)
+### 3. Strict UDMI Specification Compliance
+Spotter strictly enforces canonical UDMI discovery depths (`"buckets"`, `"entries"`, `"parts"`, `"system"`, `"refs"`, `"details"`, `"trace"`) and fails fast on non-canonical legacy depth strings (`"ping"`, `"ports"`, `"services"`), reporting a configuration error in `state.discovery` status. All emitted `events/discovery` payloads conform to `docs/specs/discovery.md` and `docs/specs/discovery_bacnet.md`:
+- Canonical `<TYPE>/<INSTANCE>` BACnet point references (e.g. `AI/0`, `AV/1`, `BV/2`), hyphenated object types (`analog-input`), boolean `writable` flags, and `present-value` ancillary values.
+- Explicit `families.ipv4.port` (default `47808`), ARP-resolved `families.ethmac`, and routed `MS/TP` (`network` + `families.mstp.addr`).
+- Top-level `system.name`, `system.description`, `system.serial_no`, `system.hardware`, and hyphenated `system.ancillary` keys (`firmware-revision`, `application-software-version`, `location`).
+- Self-enumeration via `config.discovery.generation` and `config.discovery.enumerations` (`families`, `features`, `points`), plus `udmi.discovery.mode` (`"full"` | `"capture_only"`).
 
 ---
 
@@ -177,7 +178,7 @@ To prove byte-for-byte discovery parity on an actual field testbed machine witho
 
 ```bash
 # Automated live scan comparison (back-to-back sequential execution):
-sudo ./edge/spotter/bin/compare_field_parity --config /etc/udmi_discovery/config.json --duration 20
+./edge/spotter/bin/compare_field_parity --config /etc/udmi_discovery/config.json --duration 20
 
 # Or offline diff of previously collected discovery event files:
 ./edge/spotter/bin/compare_field_parity --diff legacy_events.json spotter_events.json -v

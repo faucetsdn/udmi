@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Multi-device discovery parity tests between discoverynode & Spotter."""
+"""Multi-device discovery & UDMI spec compliance tests for Spotter."""
 
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,10 +21,14 @@ _curr_prefix = os.path.abspath(sys.prefix)
 if os.path.exists(_venv_python) and _curr_prefix != os.path.abspath(_venv_dir):
   os.execv(_venv_python, [_venv_python] + sys.argv)
 
-import paho.mqtt.client as mqtt  # pylint: disable=g-import-not-at-top
+import paho.mqtt.client as mqtt  # pylint: disable=wrong-import-position
 
 sys.path.insert(0, os.path.join(_workspace_dir, "clientlib/python/src"))
 sys.path.insert(0, _workspace_dir)
+
+BACNET_POINT_REF_REGEX = re.compile(
+    r"^([A-Z][A-Z0-9-]*)/(0|[1-9][0-9]*)(#[_a-z]+)?$"
+)
 
 def get_container_engine():
   if os.environ.get("CONTAINER_ENGINE"):
@@ -43,7 +48,9 @@ def create_mqtt_client(client_id=None):
   """Instantiates an MQTT client compatible with paho-mqtt v1 and v2."""
   if hasattr(mqtt, "CallbackAPIVersion"):
     if client_id:
-      return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
+      return mqtt.Client(  # pylint: disable=redundant-keyword-arg
+          mqtt.CallbackAPIVersion.VERSION2, client_id=client_id
+      )
     return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
   if client_id:
     return mqtt.Client(client_id=client_id)
@@ -57,33 +64,18 @@ def datetime_now_iso():
   )
 
 
-def remove_none_fields(d):
-  """Recursively removes keys/items with None values."""
-  if isinstance(d, dict):
-    return {k: remove_none_fields(v) for k, v in d.items() if v is not None}
-  if isinstance(d, list):
-    return [remove_none_fields(v) for v in d if v is not None]
-  return d
-
-
-def clean_events(events):
-  """Normalizes timestamps and generations for payload comparison."""
-  cleaned = []
-  for event in events:
-    evt = json.loads(json.dumps(event))
-    evt = remove_none_fields(evt)
-    if "timestamp" in evt:
-      evt["timestamp"] = "CLEANED"
-    if "generation" in evt:
-      evt["generation"] = "CLEANED"
-    if "version" in evt:
-      evt["version"] = "CLEANED"
-    if evt.get("families") and isinstance(evt["families"], dict):
-      for _, data in evt["families"].items():
-        if isinstance(data, dict) and "generation" in data:
-          data["generation"] = "CLEANED"
-    cleaned.append(evt)
-  return cleaned
+def find_null_paths(obj, path="$"):
+  """Recursively finds any JSON paths with None (null) values."""
+  nulls = []
+  if obj is None:
+    nulls.append(path)
+  elif isinstance(obj, dict):
+    for k, v in obj.items():
+      nulls.extend(find_null_paths(v, f"{path}.{k}"))
+  elif isinstance(obj, list):
+    for idx, v in enumerate(obj):
+      nulls.extend(find_null_paths(v, f"{path}[{idx}]"))
+  return nulls
 
 
 def sort_discovery_events(events):
@@ -102,7 +94,7 @@ def sort_discovery_events(events):
 
 
 class TestParity(unittest.TestCase):
-  """Validates parity between discoverynode and Spotter container scans."""
+  """Validates UDMI spec compliance of Spotter and co-existence."""
 
   @classmethod
   def setUpClass(cls):
@@ -306,14 +298,14 @@ allow_anonymous true
       if proc:
         try:
           proc.wait(timeout=2)
-        except Exception:
+        except subprocess.TimeoutExpired:
           pass
 
     if hasattr(self, "mosquitto_proc") and self.mosquitto_proc:
       self.mosquitto_proc.terminate()
       try:
         self.mosquitto_proc.wait(timeout=2)
-      except Exception:
+      except subprocess.TimeoutExpired:
         pass
 
     if hasattr(self, "mosquitto_log_file") and self.mosquitto_log_file:
@@ -327,13 +319,14 @@ allow_anonymous true
       container_name,
       client_id,
       config_file_in_container,
+      *,
       family="bacnet",
       depth="system",
       addrs=None,
       scan_duration_sec=6,
       settle_time=12,
   ):
-    """Executes a container discovery run and collects emitted events."""
+    """Executes a container discovery run and collects events & states."""
     if self.mosquitto_proc.poll() is not None:
       self.mosquitto_log_file.close()
       with open(self.mosquitto_log_path, "r", encoding="utf-8") as f:
@@ -341,6 +334,7 @@ allow_anonymous true
       raise RuntimeError(f"Mosquitto broker died:\n{log_content}")
 
     messages = []
+    states = []
     client = create_mqtt_client()
     state_received = threading.Event()
     connected = threading.Event()
@@ -348,6 +342,7 @@ allow_anonymous true
     def on_message(client, userdata, message):
       # pylint: disable=unused-argument
       if message.topic.endswith("/state"):
+        states.append(json.loads(message.payload.decode()))
         state_received.set()
       elif message.topic.endswith("/events/discovery"):
         payload = json.loads(message.payload.decode())
@@ -443,6 +438,19 @@ allow_anonymous true
         )
 
       time.sleep(settle_time)
+      if "spotter" in container_image:
+        stop_deadline = time.time() + 5.0
+        while time.time() < stop_deadline:
+          if states and (
+              states[-1]
+              .get("discovery", {})
+              .get("families", {})
+              .get(family, {})
+              .get("phase")
+              == "stopped"
+          ):
+            break
+          time.sleep(0.2)
     finally:
       subprocess.run(
           [CONTAINER_ENGINE, "stop", container_name],
@@ -458,7 +466,7 @@ allow_anonymous true
       client.loop_stop()
       client.disconnect()
 
-    return messages
+    return messages, states
 
   def _prepare_configs(self):
     legacy_config = {
@@ -511,11 +519,12 @@ allow_anonymous true
       f.write(json.dumps(spotter_config))
 
   def test_01_bacnet_multi_device_discovery_parity(self):
-    """Verifies BACnet system discovery parity across N simulated devices."""
+    """Verifies BACnet system discovery coverage and UDMI spec compliance."""
     self._prepare_configs()
-    expected_dev_ids = [
-        str(dev_id) for _, _, dev_id, _ in self.simulated_devices
-    ]
+    expected_devs = {
+        str(dev_id): ip for _, _, dev_id, ip in self.simulated_devices
+    }
+    expected_dev_ids = sorted(expected_devs.keys())
 
     num_devs = len(self.simulated_devices)
     scan_dur = max(6, 2 + num_devs * 2)
@@ -525,7 +534,7 @@ allow_anonymous true
         f"\n--- [Test 1] Running Legacy Discovery: BACnet depth=system"
         f" (devices={num_devs}, scan={scan_dur}s, settle={settle_t}s) ---"
     )
-    legacy_events = self.run_discovery_test(
+    legacy_events, _ = self.run_discovery_test(
         "test-discovery_node:latest",
         "parity-legacy-node-system",
         "DSN-1",
@@ -540,7 +549,7 @@ allow_anonymous true
         f"\n--- [Test 1] Running Spotter Discovery: BACnet depth=system"
         f" (devices={num_devs}, scan={scan_dur}s, settle={settle_t}s) ---"
     )
-    spotter_events = self.run_discovery_test(
+    spotter_events, spotter_states = self.run_discovery_test(
         "udmi-spotter:latest",
         "parity-spotter-node-system",
         "DSN-1",
@@ -551,35 +560,72 @@ allow_anonymous true
         settle_time=settle_t,
     )
 
-    legacy_clean = sort_discovery_events(clean_events(legacy_events))
-    spotter_clean = sort_discovery_events(clean_events(spotter_events))
+    # 1. Verify zero null fields in raw Spotter state and event payloads
+    for s_idx, st in enumerate(spotter_states):
+      null_paths = find_null_paths(st)
+      self.assertEqual(
+          null_paths, [], f"Spotter state[{s_idx}] contains nulls: {null_paths}"
+      )
+    for e_idx, evt in enumerate(spotter_events):
+      null_paths = find_null_paths(evt)
+      self.assertEqual(
+          null_paths,
+          [],
+          f"Spotter event[{e_idx}] contains nulls: {null_paths}",
+      )
+
+    legacy_sorted = sort_discovery_events(legacy_events)
+    spotter_sorted = sort_discovery_events(spotter_events)
 
     print(f"\nDiscovered simulated BACnet device IDs: {expected_dev_ids}")
-    print(f"Legacy total events: {len(legacy_clean)}")
-    print(f"Spotter total events: {len(spotter_clean)}")
+    print(f"Legacy total events: {len(legacy_sorted)}")
+    print(f"Spotter total events: {len(spotter_sorted)}")
 
-    # 1. Verify start & stop markers
+    # 2. Verify start & stop markers and final state phase/active_count
+    self.assertTrue(len(spotter_states) > 0, "No Spotter states captured")
+    final_bacnet_state = (
+        spotter_states[-1]
+        .get("discovery", {})
+        .get("families", {})
+        .get("bacnet", {})
+    )
+    self.assertEqual(
+        final_bacnet_state.get("phase"),
+        "stopped",
+        f"Expected final Spotter phase 'stopped', got {final_bacnet_state}",
+    )
+    self.assertEqual(
+        final_bacnet_state.get("active_count"),
+        len(expected_devs),
+        f"Expected final active_count {len(expected_devs)}, got"
+        f" {final_bacnet_state}",
+    )
     self.assertTrue(
-        any(e.get("event_no") == 0 for e in legacy_clean),
+        any(e.get("event_no") == 0 for e in legacy_sorted),
         "Legacy missing start marker 0",
     )
     self.assertTrue(
-        any(e.get("event_no") == 0 for e in spotter_clean),
+        any(e.get("event_no") == 0 for e in spotter_sorted),
         "Spotter missing start marker 0",
     )
     self.assertTrue(
-        any(e.get("event_no", 0) < 0 for e in legacy_clean),
+        any(e.get("event_no", 0) < 0 for e in legacy_sorted),
         "Legacy missing finish marker < 0",
     )
     self.assertTrue(
-        any(e.get("event_no", 0) < 0 for e in spotter_clean),
+        any(e.get("event_no", 0) < 0 for e in spotter_sorted),
         "Spotter missing finish marker < 0",
     )
+    self.assertEqual(
+        len(legacy_sorted),
+        len(spotter_sorted),
+        "System discovery event counts do not match!",
+    )
 
-    # 2. Verify all simulated devices are present in both
-    for dev_id in expected_dev_ids:
-      leg_match = [e for e in legacy_clean if e.get("addr") == dev_id]
-      spt_match = [e for e in spotter_clean if e.get("addr") == dev_id]
+    # 3. Verify all simulated devices are discovered and Spotter adheres to spec
+    for dev_id, expected_ip in expected_devs.items():
+      leg_match = [e for e in legacy_sorted if e.get("addr") == dev_id]
+      spt_match = [e for e in spotter_sorted if e.get("addr") == dev_id]
       self.assertEqual(
           len(leg_match), 1, f"Legacy failed to discover device {dev_id}"
       )
@@ -587,9 +633,20 @@ allow_anonymous true
           len(spt_match), 1, f"Spotter failed to discover device {dev_id}"
       )
 
-      # Verify system metadata parity against canonical UDMI spec fields
-      leg_sys = leg_match[0].get("system", {})
-      spt_sys = spt_match[0].get("system", {})
+      spt_evt = spt_match[0]
+      leg_evt = leg_match[0]
+
+      # Verify Spotter families.ipv4 includes both addr and UDP port 47808
+      self.assertEqual(
+          spt_evt.get("families", {}).get("ipv4", {}).get("addr"), expected_ip
+      )
+      self.assertEqual(
+          spt_evt.get("families", {}).get("ipv4", {}).get("port"), 47808
+      )
+
+      # Verify system block per docs/specs/discovery_bacnet.md Section 3.3
+      leg_sys = leg_evt.get("system", {})
+      spt_sys = spt_evt.get("system", {})
       leg_anc = leg_sys.get("ancillary") or {}
       spt_anc = spt_sys.get("ancillary") or {}
       self.assertEqual(leg_sys.get("hardware"), spt_sys.get("hardware"))
@@ -611,31 +668,20 @@ allow_anonymous true
         )
       if leg_anc.get("location") is not None:
         self.assertEqual(leg_anc.get("location"), spt_anc.get("location"))
+      self.assertNotIn("name", spt_anc)
+      self.assertNotIn("description", spt_anc)
 
-      spt_fams = spt_match[0].get("families", {})
-      self.assertIn("ipv4", spt_fams)
-      self.assertTrue(spt_fams["ipv4"].get("addr"))
-      self.assertEqual(spt_fams["ipv4"].get("port"), 47808)
-      leg_ipv4 = (leg_match[0].get("families") or {}).get("ipv4", {}).get(
-          "addr"
-      )
-      if leg_ipv4:
-        self.assertEqual(leg_ipv4, spt_fams["ipv4"].get("addr"))
-
-    # 3. Verify total event count parity (start + N devices + stop)
-    self.assertEqual(
-        len(legacy_clean),
-        len(spotter_clean),
-        "System discovery event counts do not match!",
+    print(
+        "\nSUCCESS: BACnet multi-device system discovery and UDMI spec"
+        " compliance verified!"
     )
-    print("\nSUCCESS: BACnet multi-device system discovery parity achieved!")
 
   def test_02_bacnet_point_enumeration_parity(self):
-    """Verifies BACnet point reference enumeration parity across N devices."""
+    """Verifies BACnet point enumeration and UDMI spec compliance."""
     self._prepare_configs()
-    expected_dev_ids = [
+    expected_dev_ids = sorted(
         str(dev_id) for _, _, dev_id, _ in self.simulated_devices
-    ]
+    )
 
     num_devs = len(self.simulated_devices)
     scan_dur = max(7, 3 + num_devs * 2)
@@ -645,7 +691,7 @@ allow_anonymous true
         f"\n--- [Test 2] Running Legacy Discovery: BACnet depth=refs"
         f" (devices={num_devs}, scan={scan_dur}s, settle={settle_t}s) ---"
     )
-    legacy_events = self.run_discovery_test(
+    legacy_events, _ = self.run_discovery_test(
         "test-discovery_node:latest",
         "parity-legacy-node-refs",
         "DSN-1",
@@ -657,35 +703,66 @@ allow_anonymous true
     )
 
     print(
-        f"\n--- [Test 2] Running Spotter Discovery: BACnet depth=refs"
+        f"\n--- [Test 2] Running Spotter Discovery: BACnet depth=details"
         f" (devices={num_devs}, scan={scan_dur}s, settle={settle_t}s) ---"
     )
-    spotter_events = self.run_discovery_test(
+    spotter_events, spotter_states = self.run_discovery_test(
         "udmi-spotter:latest",
-        "parity-spotter-node-refs",
+        "parity-spotter-node-details",
         "DSN-1",
         "/config_dir/spotter_config.json",
         family="bacnet",
-        depth="refs",
+        depth="details",
         scan_duration_sec=scan_dur,
         settle_time=settle_t,
     )
 
-    legacy_clean = sort_discovery_events(clean_events(legacy_events))
-    spotter_clean = sort_discovery_events(clean_events(spotter_events))
+    for s_idx, st in enumerate(spotter_states):
+      null_paths = find_null_paths(st)
+      self.assertEqual(
+          null_paths,
+          [],
+          f"Spotter details state[{s_idx}] contains nulls: {null_paths}",
+      )
+    for e_idx, evt in enumerate(spotter_events):
+      null_paths = find_null_paths(evt)
+      self.assertEqual(
+          null_paths,
+          [],
+          f"Spotter details event[{e_idx}] contains nulls: {null_paths}",
+      )
 
-    print(f"\nLegacy refs events: {len(legacy_clean)}")
-    print(f"Spotter refs events: {len(spotter_clean)}")
+    legacy_sorted = sort_discovery_events(legacy_events)
+    spotter_sorted = sort_discovery_events(spotter_events)
 
-    # 1. Verify markers
-    self.assertTrue(any(e.get("event_no") == 0 for e in legacy_clean))
-    self.assertTrue(any(e.get("event_no") == 0 for e in spotter_clean))
-    self.assertTrue(any(e.get("event_no", 0) < 0 for e in legacy_clean))
-    self.assertTrue(any(e.get("event_no", 0) < 0 for e in spotter_clean))
+    print(f"\nLegacy refs events: {len(legacy_sorted)}")
+    print(f"Spotter details events: {len(spotter_sorted)}")
 
-    # 2. Verify all simulated devices are present and have points enumerated
-    # Legacy emits '<TYPE>:<INST>' with camelCase types; Spotter emits canonical
-    # UDMI '<TYPE>/<INST>' with hyphenated types, writable, and ancillary keys.
+    # 1. Verify markers and final state phase/active_count
+    self.assertTrue(len(spotter_states) > 0, "No Spotter states captured")
+    final_details_state = (
+        spotter_states[-1]
+        .get("discovery", {})
+        .get("families", {})
+        .get("bacnet", {})
+    )
+    self.assertEqual(
+        final_details_state.get("phase"),
+        "stopped",
+        f"Expected final Spotter phase 'stopped', got {final_details_state}",
+    )
+    self.assertEqual(
+        final_details_state.get("active_count"),
+        len(expected_dev_ids),
+        f"Expected final active_count {len(expected_dev_ids)}, got"
+        f" {final_details_state}",
+    )
+    self.assertTrue(any(e.get("event_no") == 0 for e in legacy_sorted))
+    self.assertTrue(any(e.get("event_no") == 0 for e in spotter_sorted))
+    self.assertTrue(any(e.get("event_no", 0) < 0 for e in legacy_sorted))
+    self.assertTrue(any(e.get("event_no", 0) < 0 for e in spotter_sorted))
+
+    # 2. Verify all simulated devices and canonical BACnet refs
     expected_points = (
         ("AI:0", "AI/0", "analog-input", False),
         ("AV:0", "AV/0", "analog-value", True),
@@ -695,13 +772,20 @@ allow_anonymous true
     expected_leg_keys = {leg_k for leg_k, _, _, _ in expected_points}
     expected_spt_keys = {spt_k for _, spt_k, _, _ in expected_points}
     for dev_id in expected_dev_ids:
-      leg_match = [e for e in legacy_clean if e.get("addr") == dev_id]
-      spt_match = [e for e in spotter_clean if e.get("addr") == dev_id]
+      leg_match = [e for e in legacy_sorted if e.get("addr") == dev_id]
+      spt_match = [e for e in spotter_sorted if e.get("addr") == dev_id]
       self.assertEqual(len(leg_match), 1, f"Legacy missing device {dev_id}")
       self.assertEqual(len(spt_match), 1, f"Spotter missing device {dev_id}")
 
       leg_refs = leg_match[0].get("refs", {})
       spt_refs = spt_match[0].get("refs", {})
+
+      for ref_key in spt_refs:
+        self.assertRegex(
+            ref_key,
+            BACNET_POINT_REF_REGEX,
+            f"Spotter ref key {ref_key} violates <TYPE>/<INSTANCE> format",
+        )
 
       self.assertTrue(
           expected_leg_keys.issubset(set(leg_refs.keys())),
@@ -736,6 +820,11 @@ allow_anonymous true
             sp.get("description"),
             f"Point {spt_id} description mismatch on {dev_id}",
         )
+        self.assertIn(
+            "present-value",
+            sp.get("ancillary", {}),
+            f"Point {spt_id} missing present-value in ancillary",
+        )
         if "units" in lp:
           self.assertEqual(
               lp.get("units"),
@@ -758,8 +847,8 @@ allow_anonymous true
           )
 
     print(
-        "\nSUCCESS: BACnet point reference enumeration parity achieved across"
-        " all devices!"
+        "\nSUCCESS: BACnet point reference enumeration and UDMI spec"
+        " compliance verified across all devices!"
     )
 
 

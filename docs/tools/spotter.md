@@ -11,11 +11,11 @@ The **UDMI Spotter Agent** is the reference edge node for Operational Technology
 Spotter runs as a single unified process using the UDMI Python Client Library (`clientlib`), managing three core managers under a single device identity (such as `DSN-1`):
 
 1. **`LocalnetManager` & Pluggable Family Providers**:
-   - **`BacnetFamilyProvider`**: Performs active BACnet Who-Is / I-Am discovery, object enumeration, and UDP port extraction.
-   - **`EtherFamilyProvider`**: Performs Layer-2 Ethernet / ARP, nmap XML host parsing, and ICMP ping sweeps.
-   - **`PassiveFamilyProvider`**: Listens for passive broadcast network traffic and extracts discovered device metadata.
+   - **`BacnetFamilyProvider`**: Performs active BACnet Who-Is / I-Am discovery (`buckets`, `entries`, `system`, `details`), `networks` / `addrs` targeting (device IDs, ranges, and IPv4 `CIDR` ranges), canonical `<TYPE>/<INSTANCE>` object enumeration, `UDP` port extraction, and releases `UDP` `47808` cleanly after every scan.
+   - **`EtherFamilyProvider`**: Performs Layer-2 Ethernet / ARP, `-oX` `nmap` XML host and `-O` OS detection parsing, `CIDR` `addrs` sweeps, and ICMP ping sweeps with process-group cleanup.
+   - **`PassiveFamilyProvider`**: Listens for passive broadcast network traffic, decodes BACnet/IP `BVLL` (`Forwarded-NPDU` controller IP/port behind `BBMD` routers) and `NPDU` (`SNET`/`SADR` routed `MS/TP` frames and `I-Am-Router-To-Network` `DNET` lists) across ports `0xBAC0`–`0xBACF` with `passive_sec` suppression, and extracts discovered device metadata.
 2. **`SpotterDiscoveryManager`**:
-   - Manages scheduled and on-demand discovery sweeps.
+   - Manages scheduled and on-demand discovery sweeps across `config.discovery.families.<family>` and named scans (`config.discovery.scans.<name>`), reporting per-scan status in `state.discovery.scans.<name>`, tagging emitted `events/discovery` payloads with `scan`, and enforcing process-wide non-blocking exclusivity locking for `bacnet`.
    - Streams live remote packet capture traces (`events/streams`) buffered in volatile memory with circuit-breaker protection (zero-disk streaming).
 3. **`SpotterSystemManager`**:
    - Collects host metrics (CPU load, memory, OS distribution) and emits periodic telemetry (`events/system`).
