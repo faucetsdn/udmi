@@ -65,11 +65,11 @@ When `configs_dir` is specified in the primary configuration (e.g. `/opt/discove
 - **Passive Sniffing & Subnet Exclusions**: `ip.subnet_filter` (CIDR format, e.g. `192.168.1.10/24`) and `ip.interface` configure the network capture interface and BPF exclusion filters for broadcast, gateway, and host addresses.
 
 ### 3. Strict UDMI Specification Compliance
-Spotter strictly enforces canonical UDMI discovery depths (`"buckets"`, `"entries"`, `"parts"`, `"system"`, `"refs"`, `"details"`, `"trace"`) and fails fast on non-canonical legacy depth strings (`"ping"`, `"ports"`, `"services"`), reporting a configuration error in `state.discovery` status. All emitted `events/discovery` payloads conform to `docs/specs/discovery.md` and `docs/specs/discovery_bacnet.md`:
+Spotter normalizes legacy `discovery_node` depth strings (`"ping"` -> `"entries"`, `"ports"` -> `"details"`, `"services"` -> `"parts"`) to canonical UDMI discovery depths (`"buckets"`, `"entries"`, `"parts"`, `"system"`, `"refs"`, `"details"`, `"trace"`), and reports an error in `state.discovery` status for unsupported depth values. All emitted `events/discovery` payloads conform to `docs/specs/discovery.md` and `docs/specs/discovery_bacnet.md`:
 - Canonical `<TYPE>/<INSTANCE>` BACnet point references (e.g. `AI/0`, `AV/1`, `BV/2`), hyphenated object types (`analog-input`), boolean `writable` flags, and `present-value` ancillary values.
 - Explicit `families.ipv4.port` (default `47808`), ARP-resolved `families.ethmac`, and routed `MS/TP` (`network` + `families.mstp.addr`).
 - Top-level `system.name`, `system.description`, `system.serial_no`, `system.hardware`, and hyphenated `system.ancillary` keys (`firmware-revision`, `application-software-version`, `location`).
-- Self-enumeration via `config.discovery.generation` and `config.discovery.enumerations` (`families`, `features`, `points`), plus `udmi.discovery.mode` (`"full"` | `"capture_only"`).
+- Self-enumeration via `config.discovery.generation` and `config.discovery.enumerations` (`families`, `features`, `points`).
 
 ---
 

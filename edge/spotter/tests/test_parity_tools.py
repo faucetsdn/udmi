@@ -185,6 +185,44 @@ class TestParityTooling(unittest.TestCase):
     finally:
       os.unlink(path)
 
+  def test_edge_cases_families_null_empty_ancillary_and_double_dash(self):
+    """Handles null families, empty ancillary cleanup, and '--5' strings."""
+    violations = CFP.validate_spotter_spec_compliance([
+        {
+            "event_no": 1,
+            "family": "bacnet",
+            "addr": "100",
+            "families": None,
+        }
+    ])
+    joined = "\n".join(violations)
+    self.assertIn("missing families.ipv4 or families.mstp", joined)
+
+    norm = CFP.normalize_legacy_event({
+        "event_no": 1,
+        "family": "bacnet",
+        "addr": "100",
+        "system": {
+            "ancillary": {
+                "name": "AHU-1",
+                "description": "North AHU",
+            }
+        },
+        "refs": {
+            "AV:0": {
+                "type": "analogValue",
+                "ancillary": {"present_value": "--5"},
+            }
+        },
+    })
+    self.assertEqual(norm["system"]["name"], "AHU-1")
+    self.assertEqual(norm["system"]["description"], "North AHU")
+    self.assertNotIn("ancillary", norm["system"])
+    self.assertEqual(
+        norm["refs"]["AV/0"]["ancillary"]["present-value"],
+        "--5",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -108,6 +108,8 @@ def normalize_legacy_event(event: Dict[str, Any]) -> Dict[str, Any]:
         ancillary["application-software-version"] = ancillary.pop(
             "application_version"
         )
+      if not ancillary:
+        system.pop("ancillary", None)
 
   # 3. Normalize colon-delimited refs ("AI:0" -> "AI/0") and point metadata
   refs = evt.get("refs")
@@ -132,9 +134,9 @@ def normalize_legacy_event(event: Dict[str, Any]) -> Dict[str, Any]:
           pv = ref_anc.pop("present_value")
           if isinstance(pv, str):
             stripped = pv.strip()
-            if stripped.lstrip("-").isdigit() and stripped not in ("", "-"):
+            try:
               pv = int(stripped)
-            else:
+            except ValueError:
               try:
                 pv = float(stripped)
               except ValueError:
@@ -164,7 +166,9 @@ def validate_spotter_spec_compliance(
       continue
 
     if evt.get("family") == "bacnet":
-      families = evt.get("families", {})
+      families = evt.get("families")
+      if not isinstance(families, dict):
+        families = {}
       ipv4 = families.get("ipv4")
       mstp = families.get("mstp")
       addr = evt.get("addr")
