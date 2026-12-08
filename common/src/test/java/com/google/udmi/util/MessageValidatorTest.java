@@ -143,4 +143,20 @@ public class MessageValidatorTest {
     assertEquals(UdmiConfig.class, Common.classForSchema("config_udmi"));
     assertEquals(UufiControl.class, Common.classForSchema("control_uufi"));
   }
+
+  @Test
+  public void customMessageKeywordOmitsPathPrefix() {
+    MessageValidator validator = new MessageValidator(SCHEMA_ROOT);
+    String payload = """
+        {
+          "deviceRegistryId": "ZZ-TRI-FECTA",
+          "deviceId": "AHU-1",
+          "providerId": "p1"
+        }
+        """;
+    List<String> errors = validator.validateMessage("envelope", payload);
+    assertEquals(2, errors.size());
+    assertEquals("1 schema violations found", errors.get(0));
+    assertEquals("deviceId and providerId are mutually exclusive", errors.get(1));
+  }
 }

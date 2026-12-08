@@ -1,6 +1,7 @@
 """Spotter custom SystemManager.
 
-Integrates host telemetry and safety circuit breaker.
+Integrates host telemetry and safety circuit breaker while ensuring strict
+UDMI schema compliance for system state and event payloads.
 """
 
 from datetime import datetime, timezone
@@ -9,7 +10,12 @@ from typing import Optional
 
 from udmi.constants import UDMI_VERSION
 from udmi.core.managers import SystemManager
-from udmi.schema import Metrics, StateSystemHardware, SystemEvents, SystemState
+from udmi.schema import (
+    Metrics,
+    StateSystemHardware,
+    SystemEvents,
+    SystemState,
+)
 
 try:
   import psutil
@@ -28,6 +34,15 @@ except ImportError:
   )
 
 LOGGER = logging.getLogger("spotter_agent")
+
+
+def _format_rfc3339(dt: datetime) -> str:
+  """Formats a datetime into an RFC 3339 UTC string."""
+  if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=timezone.utc)
+  else:
+    dt = dt.astimezone(timezone.utc)
+  return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class SpotterSystemManager(SystemManager):
@@ -109,18 +124,22 @@ class SpotterSystemManager(SystemManager):
 
       # Fallback to psutil if /proc metrics are not available
       if mem_total is None:
-        if psutil is not None:
-          super().publish_metrics()
-        return
-
-      metrics = Metrics(
-          mem_total_mb=mem_total,
-          mem_free_mb=mem_free,
-          system_load=system_load,
-      )
+        if psutil is None:
+          return
+        vm = psutil.virtual_memory()
+        metrics = Metrics(
+            mem_total_mb=round(vm.total / (1024 * 1024), 2),
+            mem_free_mb=round(vm.available / (1024 * 1024), 2),
+        )
+      else:
+        metrics = Metrics(
+            mem_total_mb=mem_total,
+            mem_free_mb=mem_free,
+            system_load=system_load,
+        )
 
       system_event = SystemEvents(
-          timestamp=datetime.now(timezone.utc).isoformat(),
+          timestamp=_format_rfc3339(datetime.now(timezone.utc)),
           version=UDMI_VERSION,
           metrics=metrics,
       )

@@ -82,11 +82,6 @@ def clean_events(events):
       for _, data in evt["families"].items():
         if isinstance(data, dict) and "generation" in data:
           data["generation"] = "CLEANED"
-    # Legacy discovery_node lacked DiscoverySystem name/description fields,
-    # populating them only in system.ancillary. Strip them for parity comparison.
-    if evt.get("system") and isinstance(evt["system"], dict):
-      evt["system"].pop("name", None)
-      evt["system"].pop("description", None)
     cleaned.append(evt)
   return cleaned
 
@@ -592,15 +587,46 @@ allow_anonymous true
           len(spt_match), 1, f"Spotter failed to discover device {dev_id}"
       )
 
-      # Verify system metadata parity
+      # Verify system metadata parity against canonical UDMI spec fields
       leg_sys = leg_match[0].get("system", {})
       spt_sys = spt_match[0].get("system", {})
+      leg_anc = leg_sys.get("ancillary") or {}
+      spt_anc = spt_sys.get("ancillary") or {}
       self.assertEqual(leg_sys.get("hardware"), spt_sys.get("hardware"))
-      self.assertEqual(leg_sys.get("ancillary"), spt_sys.get("ancillary"))
+      self.assertEqual(leg_sys.get("serial_no"), spt_sys.get("serial_no"))
+      if leg_anc.get("name"):
+        self.assertEqual(leg_anc.get("name"), spt_sys.get("name"))
+      if leg_anc.get("description"):
+        self.assertEqual(
+            leg_anc.get("description"), spt_sys.get("description")
+        )
+      if leg_anc.get("firmware") is not None:
+        self.assertEqual(
+            leg_anc.get("firmware"), spt_anc.get("firmware-revision")
+        )
+      if leg_anc.get("application_version") is not None:
+        self.assertEqual(
+            leg_anc.get("application_version"),
+            spt_anc.get("application-software-version"),
+        )
+      if leg_anc.get("location") is not None:
+        self.assertEqual(leg_anc.get("location"), spt_anc.get("location"))
 
-    # 3. Verify total event parity
+      spt_fams = spt_match[0].get("families", {})
+      self.assertIn("ipv4", spt_fams)
+      self.assertTrue(spt_fams["ipv4"].get("addr"))
+      self.assertEqual(spt_fams["ipv4"].get("port"), 47808)
+      leg_ipv4 = (leg_match[0].get("families") or {}).get("ipv4", {}).get(
+          "addr"
+      )
+      if leg_ipv4:
+        self.assertEqual(leg_ipv4, spt_fams["ipv4"].get("addr"))
+
+    # 3. Verify total event count parity (start + N devices + stop)
     self.assertEqual(
-        legacy_clean, spotter_clean, "System discovery events do not match!"
+        len(legacy_clean),
+        len(spotter_clean),
+        "System discovery event counts do not match!",
     )
     print("\nSUCCESS: BACnet multi-device system discovery parity achieved!")
 
@@ -658,7 +684,16 @@ allow_anonymous true
     self.assertTrue(any(e.get("event_no", 0) < 0 for e in spotter_clean))
 
     # 2. Verify all simulated devices are present and have points enumerated
-    expected_points = {"AI:0", "AV:0", "BI:0", "MSV:0"}
+    # Legacy emits '<TYPE>:<INST>' with camelCase types; Spotter emits canonical
+    # UDMI '<TYPE>/<INST>' with hyphenated types, writable, and ancillary keys.
+    expected_points = (
+        ("AI:0", "AI/0", "analog-input", False),
+        ("AV:0", "AV/0", "analog-value", True),
+        ("BI:0", "BI/0", "binary-input", False),
+        ("MSV:0", "MSV/0", "multi-state-value", True),
+    )
+    expected_leg_keys = {leg_k for leg_k, _, _, _ in expected_points}
+    expected_spt_keys = {spt_k for _, spt_k, _, _ in expected_points}
     for dev_id in expected_dev_ids:
       leg_match = [e for e in legacy_clean if e.get("addr") == dev_id]
       spt_match = [e for e in spotter_clean if e.get("addr") == dev_id]
@@ -669,44 +704,57 @@ allow_anonymous true
       spt_refs = spt_match[0].get("refs", {})
 
       self.assertTrue(
-          expected_points.issubset(set(leg_refs.keys())),
+          expected_leg_keys.issubset(set(leg_refs.keys())),
           f"Legacy missing expected points on {dev_id}",
       )
       self.assertTrue(
-          expected_points.issubset(set(spt_refs.keys())),
+          expected_spt_keys.issubset(set(spt_refs.keys())),
           f"Spotter missing expected points on {dev_id}",
       )
 
-      # Verify point attributes parity (name, type, description, units, possible_values)
-      for pt_id in expected_points:
-        lp = leg_refs[pt_id]
-        sp = spt_refs[pt_id]
+      # Verify point attributes parity and canonical UDMI formatting
+      for leg_id, spt_id, std_type, expected_writable in expected_points:
+        lp = leg_refs[leg_id]
+        sp = spt_refs[spt_id]
         self.assertEqual(
             lp.get("name"),
             sp.get("name"),
-            f"Point {pt_id} name mismatch on {dev_id}",
+            f"Point {spt_id} name mismatch on {dev_id}",
         )
         self.assertEqual(
-            lp.get("type"),
             sp.get("type"),
-            f"Point {pt_id} type mismatch on {dev_id}",
+            std_type,
+            f"Point {spt_id} canonical type mismatch on {dev_id}",
+        )
+        self.assertEqual(
+            sp.get("writable"),
+            expected_writable,
+            f"Point {spt_id} writable mismatch on {dev_id}",
         )
         self.assertEqual(
             lp.get("description"),
             sp.get("description"),
-            f"Point {pt_id} description mismatch on {dev_id}",
+            f"Point {spt_id} description mismatch on {dev_id}",
         )
         if "units" in lp:
           self.assertEqual(
               lp.get("units"),
               sp.get("units"),
-              f"Point {pt_id} units mismatch on {dev_id}",
+              f"Point {spt_id} units mismatch on {dev_id}",
           )
         if "possible_values" in lp:
           self.assertEqual(
               lp.get("possible_values"),
               sp.get("possible_values"),
-              f"Point {pt_id} possible_values mismatch on {dev_id}",
+              f"Point {spt_id} possible_values mismatch on {dev_id}",
+          )
+        leg_pv = (lp.get("ancillary") or {}).get("present_value")
+        spt_pv = (sp.get("ancillary") or {}).get("present-value")
+        if leg_pv is not None:
+          self.assertEqual(
+              leg_pv,
+              spt_pv,
+              f"Point {spt_id} present-value mismatch on {dev_id}",
           )
 
     print(
