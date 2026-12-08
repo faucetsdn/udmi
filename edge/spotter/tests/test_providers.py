@@ -370,10 +370,10 @@ class TestPassiveFamilyProvider(unittest.TestCase):
     self.assertIn("and not src host 192.168.1.50", bpf)
 
   def test_build_bpf_filter_invalid(self):
-    """Verifies graceful fallback on invalid subnet string."""
+    """Verifies invalid subnet string raises ValueError."""
     provider = PassiveFamilyProvider(subnet_filter="invalid_subnet")
-    bpf = provider.build_bpf_filter(provider.subnet_filter)
-    self.assertIn("src net invalid_subnet", bpf)
+    with self.assertRaises(ValueError):
+      provider.build_bpf_filter(provider.subnet_filter)
 
   @patch("edge.spotter.src.providers.passive.scapy")
   def test_passive_scan_markers_and_lifecycle(self, mock_scapy):
