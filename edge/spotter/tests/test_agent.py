@@ -11,21 +11,26 @@ from unittest.mock import MagicMock, patch
 
 from edge.spotter.src.agent import build_endpoint_config
 from edge.spotter.src.agent import calculate_local_password
+from edge.spotter.src.agent import enable_non_null_serialization
 from edge.spotter.src.agent import load_config
 from edge.spotter.src.agent import merge_dicts
 from edge.spotter.src.agent import normalize_discovery_config
 from edge.spotter.src.agent import resolve_config_path
+from edge.spotter.src.agent import strip_none_fields
 from edge.spotter.src.agent import wait_for_broker_readiness
 from edge.spotter.src.manager.discovery import SpotterDiscoveryManager
 from edge.spotter.src.manager.system import SpotterSystemManager
 from udmi.schema import Config
+from udmi.schema import DataModel
 from udmi.schema import Depth
 from udmi.schema import DiscoveryConfig
 from udmi.schema import DiscoveryEvents
 from udmi.schema import FamilyDiscoveryConfig
 from udmi.schema import FamilyDiscoveryState
 from udmi.schema import Protocol
+from udmi.schema import State
 from udmi.schema import SystemConfig
+from udmi.schema import SystemState
 from udmi.schema import TraceDiscoveryConfig
 from udmi.schema.state_discovery_family import Phase as DiscoveryPhase
 
@@ -705,6 +710,67 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertEqual(f_state.status.level, 500)
     self.assertEqual(f_state.status.category, "discovery.error")
     self.assertIn("BACnet socket failure", f_state.status.message)
+
+  def test_non_null_serialization_omits_none_preserves_falsy(self):
+    """Verifies non-null JSON serialization drops None but keeps 0/False."""
+    cleaned = strip_none_fields({
+        "a": None,
+        "b": 0,
+        "c": False,
+        "d": "",
+        "nested": {"x": None, "y": []},
+        "items": [1, None, {"z": None, "k": 0}],
+    })
+    self.assertEqual(
+        cleaned,
+        {
+            "b": 0,
+            "c": False,
+            "d": "",
+            "nested": {"y": []},
+            "items": [1, {"k": 0}],
+        },
+    )
+
+    orig_to_json = DataModel.to_json
+    had_flag = hasattr(DataModel, "_spotter_non_null_patched")
+    orig_flag = getattr(DataModel, "_spotter_non_null_patched", False)
+    try:
+      enable_non_null_serialization()
+      state_payload = json.loads(
+          State(
+              timestamp="2026-01-01T00:00:00Z",
+              version="1.5.1",
+              system=SystemState(serial_no="NA"),
+          ).to_json()
+      )
+      self.assertEqual(
+          state_payload,
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "version": "1.5.1",
+              "system": {"serial_no": "NA"},
+          },
+      )
+      event_payload = json.loads(
+          DiscoveryEvents(
+              timestamp="2026-01-01T00:00:00Z",
+              event_no=0,
+          ).to_json()
+      )
+      self.assertEqual(
+          event_payload,
+          {
+              "timestamp": "2026-01-01T00:00:00Z",
+              "event_no": 0,
+          },
+      )
+    finally:
+      DataModel.to_json = orig_to_json
+      if had_flag:
+        setattr(DataModel, "_spotter_non_null_patched", orig_flag)
+      elif hasattr(DataModel, "_spotter_non_null_patched"):
+        delattr(DataModel, "_spotter_non_null_patched")
 
 
 if __name__ == "__main__":

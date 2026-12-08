@@ -23,6 +23,7 @@ from udmi.core.messaging.mqtt_messaging_client import TlsConfig
 from udmi.schema import (
     AuthProvider,
     Basic,
+    DataModel,
     EndpointConfiguration,
     Jwt,
     Protocol,
@@ -313,8 +314,42 @@ def wait_for_broker_readiness(
   return False
 
 
+def strip_none_fields(obj: Any) -> Any:
+  """Recursively removes None entries from dictionaries and lists."""
+  if isinstance(obj, dict):
+    return {
+        k: strip_none_fields(v)
+        for k, v in obj.items()
+        if v is not None
+    }
+  if isinstance(obj, list):
+    return [strip_none_fields(v) for v in obj if v is not None]
+  return obj
+
+
+def enable_non_null_serialization() -> None:
+  """Configures UDMI DataModel JSON serialization to omit null fields."""
+  if getattr(DataModel, "_spotter_non_null_patched", False):
+    return
+  orig_to_json = DataModel.to_json
+
+  def _non_null_to_json(self: DataModel, *args: Any, **kwargs: Any) -> str:
+    raw_json = orig_to_json(self, *args, **kwargs)
+    cleaned = strip_none_fields(json.loads(raw_json))
+    dump_kwargs = {
+        k: kwargs[k]
+        for k in ("indent", "separators", "ensure_ascii", "sort_keys")
+        if k in kwargs
+    }
+    return json.dumps(cleaned, **dump_kwargs)
+
+  DataModel.to_json = _non_null_to_json  # type: ignore[method-assign]
+  setattr(DataModel, "_spotter_non_null_patched", True)
+
+
 def main():
   """Main agent launcher."""
+  enable_non_null_serialization()
   parser = argparse.ArgumentParser(
       description="Start Spotter Unified Edge Node"
   )
