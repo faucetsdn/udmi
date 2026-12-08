@@ -127,6 +127,8 @@ class TestContainer(unittest.TestCase):
     ) as proc:
       deadline = time.time() + 10.0
       while time.time() < deadline:
+        if proc.poll() is not None:
+          break
         logs_res = subprocess.run(
             [self.engine, "logs", container_name],
             capture_output=True,

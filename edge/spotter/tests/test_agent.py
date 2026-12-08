@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from edge.spotter.src.agent import build_bacnet_provider
 from edge.spotter.src.agent import build_endpoint_config
 from edge.spotter.src.agent import calculate_local_password
 from edge.spotter.src.agent import enable_non_null_serialization
@@ -711,8 +712,23 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertEqual(f_state.status.category, "discovery.error")
     self.assertIn("BACnet socket failure", f_state.status.message)
 
+  def test_build_bacnet_provider_forwards_device_id(self):
+    """Verifies configured bacnet.device_id forwards to BacnetFamilyProvider."""
+    provider = build_bacnet_provider({
+        "bacnet": {"ip": "10.0.0.10", "port": 47809, "device_id": 291842}
+    })
+    self.assertEqual(provider.bacnet_ip, "10.0.0.10")
+    self.assertEqual(provider.bacnet_port, 47809)
+    self.assertEqual(provider.bacnet_device_id, 291842)
+
+    default_provider = build_bacnet_provider({"bacnet": {"device_id": 4194303}})
+    self.assertEqual(default_provider.bacnet_device_id, 4194300)
+
+    bool_provider = build_bacnet_provider({"bacnet": {"device_id": True}})
+    self.assertEqual(bool_provider.bacnet_device_id, 4194300)
+
   def test_non_null_serialization_omits_none_preserves_falsy(self):
-    """Verifies non-null JSON serialization drops None but keeps 0/False."""
+    """Omits None dict entries while preserving lists, 0, and False."""
     cleaned = strip_none_fields({
         "a": None,
         "b": 0,
@@ -728,7 +744,7 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
             "c": False,
             "d": "",
             "nested": {"y": []},
-            "items": [1, {"k": 0}],
+            "items": [1, None, {"k": 0}],
         },
     )
 

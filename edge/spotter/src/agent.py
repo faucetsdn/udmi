@@ -315,7 +315,7 @@ def wait_for_broker_readiness(
 
 
 def strip_none_fields(obj: Any) -> Any:
-  """Recursively removes None entries from dictionaries and lists."""
+  """Recursively removes None entries from dicts while preserving list items."""
   if isinstance(obj, dict):
     return {
         k: strip_none_fields(v)
@@ -323,8 +323,34 @@ def strip_none_fields(obj: Any) -> Any:
         if v is not None
     }
   if isinstance(obj, list):
-    return [strip_none_fields(v) for v in obj if v is not None]
+    return [strip_none_fields(v) for v in obj]
   return obj
+
+
+def build_bacnet_provider(config: Dict[str, Any]) -> BacnetFamilyProvider:
+  """Instantiates BacnetFamilyProvider from runtime bacnet configuration."""
+  bacnet_cfg = config.get("bacnet") or {}
+  kwargs: Dict[str, Any] = {
+      "bacnet_ip": bacnet_cfg.get("ip"),
+      "bacnet_port": bacnet_cfg.get("port"),
+  }
+  raw_device_id = bacnet_cfg.get("device_id")
+  if (
+      raw_device_id is not None
+      and not isinstance(raw_device_id, bool)
+      and str(raw_device_id).isdigit()
+  ):
+    dev_id = int(raw_device_id)
+    if 0 <= dev_id < 4194303:
+      kwargs["bacnet_device_id"] = dev_id
+    else:
+      LOGGER.warning(
+          "Ignoring out-of-range bacnet.device_id %r (expected 0..4194302)",
+          raw_device_id,
+      )
+  elif raw_device_id is not None:
+    LOGGER.warning("Ignoring invalid bacnet.device_id %r", raw_device_id)
+  return BacnetFamilyProvider(**kwargs)
 
 
 def enable_non_null_serialization() -> None:
@@ -399,11 +425,7 @@ def main():
   )
   LOGGER.setLevel(log_level)
 
-  LOGGER.info(
-      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
-  )
-
-  # Initialize device placeholder and register OS signal handlers early
+  # Register OS signal handlers before emitting the startup log line
   device = None
 
   def handle_signal(signum, frame):
@@ -415,6 +437,10 @@ def main():
 
   signal.signal(signal.SIGINT, handle_signal)
   signal.signal(signal.SIGTERM, handle_signal)
+
+  LOGGER.info(
+      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
+  )
 
   endpoint_config = build_endpoint_config(config)
   LOGGER.info("Endpoint Config: %s", endpoint_config)
@@ -499,13 +525,9 @@ def main():
   provider_factories: Dict[str, Any] = {}
 
   if bacnet_enabled:
-    bacnet_cfg = config.get("bacnet", {})
     localnet_manager.register_provider(
         "bacnet",
-        BacnetFamilyProvider(
-            bacnet_ip=bacnet_cfg.get("ip"),
-            bacnet_port=bacnet_cfg.get("port"),
-        ),
+        build_bacnet_provider(config),
     )
 
   if ether_enabled:

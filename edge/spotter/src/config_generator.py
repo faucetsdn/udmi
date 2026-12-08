@@ -160,16 +160,27 @@ def generate_spotter_config(  # pylint: disable=too-many-positional-arguments,to
       ) from err
 
     if isinstance(meta, dict):
-      auth_type = meta.get("cloud", {}).get("auth_type") or meta.get(
-          "auth_type"
-      )
+      cloud_meta = meta.get("cloud") or {}
+      auth_type = (
+          cloud_meta.get("auth_type")
+          if isinstance(cloud_meta, dict)
+          else None
+      ) or meta.get("auth_type")
       if auth_type:
         if "ES256" in auth_type:
           algorithm = "ES256"
         elif "RS256" in auth_type:
           algorithm = "RS256"
+      localnet_meta = meta.get("localnet") or {}
+      families_meta = (
+          localnet_meta.get("families")
+          if isinstance(localnet_meta, dict)
+          else {}
+      ) or {}
       bacnet_meta = (
-          meta.get("localnet", {}).get("families", {}).get("bacnet", {})
+          families_meta.get("bacnet")
+          if isinstance(families_meta, dict)
+          else {}
       )
       if isinstance(bacnet_meta, dict):
         if not bacnet_ip:

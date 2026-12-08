@@ -79,12 +79,15 @@ def normalize_legacy_event(event: Dict[str, Any]) -> Dict[str, Any]:
   if evt.get("event_no", 0) <= 0:
     return evt
 
-  # 1. Normalize families.ipv4.port (omitted by legacy discoverynode)
-  families = evt.get("families")
-  if isinstance(families, dict):
-    ipv4 = families.get("ipv4")
-    if isinstance(ipv4, dict) and ipv4.get("addr") and "port" not in ipv4:
-      ipv4["port"] = 47808
+  is_bacnet = evt.get("family") == "bacnet"
+
+  # 1. Normalize families.ipv4.port (omitted by legacy discoverynode on BACnet)
+  if is_bacnet:
+    families = evt.get("families")
+    if isinstance(families, dict):
+      ipv4 = families.get("ipv4")
+      if isinstance(ipv4, dict) and ipv4.get("addr") and "port" not in ipv4:
+        ipv4["port"] = 47808
 
   # 2. Normalize system.ancillary -> system.name/description and hyphenated keys
   system = evt.get("system")
@@ -111,9 +114,9 @@ def normalize_legacy_event(event: Dict[str, Any]) -> Dict[str, Any]:
       if not ancillary:
         system.pop("ancillary", None)
 
-  # 3. Normalize colon-delimited refs ("AI:0" -> "AI/0") and point metadata
+  # 3. Normalize colon-delimited BACnet refs ("AI:0" -> "AI/0") and metadata
   refs = evt.get("refs")
-  if isinstance(refs, dict):
+  if is_bacnet and isinstance(refs, dict):
     normalized_refs = {}
     for ref_key, ref_val in refs.items():
       norm_key = ref_key.replace(":", "/", 1) if ":" in ref_key else ref_key
@@ -171,6 +174,7 @@ def validate_spotter_spec_compliance(
         families = {}
       ipv4 = families.get("ipv4")
       mstp = families.get("mstp")
+      ethmac = families.get("ethmac")
       addr = evt.get("addr")
       if isinstance(ipv4, dict):
         if not isinstance(ipv4.get("port"), int) or isinstance(
@@ -179,10 +183,10 @@ def validate_spotter_spec_compliance(
           violations.append(
               f"Event #{idx} (addr={addr}) missing integer families.ipv4.port"
           )
-      elif not isinstance(mstp, dict) and not evt.get("network"):
+      elif not isinstance(mstp, dict) and not isinstance(ethmac, dict):
         violations.append(
-            f"Event #{idx} (addr={addr}) missing families.ipv4 or"
-            " families.mstp"
+            f"Event #{idx} (addr={addr}) missing families.ipv4,"
+            " families.mstp, or families.ethmac"
         )
 
       system = evt.get("system")
@@ -210,8 +214,13 @@ def validate_spotter_spec_compliance(
                 " (expected '<TYPE>/<INSTANCE>')"
             )
           if isinstance(ref_val, dict):
-            rtype = ref_val.get("type", "")
-            if rtype and rtype != rtype.lower():
+            rtype = ref_val.get("type")
+            if rtype is not None and (
+                not isinstance(rtype, str)
+                or not rtype
+                or rtype != rtype.lower()
+                or "_" in rtype
+            ):
               violations.append(
                   f"Event #{idx} ref '{ref_key}' has non-hyphenated type"
                   f" '{rtype}'"
@@ -377,6 +386,8 @@ def compare_events(
   for dev in sorted(matched_devices):
     leg_dev = json.loads(json.dumps(legacy_summary["devices"][dev]))
     spt_dev = json.loads(json.dumps(spotter_summary["devices"][dev]))
+    leg_dev.pop("event_no", None)
+    spt_dev.pop("event_no", None)
     if (
         isinstance(spt_dev.get("families"), dict)
         and "ethmac" in spt_dev["families"]
@@ -664,13 +675,17 @@ def main():
         verbose=args.verbose,
     )
   else:
-    success = run_live_parity(
-        config_file=args.config,
-        duration=args.duration,
-        spotter_image=args.spotter_image,
-        output_dir=args.output_dir,
-        verbose=args.verbose,
-    )
+    try:
+      success = run_live_parity(
+          config_file=args.config,
+          duration=args.duration,
+          spotter_image=args.spotter_image,
+          output_dir=args.output_dir,
+          verbose=args.verbose,
+      )
+    except RuntimeError as err:
+      print(f"ERROR: {err}", file=sys.stderr)
+      success = False
 
   sys.exit(0 if success else 1)
 

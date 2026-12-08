@@ -177,8 +177,9 @@ Spotter includes a comprehensive suite of unit and integration tests located in 
 To prove byte-for-byte discovery parity on an actual field testbed machine without manual diffing:
 
 ```bash
-# Automated live scan comparison (back-to-back sequential execution):
-./edge/spotter/bin/compare_field_parity --config /etc/udmi_discovery/config.json --duration 20
+# Automated live scan comparison (back-to-back sequential execution;
+# requires sudo/root if managing an active systemd discovery service):
+sudo ./edge/spotter/bin/compare_field_parity --config /etc/udmi_discovery/config.json --duration 20
 
 # Or offline diff of previously collected discovery event files:
 ./edge/spotter/bin/compare_field_parity --diff legacy_events.json spotter_events.json -v

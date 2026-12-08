@@ -154,6 +154,16 @@ class TestConfigGenerator(unittest.TestCase):
     )
     self.assertNotIn("device_id", config_wild["bacnet"])
 
+    # Null metadata sub-objects do not raise AttributeError
+    with open(metadata_file, "w", encoding="utf-8") as f:
+      json.dump({"cloud": None, "localnet": {"families": None}}, f)
+    config_nulls = generate_spotter_config(
+        site_path=self.site_path,
+        project_spec="//mqtt/localhost:18883",
+        device_id="DSN-1",
+    )
+    self.assertEqual(config_nulls["bacnet"], {})
+
     with open(metadata_file, "w", encoding="utf-8") as f:
       f.write("{corrupted_json")
     with self.assertRaises(ValueError):

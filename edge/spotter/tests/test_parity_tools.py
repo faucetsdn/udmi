@@ -193,10 +193,31 @@ class TestParityTooling(unittest.TestCase):
             "family": "bacnet",
             "addr": "100",
             "families": None,
-        }
+        },
+        {
+            "event_no": 2,
+            "family": "bacnet",
+            "addr": "101",
+            "network": "9288",
+            "refs": {
+                "AI/0": {"type": "analog_input", "writable": False},
+                "AV/1": {"type": 123, "writable": True},
+            },
+        },
+        {
+            "event_no": 3,
+            "family": "bacnet",
+            "addr": "102",
+            "network": "9288",
+            "families": {"ethmac": {"addr": "00:11:22:33:44:55"}},
+        },
     ])
-    joined = "\n".join(violations)
-    self.assertIn("missing families.ipv4 or families.mstp", joined)
+    self.assertEqual(len(violations), 5)
+    self.assertIn("explicit null fields", violations[0])
+    self.assertIn("Event #0 (addr=100) missing families.ipv4", violations[1])
+    self.assertIn("Event #1 (addr=101) missing families.ipv4", violations[2])
+    self.assertIn("non-hyphenated type 'analog_input'", violations[3])
+    self.assertIn("non-hyphenated type '123'", violations[4])
 
     norm = CFP.normalize_legacy_event({
         "event_no": 1,
@@ -221,6 +242,46 @@ class TestParityTooling(unittest.TestCase):
     self.assertEqual(
         norm["refs"]["AV/0"]["ancillary"]["present-value"],
         "--5",
+    )
+
+    non_bacnet = CFP.normalize_legacy_event({
+        "event_no": 1,
+        "family": "ether",
+        "addr": "10.0.0.5",
+        "families": {"ipv4": {"addr": "10.0.0.5"}},
+        "refs": {"foo:bar": {"type": "rawPoint"}},
+    })
+    self.assertNotIn("port", non_bacnet["families"]["ipv4"])
+    self.assertIn("foo:bar", non_bacnet["refs"])
+
+  def test_compare_events_ignores_discovery_order_event_no(self):
+    """Differing event_no values for same device do not fail comparison."""
+    legacy_events = [
+        {"event_no": 0, "family": "bacnet", "timestamp": "t0"},
+        {
+            "event_no": 1,
+            "family": "bacnet",
+            "addr": "200",
+            "families": {"ipv4": {"addr": "10.0.0.2", "port": 47808}},
+        },
+        {"event_no": -2, "family": "bacnet"},
+    ]
+    spotter_events = [
+        {"event_no": 0, "family": "bacnet", "timestamp": "t1"},
+        {
+            "event_no": 5,
+            "family": "bacnet",
+            "addr": "200",
+            "families": {"ipv4": {"addr": "10.0.0.2", "port": 47808}},
+        },
+        {"event_no": -2, "family": "bacnet"},
+    ]
+    self.assertTrue(
+        CFP.compare_events(
+            legacy_events,
+            spotter_events,
+            raw_spotter_events=spotter_events,
+        )
     )
 
 
