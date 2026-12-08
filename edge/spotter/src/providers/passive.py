@@ -27,6 +27,8 @@ from udmi.schema import (
 LOGGER = logging.getLogger(__name__)
 
 BACNET_DEFAULT_PORT = 47808
+BACNET_MIN_PORT = 0xBAC0
+BACNET_MAX_PORT = 0xBACF
 BACNET_DEVICE_OBJECT_TYPE = 8
 BACNET_INSTANCE_MASK = 0x3FFFFF
 MAX_BACNET_NETWORK = 65534
@@ -57,6 +59,15 @@ def _normalize_ethmac(raw_mac: Any) -> Optional[str]:
   return text.replace("-", ":").upper()
 
 
+def _is_bacnet_port(port: Any) -> bool:
+  """Returns True if port falls in standard BACnet/IP 0xBAC0-0xBACF range."""
+  return (
+      isinstance(port, int)
+      and not isinstance(port, bool)
+      and BACNET_MIN_PORT <= port <= BACNET_MAX_PORT
+  )
+
+
 def _parse_bacnet_device_instance(obj_id: int) -> Optional[int]:
   """Extracts valid BACnet Device instance (type=8, 0 <= inst < 0x3FFFFF)."""
   if ((obj_id >> 22) & 0x3FF) != BACNET_DEVICE_OBJECT_TYPE:
@@ -75,6 +86,7 @@ class DecodedBacnetPacket:
   snet: Optional[int] = None
   sadr: Optional[str] = None
   sadr_is_ethmac: bool = False
+  sadr_is_mstp: bool = False
   iam_router_networks: Tuple[int, ...] = ()
 
 
@@ -90,6 +102,7 @@ class PassiveScanRecord:
   snet: Optional[int] = None
   sadr: Optional[str] = None
   sadr_is_ethmac: bool = False
+  sadr_is_mstp: bool = False
 
 
 def decode_bacnet_bvll(
@@ -143,6 +156,7 @@ def decode_bacnet_bvll(
     snet: Optional[int] = None
     sadr: Optional[str] = None
     sadr_is_ethmac = False
+    sadr_is_mstp = False
     if control & 0x08:
       if pos + 3 > bvlc_end:
         return None
@@ -155,9 +169,20 @@ def decode_bacnet_bvll(
         snet = raw_snet
       if slen == 1:
         sadr = str(sadr_bytes[0])
+        sadr_is_mstp = True
       elif slen == 6:
-        sadr = ":".join(f"{b:02X}" for b in sadr_bytes)
-        sadr_is_ethmac = True
+        candidate_ip = ipaddress.IPv4Address(sadr_bytes[0:4])
+        candidate_port = int.from_bytes(sadr_bytes[4:6], byteorder="big")
+        if (
+            BACNET_MIN_PORT <= candidate_port <= BACNET_MAX_PORT
+            and not candidate_ip.is_unspecified
+            and not candidate_ip.is_multicast
+        ):
+          orig_ip = str(candidate_ip)
+          orig_port = candidate_port
+        else:
+          sadr = ":".join(f"{b:02X}" for b in sadr_bytes)
+          sadr_is_ethmac = True
       elif slen > 1:
         sadr = sadr_bytes.hex().lower()
       pos += 3 + slen
@@ -182,6 +207,7 @@ def decode_bacnet_bvll(
               snet=snet,
               sadr=sadr,
               sadr_is_ethmac=sadr_is_ethmac,
+              sadr_is_mstp=sadr_is_mstp,
               iam_router_networks=tuple(dnets),
           )
         if snet is not None:
@@ -191,6 +217,7 @@ def decode_bacnet_bvll(
               snet=snet,
               sadr=sadr,
               sadr_is_ethmac=sadr_is_ethmac,
+              sadr_is_mstp=sadr_is_mstp,
           )
       else:
         # Unconfirmed-Request (0x10) I-Am (0x00) ObjectIdentifier tag (0xc4)
@@ -208,6 +235,7 @@ def decode_bacnet_bvll(
                 snet=snet,
                 sadr=sadr,
                 sadr_is_ethmac=sadr_is_ethmac,
+                sadr_is_mstp=sadr_is_mstp,
             )
         if snet is not None:
           return DecodedBacnetPacket(
@@ -216,6 +244,7 @@ def decode_bacnet_bvll(
               snet=snet,
               sadr=sadr,
               sadr_is_ethmac=sadr_is_ethmac,
+              sadr_is_mstp=sadr_is_mstp,
           )
   else:
     # Fallback scan for simplified BVLC I-Am payloads without NPDU v1 header
@@ -260,6 +289,7 @@ class PassiveFamilyProvider(FamilyProvider):
     self._rdns_cache: Dict[str, Optional[str]] = {}
     self._lock = threading.Lock()
     self._records_lock = threading.Lock()
+    self._flush_lock = threading.Lock()
 
     self._cancelled = threading.Event()
     self._sniffer_started = threading.Event()
@@ -268,6 +298,7 @@ class PassiveFamilyProvider(FamilyProvider):
     self._publisher_thread: Optional[threading.Thread] = None
     self._event_count = 0
     self._scan_token = 0
+    self._scan_event_counts: Dict[int, int] = {0: 0}
     self._scan_finished = False
     self._event_lock = threading.Lock()
 
@@ -307,12 +338,18 @@ class PassiveFamilyProvider(FamilyProvider):
       return None
     return None
 
-  def _resolve_host_cached(self, ip: str) -> Optional[str]:
+  def _resolve_host_cached(
+      self, ip: str, *, allow_lookup: bool = True
+  ) -> Optional[str]:
     """Resolves hostname with a per-scan cache outside packet intake."""
-    if ip in self._rdns_cache:
-      return self._rdns_cache[ip]
+    with self._records_lock:
+      if ip in self._rdns_cache:
+        return self._rdns_cache[ip]
+    if not allow_lookup:
+      return None
     host = self._get_host(ip)
-    self._rdns_cache[ip] = host
+    with self._records_lock:
+      self._rdns_cache[ip] = host
     return host
 
   def build_bpf_filter(self, subnet_filter: Optional[str] = None) -> str:
@@ -387,11 +424,13 @@ class PassiveFamilyProvider(FamilyProvider):
       scan_token = self._scan_token
       self._scan_finished = False
       self._event_count = 0
+      self._scan_event_counts[scan_token] = 0
 
     self.packets_seen = 0
     self.ip_packets_seen = 0
     self.bacnet_packets_seen = 0
-    self._packet_count_start = None
+    with self._lock:
+      self._packet_count_start = None
 
     LOGGER.info(
         "Starting Passive discovery scan (iface: %s, dur: %s, gen: %s,"
@@ -416,6 +455,8 @@ class PassiveFamilyProvider(FamilyProvider):
           ),
       )
       start_emitted = True
+      if cancel_event.is_set():
+        return
 
       queue_thread = threading.Thread(
           target=self._queue_worker,
@@ -432,6 +473,8 @@ class PassiveFamilyProvider(FamilyProvider):
           daemon=True,
       )
       with self._lock:
+        if cancel_event.is_set():
+          return
         self._queue_thread = queue_thread
         self._publisher_thread = publisher_thread
       queue_thread.start()
@@ -445,6 +488,8 @@ class PassiveFamilyProvider(FamilyProvider):
           filter=bpf_filter,
       )
       with self._lock:
+        if cancel_event.is_set():
+          return
         self._sniffer = sniffer
       sniffer.start()
 
@@ -461,7 +506,9 @@ class PassiveFamilyProvider(FamilyProvider):
             + (f": {sniffer_err}" if sniffer_err else "")
         )
 
-      self._packet_count_start = self._get_packet_counter_total()
+      packet_count_start = self._get_packet_counter_total()
+      with self._lock:
+        self._packet_count_start = packet_count_start
 
       if scan_duration_sec and float(scan_duration_sec) > 0:
         cancel_event.wait(timeout=float(scan_duration_sec))
@@ -477,13 +524,34 @@ class PassiveFamilyProvider(FamilyProvider):
         queue_thread.join(timeout=1.0)
       if publisher_thread and publisher_thread.is_alive():
         publisher_thread.join(timeout=1.0)
-      self._flush_pending_records(
-          generation, publish_func, scan_token=scan_token
-      )
+      try:
+        self._flush_pending_records(
+            generation,
+            publish_func,
+            scan_token=scan_token,
+            allow_rdns=False,
+        )
+      except Exception as flush_err:  # pylint: disable=broad-exception-caught
+        LOGGER.warning("Failed final passive flush: %s", flush_err)
       with self._event_lock:
         if self._scan_token == scan_token:
           self._scan_finished = True
-        end_event_no = -(self._event_count + 1)
+        end_event_no = -(self._scan_event_counts.pop(scan_token, 0) + 1)
+      with self._lock:
+        packet_count_start = self._packet_count_start
+        self._packet_count_start = None
+      if self.interface and packet_count_start is not None:
+        packet_count_end = self._get_packet_counter_total()
+        if packet_count_end is not None:
+          with self._records_lock:
+            devices_seen = len(self._addresses_seen)
+          LOGGER.info(
+              "Passive scan stats: packets seen by scapy=%d,"
+              " interface delta=%d, devices seen=%d",
+              self.packets_seen,
+              packet_count_end - packet_count_start,
+              devices_seen,
+          )
       if start_emitted:
         try:
           publish_func(
@@ -517,8 +585,6 @@ class PassiveFamilyProvider(FamilyProvider):
       except Exception as err:  # pylint: disable=broad-exception-caught
         LOGGER.debug("Error stopping Scapy sniffer: %s", err)
 
-    packet_count_end = self._get_packet_counter_total()
-
     cur = threading.current_thread()
     if queue_thread and queue_thread is not cur and queue_thread.is_alive():
       queue_thread.join(timeout=1.0)
@@ -528,19 +594,6 @@ class PassiveFamilyProvider(FamilyProvider):
         and publisher_thread.is_alive()
     ):
       publisher_thread.join(timeout=1.0)
-
-    if (
-        self.interface
-        and packet_count_end is not None
-        and self._packet_count_start is not None
-    ):
-      LOGGER.info(
-          "Passive scan stats: packets seen by scapy=%d, interface delta=%d,"
-          " devices seen=%d",
-          self.packets_seen,
-          packet_count_end - self._packet_count_start,
-          len(self._addresses_seen),
-      )
 
   @staticmethod
   def _parse_passive_sec(passive_sec: Any) -> float:
@@ -570,18 +623,24 @@ class PassiveFamilyProvider(FamilyProvider):
     snet: Optional[int] = None
     sadr: Optional[str] = None
     sadr_is_ethmac = False
+    sadr_is_mstp = False
 
     if scapy.layers.inet.UDP in packet:
       udp_layer = packet[scapy.layers.inet.UDP]
       sport = getattr(udp_layer, "sport", None)
       dport = getattr(udp_layer, "dport", None)
-      if BACNET_DEFAULT_PORT in (sport, dport):
+      if _is_bacnet_port(sport) or _is_bacnet_port(dport):
         self.bacnet_packets_seen += 1
+        outer_port = (
+            sport
+            if _is_bacnet_port(sport)
+            else (dport if _is_bacnet_port(dport) else BACNET_DEFAULT_PORT)
+        )
         raw_payload = bytes(udp_layer.payload)
         decoded = decode_bacnet_bvll(
             raw_payload,
             outer_ip=effective_ip,
-            outer_port=int(sport or BACNET_DEFAULT_PORT),
+            outer_port=int(outer_port),
         )
         if decoded is not None:
           if decoded.orig_ip:
@@ -596,10 +655,11 @@ class PassiveFamilyProvider(FamilyProvider):
               self.discovered_routed_networks.add(decoded.snet)
           if decoded.device_id is not None:
             bacnet_id = decoded.device_id
-            bacnet_port = int(decoded.orig_port or sport or BACNET_DEFAULT_PORT)
+            bacnet_port = int(decoded.orig_port or outer_port)
             snet = decoded.snet
             sadr = decoded.sadr
             sadr_is_ethmac = decoded.sadr_is_ethmac
+            sadr_is_mstp = decoded.sadr_is_mstp
             LOGGER.debug(
                 "Passively observed BACnet I-Am device %d at %s:%d"
                 " (snet=%s, sadr=%s)",
@@ -633,7 +693,12 @@ class PassiveFamilyProvider(FamilyProvider):
         return
 
       mac: Optional[str] = None
-      if effective_ip == str(src_ip) and scapy.layers.inet.Ether in packet:
+      routed_non_ethmac = snet is not None and not sadr_is_ethmac
+      if (
+          not routed_non_ethmac
+          and effective_ip == str(src_ip)
+          and scapy.layers.inet.Ether in packet
+      ):
         raw_mac = getattr(packet[scapy.layers.inet.Ether], "src", None)
         mac = _normalize_ethmac(raw_mac)
 
@@ -645,6 +710,7 @@ class PassiveFamilyProvider(FamilyProvider):
           snet=snet,
           sadr=sadr,
           sadr_is_ethmac=sadr_is_ethmac,
+          sadr_is_mstp=sadr_is_mstp,
       )
       self._addresses_seen.add(effective_ip)
       self._records_seen.add(record_key)
@@ -681,48 +747,68 @@ class PassiveFamilyProvider(FamilyProvider):
       publish_func: Callable[[str, DiscoveryEvents], None],
       *,
       scan_token: Optional[int] = None,
+      allow_rdns: bool = True,
+      cancel_event: Optional[threading.Event] = None,
   ) -> None:
     """Publishes any newly collected passive scan records."""
-    with self._records_lock:
-      new_records = sorted(
-          self._device_records - self._records_published,
-          key=lambda r: (r.addr, r.snet or 0, r.sadr or "", r.bacnet_id or 0),
-      )
-      last_pub_snapshot = {
-          (r.addr, r.snet, r.sadr, r.bacnet_id): self._last_published_at.get(
-              (r.addr, r.snet, r.sadr, r.bacnet_id)
-          )
-          for r in new_records
-      }
-    for record in new_records:
-      families_map: Dict[str, FamilyDiscovery] = {}
-      if record.sadr and record.sadr_is_ethmac:
-        families_map["ethmac"] = FamilyDiscovery(addr=record.sadr)
-      elif record.mac:
-        normalized_mac = _normalize_ethmac(record.mac)
-        if normalized_mac:
-          families_map["ethmac"] = FamilyDiscovery(addr=normalized_mac)
-      hostname = (
-          record.hostname
-          if record.hostname is not None
-          else self._resolve_host_cached(record.addr)
-      )
-      if hostname:
-        families_map["host"] = FamilyDiscovery(addr=hostname)
-      if record.bacnet_id is not None:
-        families_map["bacnet"] = FamilyDiscovery(
-            addr=str(record.bacnet_id), port=record.bacnet_port
+    with self._flush_lock:
+      with self._records_lock:
+        new_records = sorted(
+            self._device_records - self._records_published,
+            key=lambda r: (r.addr, r.snet or 0, r.sadr or "", r.bacnet_id or 0),
         )
-      if record.sadr and not record.sadr_is_ethmac:
-        families_map["mstp"] = FamilyDiscovery(addr=record.sadr)
-
-      with self._event_lock:
-        if self._scan_finished or (
-            scan_token is not None and scan_token != self._scan_token
-        ):
+        last_pub_snapshot = {
+            (r.addr, r.snet, r.sadr, r.bacnet_id): self._last_published_at.get(
+                (r.addr, r.snet, r.sadr, r.bacnet_id)
+            )
+            for r in new_records
+        }
+      for record in new_records:
+        if cancel_event is not None and cancel_event.is_set() and allow_rdns:
           return
-        self._event_count += 1
-        event_no = self._event_count
+        with self._event_lock:
+          if self._scan_finished or (
+              scan_token is not None and scan_token != self._scan_token
+          ):
+            return
+
+        families_map: Dict[str, FamilyDiscovery] = {}
+        if record.sadr and record.sadr_is_ethmac:
+          families_map["ethmac"] = FamilyDiscovery(addr=record.sadr)
+        elif record.mac:
+          normalized_mac = _normalize_ethmac(record.mac)
+          if normalized_mac:
+            families_map["ethmac"] = FamilyDiscovery(addr=normalized_mac)
+        routed_non_ethmac = (
+            record.snet is not None and not record.sadr_is_ethmac
+        )
+        if record.hostname is not None:
+          hostname: Optional[str] = record.hostname
+        elif routed_non_ethmac:
+          hostname = None
+        else:
+          hostname = self._resolve_host_cached(
+              record.addr, allow_lookup=allow_rdns
+          )
+        if hostname:
+          families_map["host"] = FamilyDiscovery(addr=hostname)
+        if record.bacnet_id is not None:
+          families_map["bacnet"] = FamilyDiscovery(
+              addr=str(record.bacnet_id), port=record.bacnet_port
+          )
+        if record.sadr and record.sadr_is_mstp:
+          families_map["mstp"] = FamilyDiscovery(addr=record.sadr)
+
+        with self._event_lock:
+          if self._scan_finished or (
+              scan_token is not None and scan_token != self._scan_token
+          ):
+            return
+          active_token = (
+              scan_token if scan_token is not None else self._scan_token
+          )
+          event_no = self._scan_event_counts.get(active_token, 0) + 1
+
         event = DiscoveryEvents(
             generation=generation,
             family="ipv4",
@@ -731,19 +817,32 @@ class PassiveFamilyProvider(FamilyProvider):
             families=families_map if families_map else None,
             event_no=event_no,
         )
-        publish_func(record.addr, event)
+        try:
+          publish_func(record.addr, event)
+        except Exception as pub_err:  # pylint: disable=broad-exception-caught
+          LOGGER.warning(
+              "Failed publishing passive event for %s: %s",
+              record.addr,
+              pub_err,
+          )
+          continue
 
-      with self._records_lock:
-        key: RecordKey = (
-            record.addr,
-            record.snet,
-            record.sadr,
-            record.bacnet_id,
-        )
-        if self._last_published_at.get(key) == last_pub_snapshot.get(key):
-          self._records_published.add(record)
-        if key not in self._last_published_at:
-          self._last_published_at[key] = time.monotonic()
+        with self._event_lock:
+          self._scan_event_counts[active_token] = event_no
+          if active_token == self._scan_token:
+            self._event_count = event_no
+
+        with self._records_lock:
+          key: RecordKey = (
+              record.addr,
+              record.snet,
+              record.sadr,
+              record.bacnet_id,
+          )
+          if self._last_published_at.get(key) == last_pub_snapshot.get(key):
+            self._records_published.add(record)
+          if key not in self._last_published_at:
+            self._last_published_at[key] = time.monotonic()
 
   def _publisher_worker(
       self,
@@ -756,9 +855,15 @@ class PassiveFamilyProvider(FamilyProvider):
     """Periodically publishes newly collected passive scan records."""
     active_cancel = cancel_event or self._cancelled
     while not active_cancel.is_set():
-      self._flush_pending_records(
-          generation, publish_func, scan_token=scan_token
-      )
+      try:
+        self._flush_pending_records(
+            generation,
+            publish_func,
+            scan_token=scan_token,
+            cancel_event=active_cancel,
+        )
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        LOGGER.warning("Error in passive publisher worker: %s", err)
       active_cancel.wait(timeout=self.publish_interval_sec)
 
   def enumerate_refs(self, addr: str) -> Dict[str, RefDiscovery]:

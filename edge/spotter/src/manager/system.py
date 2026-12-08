@@ -11,6 +11,7 @@ from typing import Optional
 from udmi.constants import UDMI_VERSION
 from udmi.core.managers import SystemManager
 from udmi.schema import (
+    BlobBlobsetState,
     BlobsetState,
     Entry,
     Metrics,
@@ -20,6 +21,7 @@ from udmi.schema import (
     SystemEvents,
     SystemState,
 )
+from udmi.schema.common import Phase
 
 try:
   import psutil
@@ -156,6 +158,29 @@ class SpotterSystemManager(SystemManager):
         message=message,
         level=level,
         timestamp=_format_rfc3339(datetime.now(timezone.utc)),
+    )
+
+  def _update_blob_state(
+      self,
+      key: str,
+      phase: Phase,
+      generation: str,
+      error_message: Optional[str] = None,
+  ) -> None:
+    """Updates blob state with schema-valid Entry category and timestamp."""
+    status_entry = None
+    if error_message:
+      status_entry = Entry(
+          category="blobset.blob.apply",
+          message=error_message,
+          level=500,
+          timestamp=_format_rfc3339(datetime.now(timezone.utc)),
+      )
+
+    self._blob_states[key] = BlobBlobsetState(
+        phase=phase,
+        status=status_entry,
+        generation=generation,
     )
 
   def publish_metrics(self) -> None:

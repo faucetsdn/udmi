@@ -16,6 +16,7 @@ from edge.spotter.src.providers.passive import (
     extract_bacnet_iam,
 )
 from udmi.schema import FamilyDiscoveryConfig, State
+from udmi.schema.common import Phase
 
 
 class _FakeLayer:
@@ -105,6 +106,7 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertEqual(dec_mstp.snet, 6100)
     self.assertEqual(dec_mstp.sadr, "12")
     self.assertFalse(dec_mstp.sadr_is_ethmac)
+    self.assertTrue(dec_mstp.sadr_is_mstp)
     self.assertEqual(dec_mstp.device_id, 500001)
 
     # Routed 6-byte Ethernet MAC SADR classifies as ethmac
@@ -115,7 +117,33 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertEqual(dec_eth.snet, 7000)
     self.assertEqual(dec_eth.sadr, "AA:BB:CC:DD:EE:FF")
     self.assertTrue(dec_eth.sadr_is_ethmac)
+    self.assertFalse(dec_eth.sadr_is_mstp)
     self.assertEqual(dec_eth.device_id, 500002)
+
+    # Routed 6-byte B/IP SADR (IPv4 + 0xBAC0..0xBACF port) extracts endpoint
+    bip_sadr = socket.inet_aton("10.20.30.42") + (47809).to_bytes(2, "big")
+    raw_bip = _build_bvlc_forwarded_npdu_routed_iam(
+        "192.168.1.254", 47808, 7001, bip_sadr, 500003
+    )
+    dec_bip = decode_bacnet_bvll(raw_bip, outer_ip="192.168.1.254")
+    self.assertEqual(dec_bip.orig_ip, "10.20.30.42")
+    self.assertEqual(dec_bip.orig_port, 47809)
+    self.assertEqual(dec_bip.snet, 7001)
+    self.assertIsNone(dec_bip.sadr)
+    self.assertFalse(dec_bip.sadr_is_ethmac)
+    self.assertFalse(dec_bip.sadr_is_mstp)
+    self.assertEqual(dec_bip.device_id, 500003)
+
+    # Multi-byte non-Ethernet SADR (e.g. 2-byte ARCNET/LonTalk) is not MS/TP
+    raw_arc = _build_bvlc_forwarded_npdu_routed_iam(
+        "10.20.30.43", 47808, 7002, b"\x12\x34", 500004
+    )
+    dec_arc = decode_bacnet_bvll(raw_arc)
+    self.assertEqual(dec_arc.snet, 7002)
+    self.assertEqual(dec_arc.sadr, "1234")
+    self.assertFalse(dec_arc.sadr_is_ethmac)
+    self.assertFalse(dec_arc.sadr_is_mstp)
+    self.assertEqual(dec_arc.device_id, 500004)
 
     # I-Am-Router-To-Network
     raw_rtr = _build_bvlc_iam_router_to_network([6100, 9288, 6100, 0, 65535])
@@ -234,7 +262,19 @@ class TestPassiveCompliance(unittest.TestCase):
             ),
         ),
     })
-    # 5. I-Am-Router-To-Network updates discovered_routed_networks
+    # 5. Direct BACnet/IP on alternate standard port 47809 (0xBAC1) + 2B SADR
+    pkt_alt_port = _FakePacket({
+        ether_cls: _FakeLayer(src="00:11:22:aa:bb:cc"),
+        ip_cls: _FakeLayer(src="192.168.1.20"),
+        udp_cls: _FakeLayer(
+            sport=47809,
+            dport=47809,
+            payload=_build_bvlc_forwarded_npdu_routed_iam(
+                "192.168.1.20", 47809, 8000, b"\x12\x34", 3001
+            ),
+        ),
+    })
+    # 6. I-Am-Router-To-Network updates discovered_routed_networks
     pkt_router = _FakePacket({
         ether_cls: _FakeLayer(src="00:11:22:aa:bb:cc"),
         ip_cls: _FakeLayer(src="192.168.1.10"),
@@ -252,6 +292,7 @@ class TestPassiveCompliance(unittest.TestCase):
         pkt_mstp_1,
         pkt_mstp_2,
         pkt_eth_routed,
+        pkt_alt_port,
         pkt_router,
     ):
       provider._process_packet(pkt, holdoff_sec=0.0)
@@ -261,9 +302,20 @@ class TestPassiveCompliance(unittest.TestCase):
         "2026-12-08T00:00:00Z", lambda k, ev: published.append((k, ev))
     )
 
-    self.assertEqual(len(published), 4)
-    self.assertEqual([ev.event_no for _, ev in published], [1, 2, 3, 4])
-    self.assertEqual(provider.discovered_routed_networks, {6100, 7000, 9288})
+    self.assertEqual(len(published), 5)
+    self.assertEqual([ev.event_no for _, ev in published], [1, 2, 3, 4, 5])
+    self.assertEqual(
+        provider.discovered_routed_networks, {6100, 7000, 8000, 9288}
+    )
+
+    # Plain router IP retains its own ethmac + rDNS host
+    router_ev = [
+        ev
+        for k, ev in published
+        if k == "192.168.1.10" and "mstp" not in ev.families
+    ][0]
+    self.assertEqual(router_ev.families["ethmac"].addr, "00:11:22:AA:BB:CC")
+    self.assertEqual(router_ev.families["host"].addr, "host-192-168-1-10.local")
 
     # Forwarded 6-byte ethmac record
     eth_ev = [ev for k, ev in published if k == "10.20.30.40"][0]
@@ -273,7 +325,16 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertEqual(eth_ev.families["bacnet"].port, 47809)
     self.assertNotIn("host", eth_ev.families)
 
-    # Same router IP emitted plain host + both distinct MS/TP devices
+    # Alternate BACnet/IP port 47809 with 2-byte SADR omits mstp/ethmac/host
+    alt_ev = [ev for k, ev in published if k == "192.168.1.20"][0]
+    self.assertEqual(alt_ev.network, "8000")
+    self.assertEqual(alt_ev.families["bacnet"].addr, "3001")
+    self.assertEqual(alt_ev.families["bacnet"].port, 47809)
+    self.assertNotIn("mstp", alt_ev.families)
+    self.assertNotIn("ethmac", alt_ev.families)
+    self.assertNotIn("host", alt_ev.families)
+
+    # Routed MS/TP sub-devices omit router L2 ethmac and router rDNS host
     mstp_evs = [
         ev
         for k, ev in published
@@ -288,10 +349,8 @@ class TestPassiveCompliance(unittest.TestCase):
     )
     for ev in mstp_evs:
       self.assertEqual(ev.network, "6100")
-      self.assertEqual(ev.families["ethmac"].addr, "00:11:22:AA:BB:CC")
-      self.assertEqual(
-          ev.families["host"].addr, "host-192-168-1-10.local"
-      )
+      self.assertNotIn("ethmac", ev.families)
+      self.assertNotIn("host", ev.families)
       self.assertNotIn("ether", ev.families)
 
   @patch("edge.spotter.src.providers.passive.socket.gethostbyaddr")
@@ -343,9 +402,9 @@ class TestPassiveCompliance(unittest.TestCase):
 
     rdns_calls = 0
 
-    def slow_rdns_with_overlapping_packet(ip):
+    def slow_rdns_with_overlapping_packet(ip, **_kwargs):
       nonlocal rdns_calls
-      del ip
+      del ip, _kwargs
       rdns_calls += 1
       if rdns_calls == 1:
         with patch(
@@ -519,6 +578,229 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertEqual(mgr.system_state.status.category, "system.config.apply")
     self.assertEqual(mgr.system_state.status.level, 500)
     self.assertTrue(mgr.system_state.status.timestamp.endswith("Z"))
+
+    mgr._update_blob_state(
+        "firmware", Phase.final, "gen-1", "checksum mismatch"
+    )
+    blob_state = mgr._blob_states["firmware"]
+    self.assertEqual(blob_state.status.category, "blobset.blob.apply")
+    self.assertEqual(blob_state.status.level, 500)
+    self.assertEqual(blob_state.status.message, "checksum mismatch")
+    self.assertTrue(blob_state.status.timestamp.endswith("Z"))
+    mgr._update_blob_state("firmware", Phase.final, "gen-2")
+    self.assertIsNone(mgr._blob_states["firmware"].status)
+
+  @patch("edge.spotter.src.providers.passive.socket.gethostbyaddr")
+  def test_flush_serialization_and_rdns_skipped_on_shutdown(
+      self, mock_gethost
+  ):
+    """Serializes concurrent flushes and skips uncached rDNS on shutdown."""
+    provider = PassiveFamilyProvider(interface="eth0")
+    with provider._records_lock:
+      provider._device_records.add(
+          PassiveScanRecord(addr="10.0.0.50", mac="00:11:22:33:44:55")
+      )
+
+    # allow_rdns=False skips uncached socket.gethostbyaddr()
+    published_no_rdns = []
+    provider._flush_pending_records(
+        "2026-12-08T00:00:00Z",
+        lambda k, ev: published_no_rdns.append((k, ev)),
+        allow_rdns=False,
+    )
+    mock_gethost.assert_not_called()
+    self.assertEqual(len(published_no_rdns), 1)
+    self.assertNotIn("host", published_no_rdns[0][1].families)
+
+    # Concurrent flush waits on _flush_lock so slow rDNS cannot emit duplicates
+    with provider._records_lock:
+      provider._device_records.clear()
+      provider._records_published.clear()
+      provider._rdns_cache.clear()
+      provider._device_records.add(
+          PassiveScanRecord(addr="10.0.0.51", mac="00:11:22:33:44:56")
+      )
+
+    in_rdns = threading.Event()
+    release_rdns = threading.Event()
+
+    def blocking_rdns(ip):
+      in_rdns.set()
+      release_rdns.wait(timeout=2.0)
+      return ("host-51.local", [], [ip])
+
+    mock_gethost.side_effect = blocking_rdns
+    published = []
+    t1 = threading.Thread(
+        target=provider._flush_pending_records,
+        args=("2026-12-08T00:00:00Z", lambda k, ev: published.append((k, ev))),
+    )
+    t1.start()
+    self.assertTrue(in_rdns.wait(timeout=2.0))
+
+    second_done = threading.Event()
+
+    def run_second():
+      provider._flush_pending_records(
+          "2026-12-08T00:00:00Z",
+          lambda k, ev: published.append((k, ev)),
+          allow_rdns=False,
+      )
+      second_done.set()
+
+    t2 = threading.Thread(target=run_second)
+    t2.start()
+    release_rdns.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    self.assertTrue(second_done.is_set())
+    self.assertEqual(len(published), 1)
+    self.assertEqual(published[0][1].families["host"].addr, "host-51.local")
+
+  @patch("edge.spotter.src.providers.passive.LOGGER.info")
+  @patch("edge.spotter.src.providers.passive.scapy")
+  def test_publish_error_preserves_event_count_and_completes_finally(
+      self, mock_scapy, mock_log_info
+  ):
+    """Publish errors never advance event_count or skip -N / stats cleanup."""
+    provider = PassiveFamilyProvider(
+        interface="eth0", publish_interval_sec=60.0
+    )
+    rec_a = PassiveScanRecord(addr="10.0.0.1", mac="00:11:22:33:44:01")
+    rec_b = PassiveScanRecord(addr="10.0.0.2", mac="00:11:22:33:44:02")
+    with provider._records_lock:
+      provider._device_records.update({rec_a, rec_b})
+      provider._rdns_cache.update({"10.0.0.1": None, "10.0.0.2": None})
+
+    published = []
+
+    def flaky_publish(key, ev):
+      if key == "10.0.0.1":
+        raise RuntimeError("transient broker failure")
+      published.append((key, ev))
+
+    provider._flush_pending_records("2026-12-08T00:00:00Z", flaky_publish)
+    self.assertEqual(
+        [(k, ev.event_no) for k, ev in published], [("10.0.0.2", 1)]
+    )
+    self.assertEqual(provider._event_count, 1)
+    self.assertNotIn(rec_a, provider._records_published)
+    self.assertIn(rec_b, provider._records_published)
+
+    # Full start_scan with finally flush error still emits -1 and logs once
+    sniffer_ready = threading.Event()
+    sniffer = MagicMock()
+    sniffer.start.side_effect = lambda: (
+        mock_scapy.sendrecv.AsyncSniffer.call_args.kwargs[
+            "started_callback"
+        ](),
+        sniffer_ready.set(),
+    )
+    mock_scapy.sendrecv.AsyncSniffer.return_value = sniffer
+
+    scan_events = []
+
+    def scan_pub(key, ev):
+      scan_events.append((key, ev.event_no))
+
+    with (
+        patch.object(
+            provider,
+            "_get_packet_counter_total",
+            side_effect=[100, 125],
+        ),
+        patch.object(
+            provider,
+            "_flush_pending_records",
+            side_effect=RuntimeError("boom in flush"),
+        ),
+    ):
+      t = threading.Thread(
+          target=provider.start_scan,
+          args=(
+              FamilyDiscoveryConfig(
+                  generation="2026-12-08T00:00:00Z", scan_duration_sec=30
+              ),
+              scan_pub,
+          ),
+      )
+      t.start()
+      self.assertTrue(sniffer_ready.wait(timeout=2.0))
+      provider.stop_scan()
+      t.join(timeout=3.0)
+
+    self.assertEqual(scan_events, [("self", 0), ("self", -1)])
+    self.assertTrue(provider._scan_finished)
+    self.assertFalse(provider._cancelled.is_set())
+    stats_logs = [
+        call
+        for call in mock_log_info.call_args_list
+        if call.args and "Passive scan stats:" in str(call.args[0])
+    ]
+    self.assertEqual(len(stats_logs), 1)
+
+  @patch("edge.spotter.src.providers.passive.scapy")
+  def test_early_cancel_during_start_marker_skips_sniffer(self, mock_scapy):
+    """stop_scan during event_no=0 avoids spawning threads or AsyncSniffer."""
+    provider = PassiveFamilyProvider(interface="eth0")
+    published = []
+
+    def cancel_on_start(key, ev):
+      published.append((key, ev.event_no))
+      if ev.event_no == 0:
+        provider.stop_scan()
+
+    provider.start_scan(
+        FamilyDiscoveryConfig(
+            generation="2026-12-08T00:00:00Z", scan_duration_sec=30
+        ),
+        cancel_on_start,
+    )
+    mock_scapy.sendrecv.AsyncSniffer.assert_not_called()
+    self.assertEqual(published, [("self", 0), ("self", -1)])
+
+  @patch("edge.spotter.src.providers.passive.scapy")
+  def test_overlapping_scan_token_isolates_end_marker(self, mock_scapy):
+    """Newer scan resetting _event_count does not corrupt older scan -N."""
+    provider = PassiveFamilyProvider(
+        interface="eth0", publish_interval_sec=60.0
+    )
+    sniffer_ready = threading.Event()
+    sniffer = MagicMock()
+    sniffer.start.side_effect = lambda: (
+        mock_scapy.sendrecv.AsyncSniffer.call_args.kwargs[
+            "started_callback"
+        ](),
+        sniffer_ready.set(),
+    )
+    mock_scapy.sendrecv.AsyncSniffer.return_value = sniffer
+
+    published = []
+    scan_thread = threading.Thread(
+        target=provider.start_scan,
+        args=(
+            FamilyDiscoveryConfig(
+                generation="2026-12-08T00:00:00Z", scan_duration_sec=30
+            ),
+            lambda k, ev: published.append((k, ev.event_no)),
+        ),
+    )
+    scan_thread.start()
+    self.assertTrue(sniffer_ready.wait(timeout=2.0))
+
+    # Simulate 2 events published on scan 1, then scan 2 resetting _event_count
+    with provider._event_lock:
+      token1 = provider._scan_token
+      provider._scan_event_counts[token1] = 2
+      provider._scan_token = token1 + 1
+      provider._event_count = 0
+      provider._scan_finished = False
+
+    provider.stop_scan()
+    scan_thread.join(timeout=3.0)
+
+    self.assertEqual(published, [("self", 0), ("self", -3)])
+    self.assertFalse(provider._scan_finished)
 
 
 if __name__ == "__main__":
