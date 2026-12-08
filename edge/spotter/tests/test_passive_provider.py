@@ -8,6 +8,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
+from edge.spotter.src.manager.discovery import SpotterDiscoveryManager
 from edge.spotter.src.manager.system import SpotterSystemManager
 from edge.spotter.src.providers.passive import (
     PassiveFamilyProvider,
@@ -15,7 +16,12 @@ from edge.spotter.src.providers.passive import (
     decode_bacnet_bvll,
     extract_bacnet_iam,
 )
-from udmi.schema import FamilyDiscoveryConfig, State
+from udmi.schema import (
+    DiscoveryConfig,
+    DiscoveryEvents,
+    FamilyDiscoveryConfig,
+    State,
+)
 from udmi.schema.common import Phase
 
 
@@ -916,6 +922,104 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertNotIn("+00:00", ev.timestamp)
     self.assertEqual(ev.metrics.mem_total_mb, 4096.0)
     self.assertEqual(ev.metrics.mem_free_mb, 1024.0)
+
+  @patch("edge.spotter.src.manager.discovery.check_safety_circuit_breaker")
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_discovery_manager_events_emit_rfc3339_z_timestamps(
+      self, mock_capture, mock_cb
+  ):
+    """DiscoveryEvents and StreamsEvents timestamps emit RFC 3339 UTC Z."""
+    mock_cb.return_value = False
+    mock_capture.return_value = iter([b"pcap-bytes"])
+
+    mgr = SpotterDiscoveryManager(max_mem_pct=90.0)
+    published = []
+    mgr.publish_event = lambda ev, cat: published.append((ev, cat))
+
+    scan_key = ("scans", "pasv_1")
+    scan_cfg = FamilyDiscoveryConfig(
+        family="ipv4",
+        generation="2026-12-08T00:00:00Z",
+        scan_duration_sec=5,
+    )
+    mgr._config = DiscoveryConfig(scans={"pasv_1": scan_cfg})
+    mgr._get_or_create_state(scan_key)
+    run_token = object()
+    mgr._active_runs[scan_key] = (run_token, None)
+    mgr._handle_scan_result_for_key(
+        scan_key,
+        "10.0.0.5",
+        DiscoveryEvents(
+            generation="2026-12-08T00:00:00Z",
+            family="ipv4",
+            addr="10.0.0.5",
+            event_no=1,
+        ),
+        run_token=run_token,
+    )
+
+    disc_ev, disc_cat = published[0]
+    self.assertEqual(disc_cat, "discovery")
+    self.assertTrue(disc_ev.timestamp.endswith("Z"))
+    self.assertNotIn("+00:00", disc_ev.timestamp)
+
+    mgr._run_trace_capture_key(
+        scan_key,
+        "ipv4",
+        scan_cfg,
+        run_token=run_token,
+    )
+
+    stream_ev, stream_cat = published[1]
+    self.assertEqual(stream_cat, "streams")
+    self.assertTrue(stream_ev.timestamp.endswith("Z"))
+    self.assertNotIn("+00:00", stream_ev.timestamp)
+    state_entry = mgr._get_or_create_state(scan_key).status
+    self.assertEqual(state_entry.category, "discovery.family.scan")
+    self.assertTrue(state_entry.timestamp.endswith("Z"))
+
+  @patch("edge.spotter.src.providers.passive.scapy")
+  def test_early_cancel_wakes_sniffer_started_immediately(self, mock_scapy):
+    """stop_scan wakes scan-local _sniffer_started without waiting 5s."""
+    provider = PassiveFamilyProvider(
+        interface="eth0", publish_interval_sec=60.0
+    )
+    in_start = threading.Event()
+
+    class _DummySniffer:
+      """Non-MagicMock sniffer stand-in entering sniffer_started.wait()."""
+
+      def __init__(self):
+        self.stopped = False
+
+      def start(self):
+        in_start.set()
+
+      def stop(self):
+        self.stopped = True
+
+    dummy = _DummySniffer()
+    mock_scapy.sendrecv.AsyncSniffer.return_value = dummy
+
+    published = []
+    scan_thread = threading.Thread(
+        target=provider.start_scan,
+        args=(
+            FamilyDiscoveryConfig(
+                generation="2026-12-08T00:00:00Z", scan_duration_sec=30
+            ),
+            lambda k, ev: published.append((k, ev.event_no)),
+        ),
+    )
+    scan_thread.start()
+    self.assertTrue(in_start.wait(timeout=2.0))
+    provider.stop_scan()
+    scan_thread.join(timeout=1.5)
+
+    self.assertFalse(scan_thread.is_alive())
+    self.assertTrue(dummy.stopped)
+    self.assertIsNone(provider._sniffer_started)
+    self.assertEqual(published, [("self", 0), ("self", -1)])
 
 
 if __name__ == "__main__":

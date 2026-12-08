@@ -51,6 +51,15 @@ LOGGER = logging.getLogger(__name__)
 BYTES_PER_MEGABYTE = 1024 * 1024
 DEFAULT_METRICS_RATE_SEC = 60
 
+
+def _format_rfc3339(dt: datetime) -> str:
+    """Formats a datetime into an RFC 3339 UTC string."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
 # Command Handler Signature: (payload: dict) -> None
 CommandHandler = Callable[[Dict[str, Any]], None]
 
@@ -130,7 +139,13 @@ class SystemManager(BaseManager):
             return
 
         if config.timestamp:
-            self._last_config_ts = config.timestamp
+            if isinstance(config.timestamp, datetime):
+                self._last_config_ts = _format_rfc3339(config.timestamp)
+            else:
+                ts_str = str(config.timestamp)
+                if ts_str.endswith("+00:00"):
+                    ts_str = ts_str[:-6] + "Z"
+                self._last_config_ts = ts_str
 
         if config.system:
             self._handle_system_config(config.system)
@@ -438,9 +453,10 @@ class SystemManager(BaseManager):
         status_entry = None
         if error_message:
             status_entry = Entry(
+                category="blobset.blob.apply",
                 message=error_message,
                 level=500,
-                timestamp=datetime.now(timezone.utc).isoformat()
+                timestamp=_format_rfc3339(datetime.now(timezone.utc))
             )
 
         self._blob_states[key] = BlobBlobsetState(
@@ -506,12 +522,13 @@ class SystemManager(BaseManager):
         """
         Updates the system and blobset blocks in the state object.
         """
+        state.timestamp = _format_rfc3339(datetime.now(timezone.utc))
         self._system_state.last_config = self._last_config_ts
         if self._system_state.operation is None:
             self._system_state.operation = StateSystemOperation()
         self._system_state.operation.operational = True
         self._system_state.operation.restart_count = self._restart_count
-        self._system_state.operation.last_start = str(self._start_time)
+        self._system_state.operation.last_start = _format_rfc3339(self._start_time)
 
         state.system = self._system_state
 
@@ -521,13 +538,15 @@ class SystemManager(BaseManager):
     def _publish_startup_event(self) -> None:
         """Publishes the system startup event log."""
         try:
+            now_str = _format_rfc3339(datetime.now(timezone.utc))
             log_entry = Entry(
+                category="system.base.ready",
                 message="Device has started",
                 level=200,
-                timestamp=datetime.now(timezone.utc).isoformat()
+                timestamp=now_str
             )
             startup_event = SystemEvents(
-                timestamp=datetime.now(timezone.utc).isoformat(),
+                timestamp=now_str,
                 version=UDMI_VERSION,
                 logentries=[log_entry]
             )
@@ -535,12 +554,18 @@ class SystemManager(BaseManager):
         except Exception as e: # pylint: disable=broad-exception-caught
             LOGGER.error("Failed to publish startup event: %s", e)
 
-    def _report_status(self, level: int, message: str) -> None:
+    def _report_status(
+        self,
+        level: int,
+        message: str,
+        category: str = "system.config.apply"
+    ) -> None:
         """Updates the system status entry."""
         self._system_state.status = Entry(
+            category=category,
             message=message,
             level=level,
-            timestamp=datetime.now(timezone.utc).isoformat()
+            timestamp=_format_rfc3339(datetime.now(timezone.utc))
         )
 
     def publish_metrics(self) -> None:
@@ -561,7 +586,7 @@ class SystemManager(BaseManager):
             )
 
             system_event = SystemEvents(
-                timestamp=datetime.now(timezone.utc).isoformat(),
+                timestamp=_format_rfc3339(datetime.now(timezone.utc)),
                 version=UDMI_VERSION,
                 metrics=metrics
             )

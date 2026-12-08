@@ -57,13 +57,17 @@ def test_start_publishes_startup_event(system_manager, mock_dispatcher):
     assert isinstance(call_args.args[1], SystemEvents)
 
     published_event: SystemEvents = call_args.args[1]
+    assert published_event.timestamp.endswith("Z")
+    assert "+00:00" not in published_event.timestamp
     assert len(published_event.logentries) == 1
+    assert published_event.logentries[0].category == "system.base.ready"
     assert published_event.logentries[0].message == "Device has started"
+    assert published_event.logentries[0].timestamp.endswith("Z")
 
 
 def test_handle_config_captures_timestamp(system_manager):
     """
-    Check that manager._last_config_ts equals the timestamp.
+    Check that manager._last_config_ts equals the normalized RFC 3339 timestamp.
     """
     test_timestamp = "2025-10-28T14:30:00Z"
     config_obj = Config(timestamp=test_timestamp)
@@ -72,15 +76,22 @@ def test_handle_config_captures_timestamp(system_manager):
 
     assert system_manager._last_config_ts == test_timestamp
 
+    config_plus = Config(timestamp="2025-10-28T14:30:00+00:00")
+    system_manager.handle_config(config_plus)
+    assert system_manager._last_config_ts == test_timestamp
+
 
 def test_update_state_populates_all_fields(system_manager):
     """
     Verify state.system.hardware, state.system.software, and
-    state.system.operation are all populated.
+    state.system.operation are all populated with RFC 3339 UTC timestamps.
     """
     state = State()
     system_manager.update_state(state)
 
+    assert state.timestamp is not None
+    assert state.timestamp.endswith("Z")
+    assert "+00:00" not in state.timestamp
     assert state.system is not None
     assert state.system.hardware == StateSystemHardware(make='pyudmi',
                                                         model='device-v1',
@@ -88,6 +99,8 @@ def test_update_state_populates_all_fields(system_manager):
     assert state.system.software == {"firmware": "1.0.0"}
     assert state.system.operation is not None
     assert state.system.operation.operational is True
+    assert state.system.operation.last_start.endswith("Z")
+    assert "+00:00" not in state.system.operation.last_start
     assert state.system.last_config is None
 
 
@@ -146,6 +159,8 @@ def test_publish_metrics_success(mock_psutil, system_manager, mock_dispatcher):
 
     assert topic == "events/system"
     assert isinstance(event, SystemEvents)
+    assert event.timestamp.endswith("Z")
+    assert "+00:00" not in event.timestamp
     assert event.metrics is not None
 
     assert event.metrics.mem_total_mb == 100.0
@@ -342,7 +357,9 @@ def test_blobset_apply_failure_logs_error(
 
     state = system_manager._blob_states["firmware"]
     assert state.phase == Phase.final
+    assert state.status.category == "blobset.blob.apply"
     assert state.status.level == 500
+    assert state.status.timestamp.endswith("Z")
     assert "Hash Mismatch" in state.status.message
 
 
@@ -369,7 +386,9 @@ def test_trigger_key_rotation_flow(system_manager):
     mock_callback.assert_called_once()
     mock_device.request_connection_reset.assert_called_once()
 
+    assert system_manager._system_state.status.category == "system.config.apply"
     assert system_manager._system_state.status.level == 200
+    assert system_manager._system_state.status.timestamp.endswith("Z")
     assert "Key rotation complete" in system_manager._system_state.status.message
 
 
@@ -388,6 +407,8 @@ def test_key_rotation_handles_failure(system_manager):
 
     system_manager.trigger_key_rotation()
 
+    assert system_manager._system_state.status.category == "system.config.apply"
     assert system_manager._system_state.status.level == 500
+    assert system_manager._system_state.status.timestamp.endswith("Z")
     assert "Backup Failed" in system_manager._system_state.status.message
     mock_device.request_connection_reset.assert_not_called()

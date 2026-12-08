@@ -11,17 +11,11 @@ from typing import Optional
 from udmi.constants import UDMI_VERSION
 from udmi.core.managers import SystemManager
 from udmi.schema import (
-    BlobBlobsetState,
-    BlobsetState,
-    Entry,
     Metrics,
-    State,
     StateSystemHardware,
-    StateSystemOperation,
     SystemEvents,
     SystemState,
 )
-from udmi.schema.common import Phase
 
 try:
   import psutil
@@ -111,77 +105,6 @@ class SpotterSystemManager(SystemManager):
         self._system_state.hardware.make = make
       if model:
         self._system_state.hardware.model = model
-
-  def update_state(self, state: State) -> None:
-    """Updates the system and blobset blocks in the state object."""
-    state.timestamp = _format_rfc3339(datetime.now(timezone.utc))
-    self._system_state.last_config = self._last_config_ts
-    if self._system_state.operation is None:
-      self._system_state.operation = StateSystemOperation()
-    self._system_state.operation.operational = True
-    self._system_state.operation.restart_count = self._restart_count
-    self._system_state.operation.last_start = _format_rfc3339(self._start_time)
-
-    state.system = self._system_state
-
-    if self._blob_states:
-      state.blobset = BlobsetState(blobs=self._blob_states)
-
-  def _publish_startup_event(self) -> None:
-    """Publishes a schema-valid system startup event log."""
-    try:
-      now_str = _format_rfc3339(datetime.now(timezone.utc))
-      log_entry = Entry(
-          category="system.base.ready",
-          message="Device has started",
-          level=200,
-          timestamp=now_str,
-      )
-      startup_event = SystemEvents(
-          timestamp=now_str,
-          version=UDMI_VERSION,
-          logentries=[log_entry],
-      )
-      self.publish_event(startup_event, "system")
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      LOGGER.error("Failed to publish startup event: %s", e)
-
-  def _report_status(
-      self,
-      level: int,
-      message: str,
-      category: str = "system.config.apply",
-  ) -> None:
-    """Updates the system status entry with required category and timestamp."""
-    self._system_state.status = Entry(
-        category=category,
-        message=message,
-        level=level,
-        timestamp=_format_rfc3339(datetime.now(timezone.utc)),
-    )
-
-  def _update_blob_state(
-      self,
-      key: str,
-      phase: Phase,
-      generation: str,
-      error_message: Optional[str] = None,
-  ) -> None:
-    """Updates blob state with schema-valid Entry category and timestamp."""
-    status_entry = None
-    if error_message:
-      status_entry = Entry(
-          category="blobset.blob.apply",
-          message=error_message,
-          level=500,
-          timestamp=_format_rfc3339(datetime.now(timezone.utc)),
-      )
-
-    self._blob_states[key] = BlobBlobsetState(
-        phase=phase,
-        status=status_entry,
-        generation=generation,
-    )
 
   def publish_metrics(self) -> None:
     """Publishes system metrics using host telemetry with circuit breaker."""

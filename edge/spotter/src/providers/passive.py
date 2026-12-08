@@ -292,7 +292,7 @@ class PassiveFamilyProvider(FamilyProvider):
     self._flush_lock = threading.Lock()
 
     self._cancelled = threading.Event()
-    self._sniffer_started = threading.Event()
+    self._sniffer_started: Optional[threading.Event] = None
     self._sniffer = None
     self._queue_thread: Optional[threading.Thread] = None
     self._publisher_thread: Optional[threading.Thread] = None
@@ -406,10 +406,11 @@ class PassiveFamilyProvider(FamilyProvider):
     bpf_filter = self.build_bpf_filter(self.subnet_filter)
 
     cancel_event = threading.Event()
+    sniffer_started = threading.Event()
     pkt_queue: queue.SimpleQueue = queue.SimpleQueue()
     with self._lock:
       self._cancelled = cancel_event
-    self._sniffer_started.clear()
+      self._sniffer_started = sniffer_started
     with self._records_lock:
       self._addresses_seen.clear()
       self._records_seen.clear()
@@ -485,7 +486,7 @@ class PassiveFamilyProvider(FamilyProvider):
           prn=pkt_queue.put,
           store=False,
           iface=self.interface,
-          started_callback=self._sniffer_started.set,
+          started_callback=sniffer_started.set,
           filter=bpf_filter,
       )
       with self._lock:
@@ -505,7 +506,7 @@ class PassiveFamilyProvider(FamilyProvider):
       if (
           not is_mock
           and not cancel_event.is_set()
-          and not self._sniffer_started.wait(timeout=5.0)
+          and not sniffer_started.wait(timeout=5.0)
           and not cancel_event.is_set()
       ):
         sniffer_err = getattr(sniffer, "exception", None)
@@ -513,6 +514,8 @@ class PassiveFamilyProvider(FamilyProvider):
             f"Failed to initiate packet capture on interface {self.interface}"
             + (f": {sniffer_err}" if sniffer_err else "")
         )
+      if cancel_event.is_set():
+        return
 
       packet_count_start = self._get_packet_counter_total()
       with self._lock:
@@ -528,6 +531,7 @@ class PassiveFamilyProvider(FamilyProvider):
       raise
     finally:
       cancel_event.set()
+      sniffer_started.set()
       with self._event_lock:
         is_current_scan = self._scan_token == scan_token
       with self._lock:
@@ -595,11 +599,15 @@ class PassiveFamilyProvider(FamilyProvider):
       with self._lock:
         if is_current_scan and self._cancelled is cancel_event:
           self._cancelled = threading.Event()
+        if is_current_scan and self._sniffer_started is sniffer_started:
+          self._sniffer_started = None
 
   def stop_scan(self) -> None:
     """Stops the active passive sniffer and drains worker threads."""
     with self._lock:
       self._cancelled.set()
+      if self._sniffer_started is not None:
+        self._sniffer_started.set()
       sniffer = self._sniffer
       self._sniffer = None
       queue_thread = self._queue_thread

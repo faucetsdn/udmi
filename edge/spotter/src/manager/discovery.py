@@ -588,7 +588,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
         event.addr or "unknown",
     )
     if not event.timestamp:
-      event.timestamp = datetime.now(timezone.utc).isoformat()
+      event.timestamp = _format_generation(datetime.now(timezone.utc))
     if not event.version:
       event.version = UDMI_VERSION
     if scan_key and scan_key[0] == "scans" and not event.scan:
@@ -1121,7 +1121,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
         b64_data = base64.b64encode(chunk_data).decode()
 
         chunk_event = StreamsEvents(
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=_format_generation(datetime.now(timezone.utc)),
             version=UDMI_VERSION,
             session_id=session_id,
             event_no=idx,
