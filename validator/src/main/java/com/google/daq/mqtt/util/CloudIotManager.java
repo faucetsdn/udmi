@@ -18,6 +18,7 @@ import static udmi.schema.IotAccess.IotProvider.GREF;
 import static udmi.schema.IotAccess.IotProvider.MQTT;
 import static udmi.schema.IotAccess.IotProvider.PUBSUB;
 
+import com.google.common.base.Utf8;
 import com.google.common.collect.ImmutableList;
 import com.google.udmi.util.ExceptionMap;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
@@ -50,6 +51,7 @@ public class CloudIotManager {
 
   public static final String CLOUD_IOT_CONFIG_JSON = "cloud_iot_config.json";
   public static final int METADATA_SIZE_LIMIT = 32767;
+  public static final int EXTENDED_METADATA_SIZE_LIMIT = 262144;
   public static final String REDACTED_MESSAGE = "REDACTED DUE TO SIZE LIMIT";
   public static final String EMPTY_CONFIG = "{}";
   private static final String PRIVATE_KEY_BYTES_FMT = "devices/%s/%s_private.pkcs8";
@@ -336,9 +338,28 @@ public class CloudIotManager {
   }
 
   private void limitValueSizes(Map<String, String> metadata) {
+    limitValueSizes(metadata, executionConfiguration.iot_provider);
+  }
+
+  static void limitValueSizes(Map<String, String> metadata, IotAccess.IotProvider provider) {
+    if (metadata == null) {
+      return;
+    }
+    int limit = metadataSizeLimitFor(provider);
     metadata.keySet().forEach(key -> ifNotNullThen(metadata.get(key),
-        value -> ifTrueThen(value.length() > METADATA_SIZE_LIMIT,
+        value -> ifTrueThen(Utf8.encodedLength(value) > limit,
             () -> metadata.put(key, REDACTED_MESSAGE))));
+  }
+
+  static int metadataSizeLimitFor(IotAccess.IotProvider provider) {
+    if (provider == null) {
+      return METADATA_SIZE_LIMIT;
+    }
+    return switch (provider) {
+      case GREF, GBOS, MQTT, ZANZARA, ETCD, LOCAL, IMPLICIT, DYNAMIC, JWT ->
+          EXTENDED_METADATA_SIZE_LIMIT;
+      default -> METADATA_SIZE_LIMIT;
+    };
   }
 
   public SetupUdmiConfig getVersionInformation() {

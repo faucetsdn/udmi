@@ -796,10 +796,11 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
     if (authType != null) {
       cloudModel.auth_type = CloudModel.Auth_type.fromValue(authType);
     }
-    String boundTo = properties.get(BOUND_TO_KEY);
-    cloudModel.resource_type = boundTo != null ? PROXIED
-        : ofNullable(properties.get(RESOURCE_TYPE_PROPERTY))
-            .map(Resource_type::fromValue).orElse(DIRECT);
+    Resource_type storedType = ofNullable(properties.get(RESOURCE_TYPE_PROPERTY))
+        .map(Resource_type::fromValue).orElse(DIRECT);
+    cloudModel.resource_type = storedType == GATEWAY
+        ? GATEWAY
+        : (properties.get(BOUND_TO_KEY) != null ? PROXIED : storedType);
     cloudModel.blocked = "true".equals(properties.get(BLOCKED_PROPERTY)) ? true : null;
     cloudModel.updated_time = JsonUtil.getDate(properties.get(CREATED_AT_PROPERTY));
     return cloudModel;
@@ -807,12 +808,18 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
 
   private Map<String, CloudModel> listBoundDevices(String registryId, String gatewayId) {
     Set<String> deviceIds = gatewayBoundRef(registryId, gatewayId).entries().keySet();
-    Map<String, CloudModel> devices = deviceIds.stream().filter(deviceId -> {
+    Map<String, CloudModel> devices = new HashMap<>();
+    deviceIds.stream().filter(deviceId -> {
       DataRef deviceRef = registryDeviceRef(registryId, deviceId);
       String boundTo = deviceRef.get(BOUND_TO_KEY);
       String bindStatus = deviceRef.get(BIND_STATUS_KEY);
       return gatewayId.equals(boundTo) && "bound".equals(bindStatus);
-    }).collect(Collectors.toMap(id -> id, id -> fetchDevice(registryId, id)));
+    }).forEach(id -> {
+      CloudModel partial = fetchDevicePartial(registryId, id);
+      if (partial != null) {
+        devices.put(id, partial);
+      }
+    });
     List<CloudModel> gateways = devices.values().stream()
         .filter(model -> GATEWAY.equals(model.resource_type)).toList();
     checkState(gateways.isEmpty(),
