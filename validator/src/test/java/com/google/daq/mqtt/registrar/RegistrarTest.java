@@ -36,6 +36,7 @@ import com.google.daq.mqtt.util.IotMockProvider.MockAction;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MetadataMapKeys;
+import com.google.udmi.util.PubSubReflector;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -50,6 +51,7 @@ import udmi.schema.CloudModel;
 import udmi.schema.Credential.Key_format;
 import udmi.schema.ExecutionConfiguration;
 import udmi.schema.FamilyLocalnetModel;
+import udmi.schema.IotAccess.IotProvider;
 import udmi.schema.LocalnetModel;
 import udmi.schema.Metadata;
 import udmi.schema.Parent;
@@ -560,6 +562,52 @@ public class RegistrarTest {
         1, pushedModels.get(0).credentials.size());
     assertEquals("Pushed CloudModel credential format should be ES256",
         Key_format.ES_256, pushedModels.get(0).credentials.get(0).key_format);
+  }
+
+  @Test
+  public void grefPreservesRegistryIdUserNameTest() {
+    new Registrar().processArgs(
+        ImmutableList.of(MOCK_SITE, "//gref/" + MOCK_PROJECT + "+" + REGISTRY_ID));
+    File registrarConf = new File("out/registrar_conf.json");
+    ExecutionConfiguration writtenConf =
+        JsonUtil.loadFileRequired(ExecutionConfiguration.class, registrarConf);
+    assertEquals("gref should remain gref", IotProvider.GREF, writtenConf.iot_provider);
+    assertEquals("gref should preserve registry_id user_name",
+        REGISTRY_ID, writtenConf.user_name);
+  }
+
+  @Test
+  public void grefPreservesExplicitUserNameTest() {
+    new Registrar().processArgs(
+        ImmutableList.of(MOCK_SITE, "//gref/" + MOCK_PROJECT + "+custom-user"));
+    File registrarConf = new File("out/registrar_conf.json");
+    ExecutionConfiguration writtenConf =
+        JsonUtil.loadFileRequired(ExecutionConfiguration.class, registrarConf);
+    assertEquals("gref should remain gref", IotProvider.GREF, writtenConf.iot_provider);
+    assertEquals("gref should preserve explicit user_name",
+        "custom-user", writtenConf.user_name);
+  }
+
+  @Test
+  public void reflectTopicOptionAndResolutionTest() {
+    String customTopic = "udmi_reflect+zz-tri-fecta";
+    Registrar registrar = new Registrar().processArgs(ImmutableList.of(
+        MOCK_SITE, "//gref/" + MOCK_PROJECT + "+zz-tri-fecta",
+        "--reflect_topic=" + customTopic));
+    assertEquals("reflect_topic parsed from CLI", customTopic, registrar.getReflectTopic());
+    try {
+      registrar.execute();
+      assertEquals("resolved topic without namespace",
+          customTopic, PubSubReflector.resolveReflectTopic(null));
+      assertEquals("resolved topic with namespace",
+          "ns1~" + customTopic, PubSubReflector.resolveReflectTopic("ns1"));
+    } finally {
+      PubSubReflector.setReflectTopic(null);
+    }
+    assertEquals("default reflect topic without namespace",
+        "udmi_reflect", PubSubReflector.resolveReflectTopic(null));
+    assertEquals("default reflect topic with namespace",
+        "ns1~udmi_reflect", PubSubReflector.resolveReflectTopic("ns1"));
   }
 
   @Test

@@ -117,7 +117,7 @@ def test_local_project_spec_cannot_reach_the_cloud_tier(tmp_path):
 def test_cloud_tier_refuses_to_guess_a_filter(tmp_path):
     """No default resource filter is invented for an unknown deployment shape."""
     res = get_udmis_runtime_logs(
-        project_spec="//gbos/bos-platform-dev", udmi_root=str(tmp_path)
+        project_spec="//gref/bos-platform-dev", udmi_root=str(tmp_path)
     )
 
     assert res["status"] == "ERROR"
@@ -143,7 +143,7 @@ def test_cloud_tier_returns_entries(tmp_path, monkeypatch):
     res = get_udmis_runtime_logs(
         pattern="saturation",
         window_start="2026-09-14T17:00:00Z",
-        project_spec="//gbos/bos-platform-dev",
+        project_spec="//gref/bos-platform-dev",
         udmi_root=str(tmp_path),
     )
 
@@ -163,7 +163,7 @@ def test_empty_cloud_result_past_retention_says_so(tmp_path, monkeypatch):
     res = get_udmis_runtime_logs(
         pattern="saturation",
         window_start=stale_window,
-        project_spec="//gbos/bos-platform-dev",
+        project_spec="//gref/bos-platform-dev",
         udmi_root=str(tmp_path),
     )
 
@@ -188,7 +188,7 @@ def test_cloud_query_failure_is_indeterminate_not_unavailable(tmp_path, monkeypa
 
     res = get_udmis_runtime_logs(
         pattern="saturation",
-        project_spec="//gbos/bos-platform-dev",
+        project_spec="//gref/bos-platform-dev",
         udmi_root=str(tmp_path),
     )
 
@@ -210,7 +210,7 @@ def test_indeterminate_result_forbids_claiming_the_logs_expired(tmp_path, monkey
 
     res = get_udmis_runtime_logs(
         pattern="saturation",
-        project_spec="//gbos/bos-platform-dev",
+        project_spec="//gref/bos-platform-dev",
         udmi_root=str(tmp_path),
     )
 
@@ -256,7 +256,7 @@ def test_local_log_is_not_evidence_for_a_cloud_incident(tmp_path, monkeypatch):
     """Trial G regression: a localhost run's log was offered for a cloud incident.
 
     out/udmis.log existed from an unrelated `//mqtt/localhost:18833` run, so the
-    tool returned SUCCESS/LOCAL_FILE for a `//gbos/bos-platform-staging` incident
+    tool returned SUCCESS/LOCAL_FILE for a `//gref/bos-platform-staging` incident
     and the Actor cited it to refute a backend hypothesis.
 
     The cloud query is stubbed because this test is about the LOCAL_FILE
@@ -270,7 +270,7 @@ def test_local_log_is_not_evidence_for_a_cloud_incident(tmp_path, monkeypatch):
 
     res = get_udmis_runtime_logs(
         pattern="saturation",
-        project_spec="//gbos/bos-platform-staging",
+        project_spec="//gref/bos-platform-staging",
         udmi_root=str(tmp_path),
     )
 

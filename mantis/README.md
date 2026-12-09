@@ -37,7 +37,7 @@ Mantis exposes granular tool primitives across five functional tiers:
 - `list_test_setups`: Lists active test infrastructure sessions.
 - `list_test_windows`: Inspects named tmux windows (`main`, `dut`, `sequencer`, `butler`, `validator`).
 - `get_test_logs`: Captures live console output from named windows.
-- `run_sequencer_test`: Launches sequence tests against local or cloud endpoints (`//gbos/...`, `//gcp/...`).
+- `run_sequencer_test`: Launches sequence tests against local or cloud endpoints (`//gref/...`, `//gcp/...`).
 - `start_session_process`: Launches a command inside a named window of an active session (sequencer, custom Pubber, monitoring scripts).
 
 ### Tier 2: Real-time Inspection & Mutation
