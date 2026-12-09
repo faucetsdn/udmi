@@ -443,6 +443,112 @@ class DboMergeBdnsDeviceIdTest(unittest.TestCase):
           },
       )
 
+  def test_unreferenced_discovery_csv_ids_are_reserved(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      site_dir.mkdir(parents=True)
+      # Includes whitespace and duplicate device_num_id rows
+      (site_dir / "discovery.csv").write_text(
+          "device_registry_id,device_id,device_num_id\n"
+          "ZZ-TRI-FECTA, FCU-1 , 111111 \n"
+          "ZZ-TRI-FECTA,FCU-2,111111\n",
+          encoding="utf-8",
+      )
+      dbo_config = {
+          "guid-virt-fcu": {
+              "code": "ZZ-TRI-FECTA:FCU:CRAC 1",
+              "type": "HVAC/FCU_SD",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      device_dirs = sorted(p.name for p in (site_dir / "devices").iterdir())
+      self.assertEqual(device_dirs, ["FCU-3"])
+
+  def test_colliding_and_punctuation_facility_codes_do_not_overwrite(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      dbo_config = {
+          "guid-room-1": {
+              "code": "SITE-10-N/A",
+              "type": "FACILITIES/ROOM",
+          },
+          "guid-room-2": {
+              "code": "SITE-10-N_A",
+              "type": "FACILITIES/ROOM",
+          },
+          "guid-room-3": {
+              "code": "///",
+              "type": "FACILITIES/ROOM",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      fac_dir = site_dir / "externals" / "facilities"
+      fac_files = sorted(p.name for p in fac_dir.iterdir())
+      self.assertEqual(
+          fac_files,
+          ["SITE-10-N_A.json", "SITE-10-N_A_2.json", "guid-room-3.json"],
+      )
+      f1 = json.loads(
+          (fac_dir / "SITE-10-N_A.json").read_text(encoding="utf-8")
+      )
+      f2 = json.loads(
+          (fac_dir / "SITE-10-N_A_2.json").read_text(encoding="utf-8")
+      )
+      f3 = json.loads(
+          (fac_dir / "guid-room-3.json").read_text(encoding="utf-8")
+      )
+      self.assertEqual(f1["code"], "SITE-10-N/A")
+      self.assertEqual(f2["code"], "SITE-10-N_A")
+      self.assertEqual(f3["code"], "///")
+
+  def test_facility_with_csv_cloud_device_id_not_matched_in_priority_1(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      site_dir.mkdir(parents=True)
+      (site_dir / "discovery.csv").write_text(
+          "device_registry_id,device_id,device_num_id\n"
+          "ZZ-TRI-FECTA,DEV-99,777777\n",
+          encoding="utf-8",
+      )
+      dbo_config = {
+          "guid-bldg": {
+              "code": "ZZ-TRI-FECTA",
+              "type": "FACILITIES/BUILDING",
+              "cloud_device_id": "777777",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      self.assertFalse((site_dir / "devices" / "DEV-99").exists())
+      self.assertTrue(
+          (
+              site_dir / "externals" / "facilities" / "ZZ-TRI-FECTA.json"
+          ).is_file()
+      )
+
+  def test_two_part_colon_code_falls_back_to_dev_prefix(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      site_dir = tmp_path / "site_model"
+      dbo_config = {
+          "guid-alarm": {
+              "code": "Alarm: Fire",
+          },
+      }
+
+      self._merge(tmp_path, site_dir, dbo_config)
+
+      device_dirs = sorted(p.name for p in (site_dir / "devices").iterdir())
+      self.assertEqual(device_dirs, ["DEV-1"])
+
   def test_edge_cases_null_system_corrupt_json_and_newline_code(self):
     with tempfile.TemporaryDirectory() as tmp:
       tmp_path = Path(tmp)

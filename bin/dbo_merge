@@ -63,7 +63,7 @@ def _extract_bdns_prefix(entity: dict) -> str:
   code = entity.get("code")
   if isinstance(code, str) and ":" in code:
     parts = code.split(":")
-    if len(parts) >= 2:
+    if len(parts) >= 3:
       candidates.append(parts[1])
   for candidate in candidates:
     letters = re.sub(r"[^A-Za-z]+", "", candidate).upper()
@@ -132,8 +132,9 @@ def _allocate_bdns_id(prefix: str, reserved_ids: set) -> str:
     counter += 1
 
 def load_csv_map(site_model_dir: Path):
-  """Loads device_num_id -> device_id map from discovery.csv if it exists."""
+  """Loads num_id -> device_id map and all device_ids from discovery.csv."""
   csv_map = {}
+  all_csv_ids = set()
   csv_path = site_model_dir / "discovery.csv"
   if not csv_path.exists():
     csv_path = site_model_dir.parent / "discovery.csv"
@@ -142,11 +143,13 @@ def load_csv_map(site_model_dir: Path):
     with open(csv_path, "r", encoding="utf-8") as f:
       reader = csv.DictReader(f)
       for row in reader:
-        num_id = row.get("device_num_id")
-        dev_id = row.get("device_id")
+        num_id = _normalize_num_id(row.get("device_num_id"))
+        dev_id = (row.get("device_id") or "").strip()
+        if dev_id:
+          all_csv_ids.add(dev_id)
         if num_id and dev_id:
           csv_map[num_id] = dev_id
-  return csv_map
+  return csv_map, all_csv_ids
 
 def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
   """Merges a DBO config file into the given UDMI site model."""
@@ -163,7 +166,7 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
     devices_dir = site_model_dir / "devices"
     devices_dir.mkdir(parents=True, exist_ok=True)
 
-    csv_map = load_csv_map(site_model_dir)
+    csv_map, all_csv_ids = load_csv_map(site_model_dir)
 
     # First pass: map every GUID to a unique ID
     guid_to_id = {}
@@ -177,7 +180,11 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
 
     # Priority 1: CSV-mapped devices (authoritative)
     for guid, entity in config.items():
-      if guid == "CONFIG_METADATA" or not isinstance(entity, dict):
+      if (
+          guid == "CONFIG_METADATA"
+          or not isinstance(entity, dict)
+          or _is_facility(entity)
+      ):
         continue
       cloud_id = _normalize_num_id(entity.get("cloud_device_id"))
       if cloud_id and cloud_id in csv_map:
@@ -228,7 +235,9 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
       ):
         continue
       code = entity.get("code")
-      base_id = sanitize_id(code) if code else sanitize_id(str(guid))
+      base_id = (
+          (sanitize_id(code) if code else "") or sanitize_id(str(guid))
+      )
       dev_id = base_id
       counter = 2
       while dev_id in used_ids:
@@ -250,7 +259,7 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
     )
 
     # Preserve codes that are already valid BDNS IDs before allocating new IDs
-    reserved_device_ids = used_ids | existing_dirs
+    reserved_device_ids = used_ids | existing_dirs | all_csv_ids
     still_unmatched = []
     for guid, entity in unmatched_devices:
       code = entity.get("code")
@@ -556,13 +565,17 @@ def merge_dbo_config(yaml_file: Path, site_model_dir: Path):
         code = fac_entity.pop("code", guid_to_id.get(guid, str(guid)))
         fac_entity.pop("connections", None)
         fac_out = {"guid": guid}
-        safe_code = sanitize_id(code) or sanitize_id(str(guid))
-        if safe_code != code:
+        fac_id = (
+            guid_to_id.get(guid)
+            or sanitize_id(code)
+            or sanitize_id(str(guid))
+        )
+        if fac_id != code:
           fac_out["code"] = code
         if guid in facility_connections:
           fac_out["connections"] = facility_connections[guid]
         fac_out.update(fac_entity)
-        fac_path = facilities_dir / f"{safe_code}.json"
+        fac_path = facilities_dir / f"{fac_id}.json"
         with open(fac_path, "w", encoding="utf-8") as f:
           json.dump(fac_out, f, indent=2)
           f.write("\n")
