@@ -23,6 +23,7 @@ from udmi.core.messaging.mqtt_messaging_client import TlsConfig
 from udmi.schema import (
     AuthProvider,
     Basic,
+    DataModel,
     EndpointConfiguration,
     Jwt,
     Protocol,
@@ -313,8 +314,72 @@ def wait_for_broker_readiness(
   return False
 
 
+def strip_none_fields(obj: Any) -> Any:
+  """Recursively removes None entries from dicts while preserving list items."""
+  if isinstance(obj, dict):
+    return {
+        k: strip_none_fields(v)
+        for k, v in obj.items()
+        if v is not None
+    }
+  if isinstance(obj, list):
+    return [strip_none_fields(v) for v in obj]
+  return obj
+
+
+def build_bacnet_provider(config: Dict[str, Any]) -> BacnetFamilyProvider:
+  """Instantiates BacnetFamilyProvider from runtime bacnet configuration."""
+  bacnet_cfg = config.get("bacnet") or {}
+  kwargs: Dict[str, Any] = {
+      "bacnet_ip": bacnet_cfg.get("ip"),
+      "bacnet_port": bacnet_cfg.get("port"),
+  }
+  raw_device_id = bacnet_cfg.get("device_id")
+  raw_device_id_str = (
+      str(raw_device_id) if raw_device_id is not None else ""
+  )
+  if (
+      raw_device_id is not None
+      and not isinstance(raw_device_id, bool)
+      and raw_device_id_str.isascii()
+      and raw_device_id_str.isdigit()
+  ):
+    dev_id = int(raw_device_id_str)
+    if 0 <= dev_id < 4194303:
+      kwargs["bacnet_device_id"] = dev_id
+    else:
+      LOGGER.warning(
+          "Ignoring out-of-range bacnet.device_id %r (expected 0..4194302)",
+          raw_device_id,
+      )
+  elif raw_device_id is not None:
+    LOGGER.warning("Ignoring invalid bacnet.device_id %r", raw_device_id)
+  return BacnetFamilyProvider(**kwargs)
+
+
+def enable_non_null_serialization() -> None:
+  """Configures UDMI DataModel JSON serialization to omit null fields."""
+  if getattr(DataModel, "_spotter_non_null_patched", False):
+    return
+  orig_to_json = DataModel.to_json
+
+  def _non_null_to_json(self: DataModel, *args: Any, **kwargs: Any) -> str:
+    raw_json = orig_to_json(self, *args, **kwargs)
+    cleaned = strip_none_fields(json.loads(raw_json))
+    dump_kwargs = {
+        k: kwargs[k]
+        for k in ("indent", "separators", "ensure_ascii", "sort_keys")
+        if k in kwargs
+    }
+    return json.dumps(cleaned, **dump_kwargs)
+
+  DataModel.to_json = _non_null_to_json  # type: ignore[method-assign]
+  setattr(DataModel, "_spotter_non_null_patched", True)
+
+
 def main():
   """Main agent launcher."""
+  enable_non_null_serialization()
   parser = argparse.ArgumentParser(
       description="Start Spotter Unified Edge Node"
   )
@@ -364,11 +429,7 @@ def main():
   )
   LOGGER.setLevel(log_level)
 
-  LOGGER.info(
-      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
-  )
-
-  # Initialize device placeholder and register OS signal handlers early
+  # Register OS signal handlers before emitting the startup log line
   device = None
 
   def handle_signal(signum, frame):
@@ -380,6 +441,10 @@ def main():
 
   signal.signal(signal.SIGINT, handle_signal)
   signal.signal(signal.SIGTERM, handle_signal)
+
+  LOGGER.info(
+      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
+  )
 
   endpoint_config = build_endpoint_config(config)
   LOGGER.info("Endpoint Config: %s", endpoint_config)
@@ -464,13 +529,9 @@ def main():
   provider_factories: Dict[str, Any] = {}
 
   if bacnet_enabled:
-    bacnet_cfg = config.get("bacnet", {})
     localnet_manager.register_provider(
         "bacnet",
-        BacnetFamilyProvider(
-            bacnet_ip=bacnet_cfg.get("ip"),
-            bacnet_port=bacnet_cfg.get("port"),
-        ),
+        build_bacnet_provider(config),
     )
 
   if ether_enabled:
