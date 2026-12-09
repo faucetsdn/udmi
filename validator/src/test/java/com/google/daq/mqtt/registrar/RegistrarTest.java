@@ -32,6 +32,7 @@ import com.google.daq.mqtt.util.IotMockProvider.ActionType;
 import com.google.daq.mqtt.util.IotMockProvider.MockAction;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
+import com.google.udmi.util.PubSubReflector;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -581,6 +582,28 @@ public class RegistrarTest {
     assertEquals("gref should remain gref", IotProvider.GREF, writtenConf.iot_provider);
     assertEquals("gref should preserve explicit user_name",
         "custom-user", writtenConf.user_name);
+  }
+
+  @Test
+  public void reflectTopicOptionAndResolutionTest() {
+    String customTopic = "udmi_reflect+zz-tri-fecta";
+    Registrar registrar = new Registrar().processArgs(ImmutableList.of(
+        MOCK_SITE, "//gref/" + MOCK_PROJECT + "+zz-tri-fecta",
+        "--reflect_topic=" + customTopic));
+    assertEquals("reflect_topic parsed from CLI", customTopic, registrar.getReflectTopic());
+    try {
+      registrar.execute();
+      assertEquals("resolved topic without namespace",
+          customTopic, PubSubReflector.resolveReflectTopic(null));
+      assertEquals("resolved topic with namespace",
+          "ns1~" + customTopic, PubSubReflector.resolveReflectTopic("ns1"));
+    } finally {
+      PubSubReflector.setReflectTopic(null);
+    }
+    assertEquals("default reflect topic without namespace",
+        "udmi_reflect", PubSubReflector.resolveReflectTopic(null));
+    assertEquals("default reflect topic with namespace",
+        "ns1~udmi_reflect", PubSubReflector.resolveReflectTopic("ns1"));
   }
 
   private Boolean isNotBlocking(MockAction action) {

@@ -91,16 +91,22 @@ mv ${TEST_SITE}/_site_defaults.json ${TEST_SITE}/site_defaults.json
 echo '###################################' starting test section gbos_redirect
 bin/registrar ${TEST_SITE} //gbos/mock-project -r . -q AHU-1
 [[ "gref" == "$(jq -r .iot_provider out/registrar_conf.json)" ]] || exit_status+=" gbos_redirect_provider"
-[[ "ZZ-TRI-FECTA" == "$(jq -r .user_name out/registrar_conf.json)" ]] || exit_status+=" gbos_redirect_user"
+[[ "zz-tri-fecta" == "$(jq -r .user_name out/registrar_conf.json)" ]] || exit_status+=" gbos_redirect_user"
+fgrep -q "Using PubSub reflect topic udmi_reflect+zz-tri-fecta" out/registrar.log || exit_status+=" gbos_redirect_topic"
 
 bin/registrar ${TEST_SITE} //gbos/mock-project/ns1 -r . -q AHU-1
 [[ "gref" == "$(jq -r .iot_provider out/registrar_conf.json)" ]] || exit_status+=" gbos_ns_provider"
 [[ "ns1" == "$(jq -r .udmi_namespace out/registrar_conf.json)" ]] || exit_status+=" gbos_ns_value"
-[[ "ZZ-TRI-FECTA" == "$(jq -r .user_name out/registrar_conf.json)" ]] || exit_status+=" gbos_ns_user"
+[[ "zz-tri-fecta" == "$(jq -r .user_name out/registrar_conf.json)" ]] || exit_status+=" gbos_ns_user"
+fgrep -q "Using PubSub reflect topic udmi_reflect+zz-tri-fecta" out/registrar.log || exit_status+=" gbos_ns_topic"
 
 bin/registrar ${TEST_SITE} //gbos/mock-project -r . -q -a ZZ-ALT-REG AHU-1
 [[ "gref" == "$(jq -r .iot_provider out/registrar_conf.json)" ]] || exit_status+=" gbos_alt_provider"
-[[ "ZZ-ALT-REG" == "$(jq -r .user_name out/registrar_conf.json)" ]] || exit_status+=" gbos_alt_user"
+[[ "zz-alt-reg" == "$(jq -r .user_name out/registrar_conf.json)" ]] || exit_status+=" gbos_alt_user"
+fgrep -q "Using PubSub reflect topic udmi_reflect+zz-alt-reg" out/registrar.log || exit_status+=" gbos_alt_topic"
+
+bin/registrar ${TEST_SITE} //gbos/mock-project --reflect_topic=custom_reflect -r . -q AHU-1
+fgrep -q "Using PubSub reflect topic custom_reflect" out/registrar.log || exit_status+=" gbos_custom_topic"
 
 if bin/registrar ${TEST_SITE} //gbos/mock-project+extrauser -r . -q AHU-1; then
     exit_status+=" gbos_user_reject"

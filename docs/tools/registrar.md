@@ -74,6 +74,7 @@ bin/registrar site_spec [options] [devices...]
   * `-p` Set Project ID
   * `-q` Query only, registry to not be updated
   * `-r` Set tool root path
+  * `--reflect_topic=<topic>` Set PubSub reflect topic (defaults to `udmi_reflect`)
   * `-s` Set site path
   * `-t` Do not validate metadata
   * `-T` Expand transitive dependencies

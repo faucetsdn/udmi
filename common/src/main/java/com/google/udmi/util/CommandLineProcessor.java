@@ -107,7 +107,7 @@ public class CommandLineProcessor {
     });
     System.err.println("Options supported:");
     optionMap.forEach((option, method) -> System.err.printf("  %s %12s  %s%n",
-        option.short_form(), option.arg_name(), option.description()));
+        getSortArg(option), option.arg_name(), option.description()));
     System.exit(message == null ? LINUX_SUCCESS_CODE : LINUX_ERROR_CODE);
   }
 
@@ -145,7 +145,7 @@ public class CommandLineProcessor {
   private boolean processArgEntry(String arg, CommandLineOption option, Method method,
       List<String> argList) {
     try {
-      if (arg.equals(option.short_form())) {
+      if (!option.short_form().isBlank() && arg.equals(option.short_form())) {
         if (method.equals(showHelpMethod)) {
           showUsage();
         } else if (requiresArg(method)) {
@@ -156,8 +156,20 @@ public class CommandLineProcessor {
           method.invoke(target);
         }
         return true;
-      } else if (!option.long_form().isBlank() && arg.startsWith(option.long_form())) {
-        throw new IllegalArgumentException("Long form command line not yet supported");
+      } else if (!option.long_form().isBlank() && matchesLongForm(arg, option.long_form())) {
+        if (requiresArg(method)) {
+          checkState(!option.arg_name().isBlank(), "Option with argument missing name parameter");
+          String prefix = option.long_form() + EQUALS_SIGN;
+          checkState(arg.startsWith(prefix) && arg.length() > prefix.length(),
+              "Long form option requires value: " + prefix + "<" + option.arg_name() + ">");
+          String parameter = arg.substring(prefix.length());
+          method.invoke(target, parameter);
+        } else {
+          checkState(arg.equals(option.long_form()),
+              "Unexpected value for option: " + arg);
+          method.invoke(target);
+        }
+        return true;
       } else if (option.short_form().isBlank() && option.long_form().isBlank()) {
         throw new IllegalArgumentException(
             "Neither long nor short form not defined for " + method.getName());
@@ -167,6 +179,10 @@ public class CommandLineProcessor {
     } catch (Exception e) {
       throw new IllegalArgumentException("Processing command line method " + method.getName(), e);
     }
+  }
+
+  private boolean matchesLongForm(String arg, String longForm) {
+    return arg.equals(longForm) || arg.startsWith(longForm + EQUALS_SIGN);
   }
 
   private void cleanExit(boolean success) {

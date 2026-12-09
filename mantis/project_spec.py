@@ -210,12 +210,12 @@ def normalize_project_spec(spec: Optional[str]) -> str:
             f"Must start with '//' or a known provider ({', '.join(sorted(cloud_providers))})."
         )
 
-    if s.startswith("bos-platform-"):
-        return f"//gref/{s}"
-
     if "@" in s:
         # e.g. bos-platform-dev@mqtt.bos.goog
         return f"//jwt/{s}"
+
+    if s.startswith("bos-platform-"):
+        return f"//gref/{s}"
 
     if ":" in s:
         # e.g. localhost:18833

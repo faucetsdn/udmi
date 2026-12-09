@@ -76,6 +76,7 @@ import com.google.udmi.util.ExceptionMap.ErrorTree;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MessageValidator;
+import com.google.udmi.util.PubSubReflector;
 import com.google.udmi.util.SiteModel;
 import com.google.udmi.util.ValidationError;
 import com.networknt.schema.Schema;
@@ -197,6 +198,7 @@ public class Registrar {
   private String currentRunTimestamp;
   private String lastRunTimestamp;
   private boolean optimizeRun;
+  private String reflectTopic;
   private final Map<ModelOperation, AtomicInteger> operationCounts = new ConcurrentHashMap<>();
 
   private void recordOperation(ModelOperation op, int count) {
@@ -370,6 +372,19 @@ public class Registrar {
   private void setRegistrySuffix(String suffix) {
     siteModel.getExecutionConfiguration().registry_suffix = suffix;
     siteModel.writeConfigFile();
+  }
+
+  @CommandLineOption(long_form = "--reflect_topic", arg_name = "topic",
+      description = "Set PubSub reflect topic")
+  private void setReflectTopic(String reflectTopic) {
+    checkState(!reflectTopic.isBlank(), "reflect_topic must not be blank");
+    System.err.println("Using PubSub reflect topic " + reflectTopic);
+    this.reflectTopic = reflectTopic;
+  }
+
+  @VisibleForTesting
+  String getReflectTopic() {
+    return reflectTopic;
   }
 
   private void processProfile(ExecutionConfiguration config) {
@@ -624,6 +639,7 @@ public class Registrar {
   }
 
   private void initializeCloudProject() {
+    PubSubReflector.setReflectTopic(reflectTopic);
     cloudIotManager = new CloudIotManager(siteModel.getExecutionConfiguration(),
         REGISTRAR_TOOL_NAME);
     System.err.printf(
