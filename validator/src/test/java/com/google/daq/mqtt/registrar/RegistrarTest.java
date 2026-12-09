@@ -35,8 +35,8 @@ import com.google.daq.mqtt.util.IotMockProvider.ActionType;
 import com.google.daq.mqtt.util.IotMockProvider.MockAction;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
-import com.google.udmi.util.PubSubReflector;
 import com.google.udmi.util.MetadataMapKeys;
+import com.google.udmi.util.PubSubReflector;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -608,6 +608,9 @@ public class RegistrarTest {
         "udmi_reflect", PubSubReflector.resolveReflectTopic(null));
     assertEquals("default reflect topic with namespace",
         "ns1~udmi_reflect", PubSubReflector.resolveReflectTopic("ns1"));
+  }
+
+  @Test
   public void privateKeyNotUploadedToCloudMetadataTest() {
     List<MockAction> mockActions = executeRegistrarPopulated(ImmutableList.of());
     List<MockAction> deviceWrites = mockActions.stream()
@@ -654,7 +657,6 @@ public class RegistrarTest {
         scrubbed.metadata.containsKey(MetadataMapKeys.KEY_BYTES_KEY));
     assertFalse("Stale key_algorithm must be removed on update",
         scrubbed.metadata.containsKey(MetadataMapKeys.KEY_ALGORITHM_KEY));
-
   }
 
   private Boolean isNotBlocking(MockAction action) {
