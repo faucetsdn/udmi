@@ -704,8 +704,6 @@ class LocalDevice implements SiteDevice {
 
       settings.updated = config.getUpdatedTimestamp();
       settings.metadata = deviceMetadataString();
-      settings.keyAlgorithm = getAuthType();
-      settings.keyBytes = getKeyBytes();
       settings.config = deviceConfigString();
     } catch (Exception e) {
       captureError(ExceptionCategory.initializing, e);
