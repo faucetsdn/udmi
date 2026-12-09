@@ -35,7 +35,7 @@ def test_sanitize_session_name():
 def test_ensure_test_setup_rejects_project_spec_as_site_model():
     mgr = SessionManager()
     with pytest.raises(ValueError, match="Site model directory not found"):
-        mgr.ensure_test_setup(test_id="test_cloud", site_model="//gbos/bos-platform-dev/faucetsdn")
+        mgr.ensure_test_setup(test_id="test_cloud", site_model="//gref/bos-platform-dev/faucetsdn")
 
 
 def test_persisted_session_info(tmp_path, monkeypatch):

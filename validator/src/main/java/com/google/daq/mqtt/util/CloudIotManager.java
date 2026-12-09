@@ -13,7 +13,6 @@ import static java.lang.String.format;
 import static java.nio.file.Files.readAllBytes;
 import static java.util.Objects.requireNonNull;
 import static java.util.Optional.ofNullable;
-import static udmi.schema.IotAccess.IotProvider.GBOS;
 import static udmi.schema.IotAccess.IotProvider.GREF;
 import static udmi.schema.IotAccess.IotProvider.MQTT;
 import static udmi.schema.IotAccess.IotProvider.PUBSUB;
@@ -109,7 +108,7 @@ public class CloudIotManager {
           config.src_file == null ? mergeObject(readExeConfig(baseConfig), config) : config;
       executionConfiguration = validate(newConfig, this.projectId);
       executionConfiguration.iot_provider = ofNullable(executionConfiguration.iot_provider).orElse(
-          GBOS);
+          GREF);
       executionConfiguration.site_model = siteModel.getAbsolutePath();
       String udmiNamespace = executionConfiguration.udmi_namespace;
       String targetRegistry = ofNullable(newConfig.alt_registry).orElse(newConfig.registry_id);

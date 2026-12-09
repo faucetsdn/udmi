@@ -30,7 +30,7 @@ along with a public key for that device (required for communication with the clo
 Devices (that aren't proxied by a gateway) that do not auto-generate a public key
 can use the [`bin/keygen`](keygen.md) utility to create a proper public/private key pair.
 
-When using the `//gbos/PROJECT_ID` provider, `registrar` authenticates as `projects/PROJECT_ID/locations/REGION/registries/UDMI-REFLECT/devices/SITE_ID` using the private key in `<site_model>/reflector/rsa_private.pkcs8`. Before running `registrar` with `//gbos/PROJECT_ID` for a new site, the site's reflector entry (`devices/SITE_ID/metadata.json` and `devices/SITE_ID/rsa_public.pem`) must be registered in the project's `UDMI-REFLECT` site model using the Pub/Sub reflector (`//gref/`):
+To bootstrap or update the `UDMI-REFLECT` site model using the Pub/Sub reflector (`//gref/`):
 
 ```
 bin/registrar /path/to/UDMI-REFLECT/udmi //gref/PROJECT_ID+$USER
@@ -52,7 +52,6 @@ bin/registrar site_spec [options] [devices...]
 
 * `site_model`: The path to the _directory_ containing the site model (e.g., `<repo>` or `<repo>/udmi` when the UDMI model resides in a `udmi/` subdirectory), or a model-with-project _file_ directly.
 * `project_spec`: The [project specification](project_spec.md) identifying the target provider and project:
-  * `//gbos/PROJECT_ID` for connecting via the MQTT reflector (`UDMI-REFLECT`) using keys in `<site_model>/reflector/`.
   * `//gref/PROJECT_ID[+USER]` for connecting via the GCP Pub/Sub reflector (`udmi_reflect` / `udmi_reply+USER`).
   * `//mqtt/HOSTNAME[:PORT]` for connecting to a local or direct MQTT broker.
 * `site_spec`: Path to a configuration file which contains configuration options;
@@ -88,7 +87,7 @@ bin/registrar site_spec [options] [devices...]
 Examples:
 
 ```
-bin/registrar sites/UK-LON-ABC //gbos/bos-platform-testing 
+bin/registrar sites/UK-LON-ABC //gref/bos-platform-testing+$USER
 bin/registrar sites/UK-LON-ABC/cloud_iot_config.json
 ```
 

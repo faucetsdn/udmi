@@ -51,10 +51,6 @@ def parse_project_spec(project_spec, site_config):
     host = f"{cloud_region}-mqtt.clearblade.com"
     port = 8883
     auth_mechanism = "jwt_gcp"
-  elif iot_provider == "gbos":
-    host = "mqtt.bos.goog"
-    port = 8883
-    auth_mechanism = "jwt_gcp"
   elif iot_provider in ("gcp", "gref"):
     host = "mqtt.googleapis.com"
     port = 8883

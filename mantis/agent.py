@@ -1438,10 +1438,9 @@ UDMI Architecture & Test Conventions:
 - **Site Model (`site_model`)**: ALWAYS a local directory path (e.g. `sites/udmi_site_model` or `sites/faucetsdn`), NEVER a URI starting with `//`. Default is `sites/udmi_site_model`.
 - **Target Spec (`target_spec`)**: Target cloud or broker connection spec:
   * Direct MQTT: `//mqtt/<host>[:<port>][/<namespace>]` (e.g. `//mqtt/localhost:18833`).
-  * Cloud Reflector: `//gbos/<project_id>[/<namespace>]` (routes through ClearBlade / `UDMI-REFLECT` registry).
   * Direct Pub/Sub Reflector: `//gref/<project_id>[/<namespace>]+<user_name>` (direct Google Cloud Pub/Sub route).
 - **Test Execution**: To run sequencer tests, call `run_sequencer_test(test_name=..., device_id=..., target_spec=..., site_model=...)`.
-- **Cloud vs Local**: Cloud endpoints (`//gbos/...`, `//gref/...`, `//iotcore/...`) do NOT require `ensure_test_setup` (which is only for local Docker/tmux infrastructure). `run_sequencer_test` executes against remote cloud endpoints directly.
+- **Cloud vs Local**: Cloud endpoints (`//gref/...`, `//iotcore/...`) do NOT require `ensure_test_setup` (which is only for local Docker/tmux infrastructure). `run_sequencer_test` executes against remote cloud endpoints directly.
 
 Investigation Strategy Guidelines:
 - **Answer "did the device respond?" first**: For any failing sequencer test, establish

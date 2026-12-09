@@ -22,7 +22,7 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
 
     Returns:
         Dictionary containing parsed components:
-            provider: str ('mqtt', 'pubsub', 'gbos', 'gref', 'clearblade', 'jwt', etc.)
+            provider: str ('mqtt', 'pubsub', 'gref', 'clearblade', 'jwt', etc.)
             project: Optional[str] (hostname or GCP project id, None for NO_SITE)
             bridge_host: Optional[str] (explicit bridge host or hostname:port)
             port: Optional[int] (port override if provided)
@@ -122,14 +122,14 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
     # Default provider resolution
     if not provider:
         if project and ("bos-platform" in project or project.startswith("gcp-")):
-            provider = "gbos"
+            provider = "gref"
         else:
             provider = "mqtt"
     prov = provider.lower()
     proj = project
 
     # Determine is_cloud
-    cloud_providers = ("gbos", "gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp")
+    cloud_providers = ("gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp")
     local_hosts = ("localhost", "127.0.0.1", None, "_", "--")
     if prov in cloud_providers:
         is_cloud = True
@@ -200,7 +200,7 @@ def normalize_project_spec(spec: Optional[str]) -> str:
         parsed = parse_project_spec(s)
         return format_project_spec(parsed)
 
-    cloud_providers = ("gbos", "gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp", "mqtt")
+    cloud_providers = ("gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp", "mqtt")
     if "/" in s:
         prefix = s.split("/", 1)[0]
         if prefix in cloud_providers:
@@ -211,11 +211,11 @@ def normalize_project_spec(spec: Optional[str]) -> str:
         )
 
     if s.startswith("bos-platform-"):
-        return f"//gbos/{s}"
+        return f"//gref/{s}"
 
     if "@" in s:
         # e.g. bos-platform-dev@mqtt.bos.goog
-        return f"//gbos/{s}"
+        return f"//jwt/{s}"
 
     if ":" in s:
         # e.g. localhost:18833
@@ -231,7 +231,7 @@ def normalize_project_spec(spec: Optional[str]) -> str:
 
     raise ValueError(
         f"Unrecognized target project spec '{spec}'. "
-        f"Specify a full URI (e.g. '//gbos/{s}' or '//mqtt/localhost:18833/{s}')."
+        f"Specify a full URI (e.g. '//gref/{s}' or '//mqtt/localhost:18833/{s}')."
     )
 
 

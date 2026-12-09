@@ -46,6 +46,7 @@ import udmi.schema.CloudModel;
 import udmi.schema.Credential.Key_format;
 import udmi.schema.ExecutionConfiguration;
 import udmi.schema.FamilyLocalnetModel;
+import udmi.schema.IotAccess.IotProvider;
 import udmi.schema.LocalnetModel;
 import udmi.schema.Metadata;
 import udmi.schema.Parent;
@@ -556,6 +557,30 @@ public class RegistrarTest {
         1, pushedModels.get(0).credentials.size());
     assertEquals("Pushed CloudModel credential format should be ES256",
         Key_format.ES_256, pushedModels.get(0).credentials.get(0).key_format);
+  }
+
+  @Test
+  public void grefPreservesRegistryIdUserNameTest() {
+    new Registrar().processArgs(
+        ImmutableList.of(MOCK_SITE, "//gref/" + MOCK_PROJECT + "+" + REGISTRY_ID));
+    File registrarConf = new File("out/registrar_conf.json");
+    ExecutionConfiguration writtenConf =
+        JsonUtil.loadFileRequired(ExecutionConfiguration.class, registrarConf);
+    assertEquals("gref should remain gref", IotProvider.GREF, writtenConf.iot_provider);
+    assertEquals("gref should preserve registry_id user_name",
+        REGISTRY_ID, writtenConf.user_name);
+  }
+
+  @Test
+  public void grefPreservesExplicitUserNameTest() {
+    new Registrar().processArgs(
+        ImmutableList.of(MOCK_SITE, "//gref/" + MOCK_PROJECT + "+custom-user"));
+    File registrarConf = new File("out/registrar_conf.json");
+    ExecutionConfiguration writtenConf =
+        JsonUtil.loadFileRequired(ExecutionConfiguration.class, registrarConf);
+    assertEquals("gref should remain gref", IotProvider.GREF, writtenConf.iot_provider);
+    assertEquals("gref should preserve explicit user_name",
+        "custom-user", writtenConf.user_name);
   }
 
   private Boolean isNotBlocking(MockAction action) {
