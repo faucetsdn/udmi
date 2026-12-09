@@ -45,10 +45,10 @@ public class CommandLineProcessorTest {
 
     List<String> remaining = processor.processArgs(args);
 
+    assertEquals("positional args", List.of("AHU-1", "AHU-2"), remaining);
     assertEquals("reflect_topic value", "udmi_reflect+zz-tri-fecta", target.reflectTopic);
     assertEquals("short option value", "_0", target.suffix);
     assertTrue("boolean long option", target.flag);
-    assertEquals("positional args", List.of("AHU-1", "AHU-2"), remaining);
   }
 
   @Test
