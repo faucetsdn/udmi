@@ -1,6 +1,7 @@
 package com.google.bos.udmi.service.access;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -12,6 +13,8 @@ import com.clearblade.cloud.iot.v1.devicetypes.Device;
 import com.google.bos.udmi.service.messaging.impl.MessageTestCore;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.udmi.util.MetadataMapKeys;
+import java.util.HashMap;
 import java.util.Map;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
@@ -58,6 +61,40 @@ class ClearBladeIotAccessProviderTest extends MessageTestCore {
     CloudModel cloudModel = provider.listDevices(TEST_REGISTRY, null);
     assertEquals(1, cloudModel.device_ids.size(), "number of listed devices");
     assertTrue(cloudModel.device_ids.containsKey(TEST_DEVICE), "listed device name");
+  }
+
+  @Test
+  void limitMetadataSizesRedactsValuesOver32KbWithoutMutatingInput() {
+    String withinLimit = "a".repeat(ClearBladeIotAccessProvider.METADATA_SIZE_LIMIT);
+    String overLimit = "b".repeat(ClearBladeIotAccessProvider.METADATA_SIZE_LIMIT + 1);
+    Map<String, String> input = new HashMap<>();
+    input.put("small", withinLimit);
+    input.put(MetadataMapKeys.UDMI_METADATA, overLimit);
+
+    Map<String, String> bounded = ClearBladeIotAccessProvider.limitMetadataSizes(input);
+
+    assertEquals(withinLimit, bounded.get("small"));
+    assertEquals(ClearBladeIotAccessProvider.REDACTED_MESSAGE,
+        bounded.get(MetadataMapKeys.UDMI_METADATA));
+    assertEquals(overLimit, input.get(MetadataMapKeys.UDMI_METADATA),
+        "caller map should not be mutated");
+    assertNull(ClearBladeIotAccessProvider.limitMetadataSizes(null));
+  }
+
+  @Test
+  void limitMetadataSizesCountsUtf8EncodedBytes() {
+    // 16,384 '°' chars = 32,768 UTF-8 bytes (> 32,767 byte limit).
+    String utf8Over32Kb = "°".repeat(16384);
+    String utf8Within32Kb = "°".repeat(16383) + "a";
+    Map<String, String> input = new HashMap<>();
+    input.put("ok", utf8Within32Kb);
+    input.put(MetadataMapKeys.UDMI_METADATA, utf8Over32Kb);
+
+    Map<String, String> bounded = ClearBladeIotAccessProvider.limitMetadataSizes(input);
+
+    assertEquals(utf8Within32Kb, bounded.get("ok"));
+    assertEquals(ClearBladeIotAccessProvider.REDACTED_MESSAGE,
+        bounded.get(MetadataMapKeys.UDMI_METADATA));
   }
 
   private DevicesListResponse makeDevicesListResponse(InvocationOnMock invocation) {

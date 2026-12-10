@@ -74,6 +74,7 @@ import com.clearblade.cloud.iot.v1.utils.ByteString;
 import com.clearblade.cloud.iot.v1.utils.LogLevel;
 import com.google.bos.udmi.service.core.ReflectProcessor;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Utf8;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
@@ -125,6 +126,8 @@ public class ClearBladeIotAccessProvider extends IotAccessBase {
   );
   private static final String RESOURCE_EXISTS = "-2";
   private static final String BLOCKED_FIELD_MASK = "blocked";
+  static final int METADATA_SIZE_LIMIT = 32767;
+  static final String REDACTED_MESSAGE = "REDACTED DUE TO SIZE LIMIT";
   private static final String UPDATE_FIELD_MASK = "blocked,credentials,metadata";
   private static final String METADATA_FIELD_MASK = "metadata";
   private static final GatewayConfig NON_GATEWAY_CONFIG = new GatewayConfig();
@@ -315,10 +318,21 @@ public class ClearBladeIotAccessProvider extends IotAccessBase {
         .setCredentials(convertUdmi(cloudModel.credentials))
         .setGatewayConfig(cloudModel.resource_type == GATEWAY ? GATEWAY_CONFIG : NON_GATEWAY_CONFIG)
         .setLogLevel(LogLevel.LOG_LEVEL_UNSPECIFIED)
-        .setMetadata(cloudModel.metadata)
+        .setMetadata(limitMetadataSizes(cloudModel.metadata))
         .setNumId(cloudModel.num_id)
         .setId(deviceId)
         .build();
+  }
+
+  static Map<String, String> limitMetadataSizes(Map<String, String> metadata) {
+    if (metadata == null) {
+      return null;
+    }
+    Map<String, String> bounded = new HashMap<>(metadata.size());
+    metadata.forEach((key, value) -> bounded.put(key,
+        value != null && Utf8.encodedLength(value) > METADATA_SIZE_LIMIT
+            ? REDACTED_MESSAGE : value));
+    return bounded;
   }
 
   private CloudModel convertFull(Device deviceRaw) {
@@ -650,7 +664,7 @@ public class ClearBladeIotAccessProvider extends IotAccessBase {
     String deviceId = builder.getId();
     CloudModel model = fetchDevice(registryId, deviceId);
     model.metadata.putAll(builder.getMetadata());
-    builder.setMetadata(model.metadata);
+    builder.setMetadata(limitMetadataSizes(model.metadata));
     CloudModel cloudModel = updateDevice(registryId, builder.build(), METADATA_FIELD_MASK);
     cloudModel.operation = ModelOperation.MODIFY;
     cloudModel.gateway = model.gateway;

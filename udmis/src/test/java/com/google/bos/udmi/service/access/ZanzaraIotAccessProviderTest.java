@@ -770,6 +770,38 @@ class ZanzaraIotAccessProviderTest {
     }
   }
 
+  @Test
+  void testGatewayFetchUsesPartialBoundDeviceLookupsWithoutParsingMetadata() {
+    String gwId = "test-gateway";
+    store.put("r/test-reg/d/" + gwId + ":resource_type", "GATEWAY");
+    store.put("r/test-reg/d/" + gwId + "/c/bound_devices:" + TEST_DEVICE, "bound");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":bound_to", gwId);
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":bind_status", "bound");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":resource_type", "PROXIED");
+    // Unparseable metadata_str would fail full fetchDevice(), proving listBoundDevices uses
+    // fetchDevicePartial() and does not deserialize bound device metadata blobs.
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":metadata_str", "NOT_VALID_JSON");
+
+    CloudModel gateway = provider.fetchDevice(TEST_REGISTRY, gwId);
+
+    assertNotNull(gateway.gateway);
+    assertEquals(List.of(TEST_DEVICE), gateway.gateway.proxy_ids);
+  }
+
+  @Test
+  void testGatewayFetchStillRejectsBoundGatewayDevice() {
+    String gwId = "test-gateway";
+    String nestedGwId = "nested-gateway";
+    store.put("r/test-reg/d/" + gwId + ":resource_type", "GATEWAY");
+    store.put("r/test-reg/d/" + gwId + "/c/bound_devices:" + nestedGwId, "bound");
+    store.put("r/test-reg/d/" + nestedGwId + ":bound_to", gwId);
+    store.put("r/test-reg/d/" + nestedGwId + ":bind_status", "bound");
+    store.put("r/test-reg/d/" + nestedGwId + ":resource_type", "GATEWAY");
+
+    IllegalStateException err = assertThrows(IllegalStateException.class,
+        () -> provider.fetchDevice(TEST_REGISTRY, gwId));
+    assertTrue(err.getMessage().contains("Gateways found in gateway lookup of " + gwId));
+  }
 
   class FakeDataRef extends DataRef {
     private final Map<String, String> data;

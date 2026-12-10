@@ -292,7 +292,7 @@ class ModelDiscoveryHandlerTest implements MessageContinuation {
   }
 
   @Test
-  void midExportFailureReportsPartialActiveCountAndDeviceContext() {
+  void midExportDeviceFailureContinuesAndEmitsEndMarker() {
     CloudModel listResult = new CloudModel();
     listResult.device_ids = new HashMap<>();
     listResult.device_ids.put("AHU-1", makeDeviceListEntry(false));
@@ -303,19 +303,83 @@ class ModelDiscoveryHandlerTest implements MessageContinuation {
     doReturn(makeCloudDevice("AHU-1", null)).when(iotAccess).fetchDevice(TEST_REGISTRY, "AHU-1");
     doThrow(new RuntimeException("Corrupt JSON"))
         .when(iotAccess).fetchDevice(TEST_REGISTRY, "AHU-2");
+    doReturn(makeCloudDevice("AHU-3", null)).when(iotAccess).fetchDevice(TEST_REGISTRY, "AHU-3");
 
     ModelDiscoveryHandler.processDiscoveryConfig(controlProcessor, config);
 
     List<Object> outMessages = publishMessageCapture.getAllValues();
-    // ACTIVE state + start(0) + AHU-1(1) + ERROR STOPPED state (no end marker)
-    assertEquals(4, outMessages.size(), "expected partial stream without end marker");
-    DiscoveryState errorState = (DiscoveryState) outMessages.get(3);
+    // ACTIVE state + start(0) + AHU-1(1) + AHU-2 error(2) + AHU-3(3) + end(-4) + STOPPED state
+    assertEquals(7, outMessages.size(), "expected full stream including end marker and STOPPED");
+
+    DiscoveryEvents dev1 = (DiscoveryEvents) outMessages.get(2);
+    assertEquals("AHU-1", dev1.addr);
+    assertEquals(1, dev1.event_no);
+    assertNotNull(dev1.model);
+    assertNull(dev1.status);
+
+    DiscoveryEvents dev2 = (DiscoveryEvents) outMessages.get(3);
+    assertEquals("AHU-2", dev2.addr);
+    assertEquals(2, dev2.event_no);
+    assertNull(dev2.model);
+    assertNotNull(dev2.status);
+    assertEquals(Level.ERROR.value(), dev2.status.level);
+    assertTrue(dev2.status.message.contains(TEST_REGISTRY + "/AHU-2"),
+        "device error should identify failing device: " + dev2.status.message);
+
+    DiscoveryEvents dev3 = (DiscoveryEvents) outMessages.get(4);
+    assertEquals("AHU-3", dev3.addr);
+    assertEquals(3, dev3.event_no);
+    assertNotNull(dev3.model);
+    assertNull(dev3.status);
+
+    DiscoveryEvents endMarker = (DiscoveryEvents) outMessages.get(5);
+    assertEquals(-4, endMarker.event_no);
+
+    DiscoveryState errorState = (DiscoveryState) outMessages.get(6);
     FamilyDiscoveryState iotState = errorState.families.get(ProtocolFamily.IOT);
     assertEquals(Phase.STOPPED, iotState.phase);
-    assertEquals(1, iotState.active_count, "active_count reflects emitted devices before failure");
+    assertEquals(3, iotState.active_count, "active_count reflects all active devices scanned");
     assertEquals(Level.ERROR.value(), iotState.status.level);
+    assertTrue(iotState.status.message.contains("1/3"),
+        "summary should include failed device count: " + iotState.status.message);
     assertTrue(iotState.status.message.contains(TEST_REGISTRY + "/AHU-2"),
-        "error message should identify failing device: " + iotState.status.message);
+        "summary should identify first failing device: " + iotState.status.message);
+  }
+
+  @Test
+  void redactedAndMalformedMetadataDoNotAbortRegistryScan() {
+    CloudModel listResult = new CloudModel();
+    listResult.device_ids = new HashMap<>();
+    listResult.device_ids.put("CT-1", makeDeviceListEntry(false));
+    listResult.device_ids.put("CT-123", makeDeviceListEntry(false));
+    listResult.device_ids.put("VAV-1", makeDeviceListEntry(false));
+    doReturn(listResult).when(iotAccess).listDevices(eq(TEST_REGISTRY), eq(null));
+
+    CloudModel redactedDevice = new CloudModel();
+    redactedDevice.metadata = Map.of(MetadataMapKeys.UDMI_METADATA, "REDACTED DUE TO SIZE LIMIT");
+    doReturn(makeCloudDevice("CT-1", null)).when(iotAccess).fetchDevice(TEST_REGISTRY, "CT-1");
+    doReturn(redactedDevice).when(iotAccess).fetchDevice(TEST_REGISTRY, "CT-123");
+    doReturn(makeCloudDevice("VAV-1", null)).when(iotAccess).fetchDevice(TEST_REGISTRY, "VAV-1");
+
+    ModelDiscoveryHandler.processDiscoveryConfig(controlProcessor, config);
+
+    List<Object> outMessages = publishMessageCapture.getAllValues();
+    assertEquals(7, outMessages.size());
+
+    DiscoveryEvents redactedEvent = (DiscoveryEvents) outMessages.get(3);
+    assertEquals("CT-123", redactedEvent.addr);
+    assertNull(redactedEvent.model);
+    assertNotNull(redactedEvent.status);
+    assertEquals(Level.ERROR.value(), redactedEvent.status.level);
+    assertTrue(redactedEvent.status.message.contains(TEST_REGISTRY + "/CT-123"));
+
+    DiscoveryEvents vavEvent = (DiscoveryEvents) outMessages.get(4);
+    assertEquals("VAV-1", vavEvent.addr);
+    assertNotNull(vavEvent.model);
+    assertNull(vavEvent.status);
+
+    DiscoveryEvents endMarker = (DiscoveryEvents) outMessages.get(5);
+    assertEquals(-4, endMarker.event_no);
   }
 
   @Test
