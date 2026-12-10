@@ -194,7 +194,8 @@ standard `https://` or `data:` URLs rather than `downloads://`.
 4. **Verification, Apply & Deterministic Failure Handling (`state.blobset`)**:
    * **Unsolicited message guard**: The device **MUST** ignore any `downloads/blobset` message
      unless `config.blobset.blobs.<blob>` exists, declares `url == "downloads://blobset/<blob>"`,
-     and has a matching `generation`.
+     has a matching `generation`, and the device is currently in `phase: "fetch"` for that
+     `generation`.
    * **Happy path**: Once chunks `1 .. N` and `event_no = -(N + 1)` with `sha256` arrive, the
      device verifies that the SHA-256 digest of the concatenated decoded bytes matches both the EOF
      `sha256` and `config.blobset.blobs.<blob>.sha256`. It then transitions to `phase: "apply"`
@@ -206,9 +207,12 @@ standard `https://` or `data:` URLs rather than `downloads://`.
      `config.blobset.blobs.<blob>.generation` changes).
    * **Transient failure & retry (deterministic)**: On missing chunks at EOF, a `sha256` mismatch,
      sequence integrity error, or bounded receive timeout, the device **MUST** discard buffered
-     chunks and remain in `phase: "fetch"` with an error `status` so the cloud can redeliver after
-     the hold-off window. Once the device's bounded retry limit is exhausted, it transitions
-     terminally to `phase: "final"` with an error `status`.
+     chunks and actively republish `state` in `phase: "fetch"` with an error `status` so the cloud
+     can redeliver. The device's retry timeout **MUST** exceed the cloud's delivery hold-off window
+     (for example, at least 15 seconds vs. a 5–10 second hold-off) so retries are neither
+     suppressed by the hold-off window nor stalled waiting for an unrelated `state` update. Once
+     the device's bounded retry limit is exhausted, it transitions terminally to `phase: "final"`
+     with an error `status`.
 
 ### Blob Keys & Lifecycle
 
