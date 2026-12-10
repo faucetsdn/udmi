@@ -148,9 +148,73 @@ For discovery trace captures, the [discovery](discovery.md) setup flow establish
 }
 ```
 
+#### Abort Marker (`event_no < 0` with `status`)
+
+<!--example:uploads_discovery/abort.json-->
+```json
+{
+  "timestamp": "2026-09-22T08:00:12Z",
+  "version": "1.5.7",
+  "generation": "2026-09-22T08:00:00Z",
+  "family": "bacnet",
+  "scan": "bacnet_trace",
+  "event_no": -4,
+  "status": {
+    "message": "Capture interface eth0 link down",
+    "category": "discovery.family.scan",
+    "timestamp": "2026-09-22T08:00:12Z",
+    "level": 500
+  }
+}
+```
+
 ---
 
 ## `downloads` (Cloud → Device)
+
+`downloads` carries ephemeral cloud-to-device transfers on `{topic_prefix}/downloads/<subFolder>`,
+framed by `config.<subFolder>` and `state.<subFolder>`.
+
+### Framing Flow
+
+1. **Config Notification (`config.<subFolder>`)**: The cloud declares the desired transfer with
+   non-secret metadata, a `generation` timestamp, and the expected `sha256` digest of the complete
+   decoded payload.
+2. **Device Fetch Signal (`state.<subFolder>`, `phase: "fetch"`)**:
+   * When the device observes a `downloads` reference whose `generation` is not yet loaded in memory
+     (including after a reboot or crash), it publishes `state` with `phase: "fetch"` and the target
+     `generation`.
+   * Because `state` is sticky and shared across subblocks, unrelated `state` updates will
+     republish `phase: "fetch"` while a transfer is active. Cloud publishers **SHOULD** apply a
+     per-`(device, target, generation)` delivery hold-off window (e.g. 5–10 seconds) to suppress
+     duplicate sends from unrelated `state` publishes, while redelivering when `phase: "fetch"`
+     persists past that window after a dropped QoS 0 frame.
+3. **Ephemeral Delivery (`{topic_prefix}/downloads/<subFolder>`)**:
+   * Upon observing `phase == "fetch"`, the cloud publishes chunks `event_no = 1 .. N` followed by
+     `event_no = -(N + 1)` with **`QoS = 0` and `retain = false`**.
+   * The device **MUST** subscribe to `{topic_prefix}/downloads/#` with **`QoS = 0`**.
+4. **Verification, Apply & Deterministic Failure Handling (`state.<subFolder>`)**:
+   * **Unsolicited message guard**: The device **MUST** ignore any `downloads` message unless the
+     corresponding `config` entry declares a matching `downloads://` reference and `generation`, and
+     the device is currently in `phase: "fetch"` for that `generation`.
+   * **Happy path**: Once chunks `1 .. N` and `event_no = -(N + 1)` with `sha256` arrive, the
+     device verifies that the SHA-256 digest of the concatenated decoded bytes matches both the EOF
+     `sha256` and the `config` `sha256`. It then transitions to `phase: "apply"` while loading the
+     payload into its handler, and reports `phase: "final"` on completion.
+   * **Terminal abort (deterministic)**: On receiving an abort marker (`event_no < 0` with
+     `status`, `level >= 500`), the device **MUST** discard buffered chunks and transition
+     **terminally** to `phase: "final"` with that `status` (it does not retry until
+     `config` `generation` changes).
+   * **Transient failure & retry (deterministic)**: On missing chunks at EOF, a `sha256` mismatch,
+     sequence integrity error, or bounded receive timeout, the device **MUST** discard buffered
+     chunks and actively republish `state` in `phase: "fetch"` with an error `status` so the cloud
+     can redeliver. The device's retry timeout **MUST** exceed the cloud's delivery hold-off window
+     (for example, at least 15 seconds vs. a 5–10 second hold-off) so retries are neither
+     suppressed by the hold-off window nor stalled waiting for an unrelated `state` update. Once
+     the device's bounded retry limit is exhausted, it transitions terminally to `phase: "final"`
+     with an error `status`.
+
+### `downloads/blobset` Profile
 
 **Schema:** [`downloads_blobset.json`](../../schema/downloads_blobset.json)
 ([_🧬schema_](../../gencode/docs/downloads_blobset.html))
@@ -161,63 +225,17 @@ blobs as opaque byte streams verified by `sha256`. A single-chunk blob uses two 
 (`event_no = 1` and `event_no = -2`); an empty blob (`N = 0`) uses a single message
 (`event_no = -1` with the empty-byte `sha256`).
 
-### Scope & Persistence Model
-
-`downloads://blobset/<key>` is intended for **ephemeral, RAM-only blobs** (such as `tls_client_key`
-or short-lived API tokens) that are never written to durable storage and are re-fetched after a
-reboot or crash. Durable system blobs with persisted reconfiguration semantics—such as
-`_iot_endpoint_config` (see [Endpoint Reconfiguration](sequences/endpoint_reconfiguration.md))—use
-standard `https://` or `data:` URLs rather than `downloads://`.
-
-### Framing, Fetch & Recovery Flow (`downloads/blobset`)
-
-1. **Config Notification (`config.blobset`)**:
-   * The cloud publishes `config.blobset.blobs.<key>` with non-secret metadata:
-     * `phase`: `"final"`
-     * `generation`: RFC 3339 UTC timestamp uniquely identifying this blob version
-     * `sha256`: 64-character lowercase hex SHA-256 digest of the complete decoded blob bytes
-     * `url`: `"downloads://blobset/<key>"`
-2. **Device Fetch Signal (`state.blobset`, `phase: "fetch"`)**:
-   * When the device observes a `downloads://blobset/<key>` URL whose `generation` is not yet
-     loaded in memory (including after a reboot or crash), it publishes
-     `state.blobset.blobs.<key> = { "phase": "fetch", "generation": "<T>" }`.
-   * Because `state` is sticky and shared across subblocks, unrelated `state` updates will
-     republish `phase: "fetch"` while a transfer is active. Cloud publishers **SHOULD** apply a
-     per-`(device, blob, generation)` delivery hold-off window (e.g. 5–10 seconds) to suppress
-     duplicate sends from unrelated `state` publishes, while redelivering when `phase: "fetch"`
-     persists past that window after a dropped QoS 0 frame.
-3. **Ephemeral Delivery (`{topic_prefix}/downloads/blobset`)**:
-   * Upon observing `state.blobset.blobs.<key>.phase == "fetch"`, the cloud publishes chunks
-     `event_no = 1 .. N` followed by `event_no = -(N + 1)` to `{topic_prefix}/downloads/blobset`
-     with `blob: "<key>"`, `generation: "<T>"`, and **`QoS = 0, retain = false`**.
-   * The device **MUST** subscribe to `{topic_prefix}/downloads/#` with **`QoS = 0`**.
-4. **Verification, Apply & Deterministic Failure Handling (`state.blobset`)**:
-   * **Unsolicited message guard**: The device **MUST** ignore any `downloads/blobset` message
-     unless `config.blobset.blobs.<blob>` exists, declares `url == "downloads://blobset/<blob>"`,
-     has a matching `generation`, and the device is currently in `phase: "fetch"` for that
-     `generation`.
-   * **Happy path**: Once chunks `1 .. N` and `event_no = -(N + 1)` with `sha256` arrive, the
-     device verifies that the SHA-256 digest of the concatenated decoded bytes matches both the EOF
-     `sha256` and `config.blobset.blobs.<blob>.sha256`. It then transitions to `phase: "apply"`
-     while loading the blob into its handler, and reports
-     `state.blobset.blobs.<blob> = { "phase": "final", "generation": "<T>" }` on completion.
-   * **Terminal abort (deterministic)**: On receiving an abort marker (`event_no < 0` with
-     `status`, `level >= 500`), the device **MUST** discard buffered chunks and transition
-     **terminally** to `phase: "final"` with that `status` (it does not retry until
-     `config.blobset.blobs.<blob>.generation` changes).
-   * **Transient failure & retry (deterministic)**: On missing chunks at EOF, a `sha256` mismatch,
-     sequence integrity error, or bounded receive timeout, the device **MUST** discard buffered
-     chunks and actively republish `state` in `phase: "fetch"` with an error `status` so the cloud
-     can redeliver. The device's retry timeout **MUST** exceed the cloud's delivery hold-off window
-     (for example, at least 15 seconds vs. a 5–10 second hold-off) so retries are neither
-     suppressed by the hold-off window nor stalled waiting for an unrelated `state` update. Once
-     the device's bounded retry limit is exhausted, it transitions terminally to `phase: "final"`
-     with an error `status`.
-
-### Blob Keys & Lifecycle
-
-* Custom ephemeral blobs use non-underscore snake-case keys matching
-  `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` (e.g. `tls_client_key`).
+* **Scope & persistence model**: `downloads://blobset/<key>` is intended for **ephemeral, RAM-only
+  blobs** (such as `tls_client_key` or short-lived API tokens) that are never written to durable
+  storage and are re-fetched after a reboot or crash. Durable system blobs with persisted
+  reconfiguration semantics—such as `_iot_endpoint_config` (see
+  [Endpoint Reconfiguration](sequences/endpoint_reconfiguration.md))—use standard `https://` or
+  `data:` URLs rather than `downloads://`.
+* **Config framing**: The cloud sets `config.blobset.blobs.<key>` with `phase: "final"`,
+  `generation`, `sha256`, and `url: "downloads://blobset/<key>"`.
+* **Blob keys**: Custom ephemeral blobs use non-underscore snake-case keys matching
+  `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` (e.g. `tls_client_key`). Every `downloads/blobset` message
+  **MUST** carry `blob: "<key>"` matching `config.blobset.blobs.<key>`.
 * **Updates**: When rotating a blob, the cloud updates `config.blobset.blobs.<key>` with a new
   `generation` and `sha256` first, and waits for `state.blobset.blobs.<key>` with `phase: "fetch"`
   and the new `generation` before publishing the new `downloads/blobset` transfer.
@@ -227,15 +245,39 @@ standard `https://` or `data:` URLs rather than `downloads://`.
   is in progress, the device **MUST** discard partial chunks for the superseded `generation` and
   report `phase: "fetch"` for the new `generation`.
 
-### Gateway & Proxy Semantics
+#### Config Notification (`config.blobset`)
 
-* **Secret-bearing `downloads`**: `downloads/blobset` is scoped to direct MQTT devices. Secret
-  payloads are not proxied through gateways unless explicitly authorized by deployment security
-  policy under the [Gateway](gateway.md) trust model.
-* **Proxied `uploads`**: Gateways performing non-secret `uploads` on behalf of bound proxy devices
-  follow standard gateway attach and `{topic_prefix}` routing rules in [Gateway](gateway.md).
+<!--example:config_blobset/downloads_uri.json-->
+```json
+{
+  "version": "1.5.7",
+  "timestamp": "2026-09-22T08:00:00Z",
+  "blobs": {
+    "tls_client_key": {
+      "phase": "final",
+      "url": "downloads://blobset/tls_client_key",
+      "sha256": "a20242e4638c4141b367c195a7aa09cb53d2a9e63a7c61a73d6ab371da302608",
+      "generation": "2026-09-22T08:00:00Z"
+    }
+  }
+}
+```
 
-### `downloads/blobset` Examples
+#### Fetch Signal (`state.blobset`, `phase: "fetch"`)
+
+<!--example:state_blobset/downloads_fetch.json-->
+```json
+{
+  "version": "1.5.7",
+  "timestamp": "2026-09-22T08:00:01Z",
+  "blobs": {
+    "tls_client_key": {
+      "phase": "fetch",
+      "generation": "2026-09-22T08:00:00Z"
+    }
+  }
+}
+```
 
 #### Data Chunk (`event_no = 1`, `tls_client_key`)
 
@@ -264,3 +306,32 @@ standard `https://` or `data:` URLs rather than `downloads://`.
   "sha256": "a20242e4638c4141b367c195a7aa09cb53d2a9e63a7c61a73d6ab371da302608"
 }
 ```
+
+#### Abort Marker (`event_no = -1` with `status`)
+
+<!--example:downloads_blobset/abort.json-->
+```json
+{
+  "timestamp": "2026-09-22T08:00:02Z",
+  "version": "1.5.7",
+  "generation": "2026-09-22T08:00:00Z",
+  "blob": "discovery_auth",
+  "event_no": -1,
+  "status": {
+    "message": "Blob source unavailable",
+    "category": "blobset.blob.fetch",
+    "timestamp": "2026-09-22T08:00:02Z",
+    "level": 500
+  }
+}
+```
+
+---
+
+## Gateway & Proxy Semantics
+
+* **Secret-bearing `downloads`**: `downloads/blobset` is scoped to direct MQTT devices. Secret
+  payloads are not proxied through gateways unless explicitly authorized by deployment security
+  policy under the [Gateway](gateway.md) trust model.
+* **Proxied `uploads`**: Gateways performing non-secret `uploads` on behalf of bound proxy devices
+  follow standard gateway attach and `{topic_prefix}` routing rules in [Gateway](gateway.md).

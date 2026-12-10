@@ -79,7 +79,13 @@ Granular observability relies on consistent telemetry. When tracking the lifecyc
 | **`blobset.blob.abort`** | `NOTICE`| Information: The active download or update process was canceled by the cloud or aborted locally. |
 | **`blobset.blob.rollback`** | `NOTICE`| Information: A problem was detected post-apply, and the device is rolling back to the previous version. |
 
-For ephemeral `downloads://blobset/<key>` transfers (see [Uploads and Downloads](uploads_downloads.md)), devices map lifecycle milestones onto these same categories: emit `blobset.blob.receive` when accepting a new `generation`, `blobset.blob.fetch` (`DEBUG`) when entering `phase: "fetch"` (including post-reboot re-acquisition) and `blobset.blob.fetch` (`ERROR`) on QoS 0 receive timeouts, `blobset.blob.parse` (`DEBUG`/`ERROR`) during SHA-256 verification and reassembly, `blobset.blob.apply` (`NOTICE`/`ERROR`) upon transitioning to `phase: "apply"`, and `blobset.blob.abort` (`NOTICE`) when a terminal abort marker or config removal cancels an active transfer.
+For ephemeral `downloads://blobset/<key>` transfers (see [Uploads and Downloads](uploads_downloads.md)), devices map lifecycle milestones onto these same categories:
+
+* **`blobset.blob.receive`** (`DEBUG`): Emitted when accepting a new `generation`.
+* **`blobset.blob.fetch`** (`DEBUG`/`ERROR`): Emitted as `DEBUG` when entering `phase: "fetch"` (including post-reboot re-acquisition) and as `ERROR` on QoS 0 receive timeouts.
+* **`blobset.blob.parse`** (`DEBUG`/`ERROR`): Emitted during chunk reassembly and SHA-256 verification.
+* **`blobset.blob.apply`** (`NOTICE`/`ERROR`): Emitted upon transitioning to `phase: "apply"`.
+* **`blobset.blob.abort`** (`NOTICE`): Emitted when a terminal abort marker or config removal cancels an active transfer.
 
 ---
 
