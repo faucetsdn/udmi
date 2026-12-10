@@ -47,11 +47,7 @@ def parse_project_spec(project_spec, site_config):
   cloud_region = site_config.get("cloud_region") or "us-central1"
   registry_id = f"{udmi_prefix}{registry_base}"
 
-  if iot_provider == "gbos":
-    host = "mqtt.bos.goog"
-    port = 8883
-    auth_mechanism = "jwt_gcp"
-  elif iot_provider in ("gcp", "gref"):
+  if iot_provider in ("gcp", "gref"):
     host = "mqtt.googleapis.com"
     port = 8883
     auth_mechanism = "jwt_gcp"
@@ -146,28 +142,56 @@ def generate_spotter_config(  # pylint: disable=too-many-positional-arguments,to
   algorithm = "ES256" if is_ec else "RS256"
 
   # Inspect device metadata if available
+  bacnet_device_id = None
   metadata_path = os.path.join(device_dir, "metadata.json")
   if os.path.isfile(metadata_path):
     try:
       with open(metadata_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
-      auth_type = meta.get("cloud", {}).get("auth_type") or meta.get(
-          "auth_type"
-      )
+    except (json.JSONDecodeError, OSError) as err:
+      raise ValueError(
+          f"Failed to parse device metadata at {metadata_path}: {err}"
+      ) from err
+
+    if isinstance(meta, dict):
+      cloud_meta = meta.get("cloud") or {}
+      auth_type = (
+          cloud_meta.get("auth_type")
+          if isinstance(cloud_meta, dict)
+          else None
+      ) or meta.get("auth_type")
       if auth_type:
         if "ES256" in auth_type:
           algorithm = "ES256"
         elif "RS256" in auth_type:
           algorithm = "RS256"
-      if not bacnet_ip:
-        bacnet_ip = (
-            meta.get("localnet", {})
-            .get("families", {})
-            .get("bacnet", {})
-            .get("ip")
+      localnet_meta = meta.get("localnet") or {}
+      families_meta = (
+          localnet_meta.get("families")
+          if isinstance(localnet_meta, dict)
+          else {}
+      ) or {}
+      bacnet_meta = (
+          families_meta.get("bacnet")
+          if isinstance(families_meta, dict)
+          else {}
+      )
+      if isinstance(bacnet_meta, dict):
+        if not bacnet_ip:
+          bacnet_ip = bacnet_meta.get("ip")
+        raw_bacnet_addr = bacnet_meta.get("addr")
+        raw_addr_str = (
+            str(raw_bacnet_addr) if raw_bacnet_addr is not None else ""
         )
-    except Exception:  # pylint: disable=broad-exception-caught
-      pass
+        if (
+            raw_bacnet_addr is not None
+            and not isinstance(raw_bacnet_addr, bool)
+            and raw_addr_str.isascii()
+            and raw_addr_str.isdigit()
+        ):
+          addr_int = int(raw_addr_str)
+          if 0 <= addr_int < 4194303:
+            bacnet_device_id = addr_int
 
   ca_file = None
   if parsed_spec["iot_provider"] == "mqtt":
@@ -176,6 +200,8 @@ def generate_spotter_config(  # pylint: disable=too-many-positional-arguments,to
   bacnet_section = {}
   if bacnet_ip:
     bacnet_section["ip"] = bacnet_ip
+  if bacnet_device_id is not None:
+    bacnet_section["device_id"] = bacnet_device_id
 
   config = {
       "log_level": "INFO",

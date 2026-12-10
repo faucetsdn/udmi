@@ -11,7 +11,6 @@ from cryptography.hazmat.primitives import serialization
 import jwt
 import paho.mqtt.client as mqtt
 
-DEFAULT_GBOS_HOSTNAME = "mqtt.bos.goog"
 DEFAULT_REGION = "us-central1"
 DEFAULT_BRIDGE_PORT = 8883
 HASH_PASSWORD_LENGTH = 8
@@ -135,7 +134,7 @@ def load_private_key(key_path):
 
 
 def create_jwt(project_id, key_obj, lifetime_seconds=3600):
-    """Generates RS256 JWT for Cloud IoT / GBOS authentication."""
+    """Generates RS256 JWT for Cloud IoT authentication."""
     now = int(time.time())
     payload = {
         "iat": now,
@@ -175,22 +174,7 @@ class ButlerConnection:
         self.username = None
         self.password = None
 
-        if self.provider == "gbos":
-            self.host = DEFAULT_GBOS_HOSTNAME
-            self.port = self.port_override or DEFAULT_BRIDGE_PORT
-            self.is_tls = True
-            self.username = "unused"
-            if self.key_obj:
-                self.password = create_jwt(self.project, self.key_obj)
-            else:
-                print("Warning: No private key found for GBOS JWT signing", file=sys.stderr)
-            target_device = self.device_id or "UDMI-REFLECT"
-            self.client_id = (
-                f"projects/{self.project}/locations/{self.cloud_region}/"
-                f"registries/{self.actual_registry}/devices/{target_device}"
-            )
-
-        elif self.provider == "jwt":
+        if self.provider == "jwt":
             self.host = self.project
             self.port = self.port_override or DEFAULT_BRIDGE_PORT
             self.is_tls = True
@@ -230,11 +214,6 @@ class ButlerConnection:
 
     def get_discovery_topics(self, device_id):
         """Returns list of topics to publish discovery config for target device."""
-        if self.provider == "gbos":
-            return [
-                f"/devices/{device_id}/commands/discovery",
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
-            ]
         if self.provider == "jwt":
             return [
                 f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
@@ -247,11 +226,6 @@ class ButlerConnection:
 
     def get_model_topics(self, device_id):
         """Returns list of topics to publish model update for target device."""
-        if self.provider == "gbos":
-            return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system",
-                f"/devices/{device_id}/model",
-            ]
         if self.provider == "jwt":
             return [
                 f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system",
@@ -264,11 +238,6 @@ class ButlerConnection:
 
     def get_propose_topics(self, device_id, sub_folder="system"):
         """Returns list of topics to publish propose update for target device."""
-        if self.provider == "gbos":
-            return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",
-                f"/devices/{device_id}/propose",
-            ]
         if self.provider == "jwt":
             return [
                 f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",

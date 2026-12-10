@@ -31,7 +31,6 @@ A sequencer test class inherits from `SequenceBase` and defines `@Test` methods:
 2. **Examine Preconditions**: If the test requires specific metadata (e.g., points defined in `metadata.json` or gateway configuration), verify the device's site model using `inspect_site_model(site_model="...", device_id="...")`.
 3. **Resolve Target Endpoint**: If executing or reproducing the test, use canonical target specifications:
    - Local broker: `//mqtt/localhost:<port>` (requires active session).
-   - Cloud GBOS: `//gbos/<project>/<namespace>`
    - Cloud Reflector: `//gref/<project>/<namespace>+<user>`
    - Cloud PubSub: `//pubsub/<project>/<namespace>+<user>`
 4. **Dispatch Execution**: Call `run_sequencer_test(test_name="<test>", device_id="<device>", target_spec="<spec>")`.

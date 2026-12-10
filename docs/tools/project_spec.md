@@ -9,10 +9,10 @@ The Project Specification (`project_spec`) is a string format used by UDMI tools
 The string is evaluated according to the following regular expression:
 
 ```regex
-^(//([a-z]+)/)?([a-z-]+)(/([a-z0-9]+))?(\+([a-z0-9-]+))?$
+^(//([a-z]+)/)?([a-z0-9:@.-]+)(/([a-z0-9]+))?(\+([a-zA-Z0-9_.-]+))?$
 ```
 
-*Note: The actual implementation in Java uses `(//([a-z]+)/)?(([a-z-]+))(/([a-z0-9]+))?(\\+([a-z0-9-]+))?` with specific capture groups.*
+*Note: The actual implementation in Java uses `(//([a-z]+)/)?(([a-z0-9:@.-]+))(/([a-z0-9]+))?(\\+([a-zA-Z0-9_.-]+))?` with specific capture groups.*
 
 The structure can be conceptualized as:
 `[//provider/]project[/namespace][+user]`
@@ -23,16 +23,14 @@ The structure can be conceptualized as:
 The provider designates the primary IoT backend or protocol used by the tool.
 * **Optionality**: The code parses this as optional (`(//([a-z]+)/)?`). If omitted, the `ExecutionConfiguration`'s `iot_provider` will not be overridden by the project spec, although tools may assume a default based on external configurations.
 * **Supported Values**:
-  * `gbos`: Uses reflector client through the MQTT reflector (`UDMI-REFLECT`).
   * `gref`: Uses reflector client through GCP PubSub.
   * `mqtt`: Uses reflector client through an MQTT broker.
   * `pubsub`: Uses direct access through PubSub (primarily for `validator`).
-  * *Other valid schema values*: `local`, `dynamic`, `implicit`, `etcd`, `jwt`.
+  * *Other valid schema values*: `local`, `dynamic`, `implicit`, `zanzara`, `etcd`, `jwt`.
 
 #### `project` (Group 3/4, Required)
 The project identifier is the core mandatory component of the spec. Its specific meaning depends heavily on the chosen `provider`.
 * **Semantics by Provider**:
-  * `gbos`: Target GCP / IoT project ID.
   * `gref`, `pubsub`: GCP project ID.
   * `mqtt`: Broker hostname (e.g., `localhost`).
 * **Special Case (`no-site`)**: The exact string `no-site` is mapped to a null `project_id` internally, signaling the tool to operate entirely locally or disconnected from a remote project.
@@ -46,7 +44,7 @@ The namespace allows for multiple parallel instances within the same project.
 The user component suffix designates concurrent execution domains for different users on the same project without colliding on subscriptions or sessions.
 * **Supported vs. Unsupported**:
   * `gref`, `pubsub`: Supported. If not explicitly specified, defaults to `debug`.
-  * `gbos`, `mqtt`: **Not supported.** Specifying a user here will result in a runtime error or undefined behavior as only a single client connection is logically mapped.
+  * `mqtt`: **Not supported.** Specifying a user here will result in a runtime error or undefined behavior as only a single client connection is logically mapped.
 
 ---
 
@@ -62,16 +60,10 @@ While this document aims to be an authoritative specification, developers should
 
 1. **Provider Optionality**: Documentation historically implied `//provider/project` was mandatory. The regex `(//([a-z]+)/)?` allows dropping the provider (e.g., simply `my-project`). In such cases, the provider may default or fail depending on tool-specific initialization logic.
 2. **Additional Providers**: The tools accept a broader list of providers internally via the `IotProvider` enum (like `local`, `dynamic`, `etcd`, `jwt`) than what was originally formalized.
-3. **Regex Constraints**: The regex enforces strict alphanumeric characters for namespaces (`[a-z0-9]+`) and user segments (`[a-z0-9-]+`), ensuring valid resource IDs downstream. Hyphens are allowed in `project` and `user` but excluded from `namespace`.
+3. **Regex Constraints**: The regex enforces strict alphanumeric characters for namespaces (`[a-z0-9]+`) and valid resource characters for user segments (`[a-zA-Z0-9_.-]+`), ensuring valid resource IDs downstream. Hyphens are allowed in `project` and `user` but excluded from `namespace`.
 
 ## Examples
 
-* `//gbos/bos-platform-dev`
-  * IoT Core: _project_: `bos-platform-dev`, _registry_: `UDMI-REFLECT`, _device_: `ZZ-TRI-FECTA`
-* `//gbos/bos-platform-dev+debug`
-  * Error: user name not supported for provider `gbos`
-* `//gbos/bos-platform-dev/faucetsdn`
-  * IoT Core: _project_: `bos-platform-dev`, _registry_: `faucetsdn~UDMI-REFLECT`, _device_: `faucetsdn~ZZ-TRI-FECTA`
 * `//gref/bos-platform-dev`
   * PubSub topic: `projects/bos-platform-dev/topics/udmi_reflect`
   * PubSub subscription: `projects/bos-platform-dev/subscriptions/udmi_reply+debug` (Defaults to `debug`)

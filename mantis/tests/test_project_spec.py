@@ -20,9 +20,9 @@ def test_parse_project_spec_empty():
     assert res["is_cloud"] is False
 
 
-def test_parse_project_spec_gbos():
-    res = parse_project_spec("//gbos/bos-platform-dev/faucetsdn")
-    assert res["provider"] == "gbos"
+def test_parse_project_spec_gref():
+    res = parse_project_spec("//gref/bos-platform-dev/faucetsdn")
+    assert res["provider"] == "gref"
     assert res["project"] == "bos-platform-dev"
     assert res["namespace"] == "faucetsdn"
     assert res["is_cloud"] is True
@@ -60,8 +60,8 @@ def test_parse_project_spec_mqtt_url():
 
 
 def test_parse_project_spec_bridge_host():
-    res = parse_project_spec("//gbos/bos-platform-dev@mqtt.bos.goog")
-    assert res["provider"] == "gbos"
+    res = parse_project_spec("//gref/bos-platform-dev@mqtt.bos.goog")
+    assert res["provider"] == "gref"
     assert res["project"] == "bos-platform-dev"
     assert res["bridge_host"] == "mqtt.bos.goog"
     assert res["is_cloud"] is True
@@ -95,11 +95,11 @@ def test_normalize_project_spec():
     assert normalize_project_spec("//mqtt/localhost:18833") == "//mqtt/localhost:18833"
     assert normalize_project_spec("mqtt://localhost:18833") == "//mqtt/localhost:18833"
     assert normalize_project_spec("localhost:18833") == "//mqtt/localhost:18833"
-    assert normalize_project_spec("gbos/bos-platform-dev/faucetsdn") == "//gbos/bos-platform-dev/faucetsdn"
+    assert normalize_project_spec("gref/bos-platform-dev/faucetsdn") == "//gref/bos-platform-dev/faucetsdn"
     assert normalize_project_spec("gref/bos-platform-staging+user") == "//gref/bos-platform-staging+user"
     assert normalize_project_spec("pubsub/bos-platform-dev") == "//pubsub/bos-platform-dev"
-    assert normalize_project_spec("bos-platform-dev@mqtt.bos.goog") == "//gbos/bos-platform-dev@mqtt.bos.goog"
-    assert normalize_project_spec("bos-platform-staging") == "//gbos/bos-platform-staging"
+    assert normalize_project_spec("bos-platform-dev@mqtt.bos.goog") == "//jwt/bos-platform-dev@mqtt.bos.goog"
+    assert normalize_project_spec("bos-platform-staging") == "//gref/bos-platform-staging"
     assert normalize_project_spec("btesting") == "//mqtt/localhost:35300/btesting"
     assert normalize_project_spec("default") == "//mqtt/localhost:35950/default"
     assert normalize_project_spec("--") == "--"
@@ -118,7 +118,7 @@ def test_normalize_project_spec():
 
 
 def test_is_cloud_spec():
-    assert is_cloud_spec("//gbos/bos-platform-dev/faucetsdn") is True
+    assert is_cloud_spec("//gref/bos-platform-dev/faucetsdn") is True
     assert is_cloud_spec("//gref/bos-platform-staging+user") is True
     assert is_cloud_spec("//pubsub/bos-platform-dev") is True
     assert is_cloud_spec("//jwt/bos-platform-dev@mqtt.bos.goog") is True
@@ -140,9 +140,9 @@ def test_resolve_target_spec_precedence(tmp_path, monkeypatch):
     assert res == "//mqtt/localhost:28430"
 
     # 2. Environment variable TARGET_PROJECT
-    monkeypatch.setenv("TARGET_PROJECT", "//gbos/bos-platform-prod/faucetsdn")
+    monkeypatch.setenv("TARGET_PROJECT", "//gref/bos-platform-prod/faucetsdn")
     res = resolve_target_spec()
-    assert res == "//gbos/bos-platform-prod/faucetsdn"
+    assert res == "//gref/bos-platform-prod/faucetsdn"
     monkeypatch.delenv("TARGET_PROJECT")
 
     # 3. Environment variable PROJECT_SPEC
@@ -170,12 +170,12 @@ def test_resolve_target_spec_precedence(tmp_path, monkeypatch):
     cloud_site.mkdir()
     cfg_file = cloud_site / "cloud_iot_config.json"
     cfg_file.write_text(json.dumps({
-        "iot_provider": "gbos",
-        "project_id": "gbos-project-123",
+        "iot_provider": "gref",
+        "project_id": "gref-project-123",
         "udmi_namespace": "reg-abc",
     }), encoding="utf-8")
     res = resolve_target_spec(site_model=str(cloud_site))
-    assert res == "//gbos/gbos-project-123/reg-abc"
+    assert res == "//gref/gref-project-123/reg-abc"
 
     # 7. Default fallback
     res = resolve_target_spec()

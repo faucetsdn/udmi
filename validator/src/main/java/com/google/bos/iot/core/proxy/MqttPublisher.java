@@ -14,7 +14,6 @@ import static com.google.udmi.util.GeneralUtils.ifTrueGet;
 import static com.google.udmi.util.GeneralUtils.ifTrueThen;
 import static com.google.udmi.util.GeneralUtils.sha256;
 import static com.google.udmi.util.JsonUtil.getNowInstant;
-import static com.google.udmi.util.SiteModel.DEFAULT_GBOS_HOSTNAME;
 import static java.lang.String.format;
 import static java.time.Duration.between;
 import static java.util.Objects.requireNonNull;
@@ -157,7 +156,7 @@ public class MqttPublisher implements MessagePublisher {
       BiConsumer<String, String> onMessageCallback, Consumer<Throwable> onErrorCallback) {
     onMessage = onMessageCallback;
     onError = onErrorCallback;
-    iotProvider = ofNullable(config.iot_provider).orElse(IotProvider.GBOS);
+    iotProvider = ofNullable(config.iot_provider).orElse(IotProvider.JWT);
     projectId = config.project_id;
     cloudRegion = ofNullable(config.cloud_region).orElse(DEFAULT_REGION);
     registryId = MessagePublisher.getRegistryId(config);
@@ -190,7 +189,6 @@ public class MqttPublisher implements MessagePublisher {
     return catchOrElse(() -> executionConfiguration.reflector_endpoint.hostname,
         () -> switch (iotProvider) {
           case JWT -> requireNonNull(executionConfiguration.bridge_host, "missing bridge_host");
-          case GBOS -> DEFAULT_GBOS_HOSTNAME;
           case MQTT ->
               ofNullable(executionConfiguration.bridge_host)
                   .orElse(executionConfiguration.project_id);
@@ -246,7 +244,7 @@ public class MqttPublisher implements MessagePublisher {
 
   private String getTopicBase() {
     return switch (iotProvider) {
-      case ZANZARA, IMPLICIT, GBOS, JWT -> format(DEVICE_TOPIC_FMT, deviceId);
+      case ZANZARA, IMPLICIT, JWT -> format(DEVICE_TOPIC_FMT, deviceId);
       case MQTT -> format(FULL_TOPIC_FMT, registryId, deviceId);
       default -> throw new RuntimeException("Unknown iotProvider " + iotProvider);
     };
@@ -526,7 +524,7 @@ public class MqttPublisher implements MessagePublisher {
 
   private String getUserName() {
     return switch (iotProvider) {
-      case GBOS, JWT -> UNUSED_ACCOUNT_NAME;
+      case JWT -> UNUSED_ACCOUNT_NAME;
       case MQTT -> format(MQTT_USER_NAME_FMT, registryId, deviceId);
       default -> throw new RuntimeException("Unsupported iot provider " + iotProvider);
     };
@@ -556,7 +554,7 @@ public class MqttPublisher implements MessagePublisher {
   private char[] getAuthToken(String audience) {
     return switch (iotProvider) {
       case MQTT -> getHashPassword(audience);
-      case GBOS, JWT -> createJwt(audience);
+      case JWT -> createJwt(audience);
       default -> throw new RuntimeException("Unsupported iotProvider " + iotProvider);
     };
   }
@@ -615,7 +613,7 @@ public class MqttPublisher implements MessagePublisher {
       return clientId;
     }
     return switch (iotProvider) {
-      case GBOS, JWT ->
+      case JWT ->
           format(LONG_ID_FMT, projectId, cloudRegion, registryId, deviceId);
       case MQTT -> format(SHORT_ID_FMT + "-%06x", registryId, deviceId,
           (int) (Math.random() * 0x1000000L));
@@ -637,7 +635,7 @@ public class MqttPublisher implements MessagePublisher {
 
   private String getBrokerProtocol() {
     return switch (iotProvider) {
-      case MQTT, GBOS, JWT -> "ssl";
+      case MQTT, JWT -> "ssl";
       default -> throw new RuntimeException("Provider not supported " + iotProvider);
     };
   }

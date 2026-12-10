@@ -583,7 +583,7 @@ export interface WorkspaceState {
   // Selections (persisted)
   siteModel: string;
   deviceId: string;
-  projectSpec: string;               // Sequencer target, e.g. '//mqtt/localhost:18833' or '//gbos/...'
+  projectSpec: string;               // Sequencer target, e.g. '//mqtt/localhost:18833' or '//gref/...'
   logLevel: 'INFO' | 'DEBUG' | 'TRACE';
   minStage: 'PREVIEW' | 'ALPHA' | 'ALPHA_ONLY'; // default 'PREVIEW'
   serialNo: string;

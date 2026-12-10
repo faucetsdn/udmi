@@ -22,7 +22,6 @@ from udmi.common.site_model import (
     load_site_config,
 )
 
-DEFAULT_GBOS_HOSTNAME = "mqtt.bos.goog"
 DEFAULT_BRIDGE_PORT = 8883
 HASH_PASSWORD_LENGTH = 8
 
@@ -66,20 +65,7 @@ class MessageConnection:
         self.username: Optional[str] = None
         self.password: Optional[str] = None
 
-        if self.provider == "gbos":
-            self.host = DEFAULT_GBOS_HOSTNAME
-            self.port = self.port_override or DEFAULT_BRIDGE_PORT
-            self.is_tls = True
-            self.username = "unused"
-            if self.key_obj:
-                self.password = create_jwt(self.project, self.key_obj)
-            target_device = self.device_id or "UDMI-REFLECT"
-            self.client_id = (
-                f"projects/{self.project}/locations/{self.cloud_region}/"
-                f"registries/{self.actual_registry}/devices/{target_device}"
-            )
-
-        elif self.provider == "jwt":
+        if self.provider == "jwt":
             self.host = self.project
             self.port = self.port_override or DEFAULT_BRIDGE_PORT
             self.is_tls = True

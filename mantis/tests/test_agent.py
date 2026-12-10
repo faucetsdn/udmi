@@ -108,11 +108,11 @@ def test_agent_run_deterministic_test_execution_cloud_endpoint():
     agent.session_mgr.is_session_active = MagicMock(return_value=True)
     agent.session_mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
 
-    out = agent.run("Run test pointset_publish for AHU-1 against //gbos/bos-platform-dev/faucetsdn")
+    out = agent.run("Run test pointset_publish for AHU-1 against //gref/bos-platform-dev/faucetsdn")
     assert "Launched sequencer test" in out
     assert "AHU-1" in out
     assert "pointset_publish" in out
-    assert "//gbos/bos-platform-dev/faucetsdn" in out
+    assert "//gref/bos-platform-dev/faucetsdn" in out
     agent.session_mgr.start_session_process.assert_called_once()
 
 

@@ -2,7 +2,6 @@ package com.google.daq.mqtt.util;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.daq.mqtt.util.ConfigUtil.readExeConfig;
-import static com.google.udmi.util.GeneralUtils.encodeBase64;
 import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
 import static com.google.udmi.util.GeneralUtils.ifTrueThen;
@@ -13,7 +12,6 @@ import static java.lang.String.format;
 import static java.nio.file.Files.readAllBytes;
 import static java.util.Objects.requireNonNull;
 import static java.util.Optional.ofNullable;
-import static udmi.schema.IotAccess.IotProvider.GBOS;
 import static udmi.schema.IotAccess.IotProvider.GREF;
 import static udmi.schema.IotAccess.IotProvider.MQTT;
 import static udmi.schema.IotAccess.IotProvider.PUBSUB;
@@ -109,7 +107,7 @@ public class CloudIotManager {
           config.src_file == null ? mergeObject(readExeConfig(baseConfig), config) : config;
       executionConfiguration = validate(newConfig, this.projectId);
       executionConfiguration.iot_provider = ofNullable(executionConfiguration.iot_provider).orElse(
-          GBOS);
+          GREF);
       executionConfiguration.site_model = siteModel.getAbsolutePath();
       String udmiNamespace = executionConfiguration.udmi_namespace;
       String targetRegistry = ofNullable(newConfig.alt_registry).orElse(newConfig.registry_id);
@@ -285,13 +283,8 @@ public class CloudIotManager {
     metadataMap.put(MetadataMapKeys.UDMI_UPDATED, settings.updated);
     metadataMap.put(MetadataMapKeys.UDMI_GENERATION, settings.generation);
     metadataMap.put(MetadataMapKeys.UDMI_CONFIG, settings.config);
-    if (settings.keyBytes == null) {
-      metadataMap.remove(MetadataMapKeys.KEY_BYTES_KEY);
-      metadataMap.remove(MetadataMapKeys.KEY_ALGORITHM_KEY);
-    } else {
-      metadataMap.put(MetadataMapKeys.KEY_BYTES_KEY, encodeBase64(settings.keyBytes));
-      metadataMap.put(MetadataMapKeys.KEY_ALGORITHM_KEY, settings.keyAlgorithm);
-    }
+    metadataMap.remove(MetadataMapKeys.KEY_BYTES_KEY);
+    metadataMap.remove(MetadataMapKeys.KEY_ALGORITHM_KEY);
     CloudModel cloudModel = new CloudModel();
     cloudModel.resource_type = gatewayIfTrue(settings.proxyDevices != null);
     cloudModel.credentials = getCredentials(settings);

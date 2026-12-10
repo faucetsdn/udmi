@@ -84,6 +84,7 @@ public class PubSubReflector implements MessagePublisher {
   public static final String USER_NAME_DEFAULT = "debug";
   private static final AtomicInteger sessionCount = new AtomicInteger();
   private static String subscriptionId;
+  private static String reflectTopicOverride;
   private static PubSubReflector reflectorClient;
   private static final Map<String, BiConsumer<String, String>> messageHandlers
       = new ConcurrentHashMap<>();
@@ -168,6 +169,27 @@ public class PubSubReflector implements MessagePublisher {
   }
 
   /**
+   * Override the Pub/Sub reflect topic base name (before namespace prefixing).
+   *
+   * @param reflectTopic base reflect topic name, or null to use the default
+   */
+  public static void setReflectTopic(String reflectTopic) {
+    reflectTopicOverride = reflectTopic;
+  }
+
+  /**
+   * Resolve the Pub/Sub reflect topic name with optional namespace prefix.
+   *
+   * @param udmiNamespace optional UDMI namespace
+   * @return resolved Pub/Sub topic name
+   */
+  public static String resolveReflectTopic(String udmiNamespace) {
+    String namespacePrefix = getNamespacePrefix(udmiNamespace);
+    String baseTopic = ofNullable(reflectTopicOverride).orElse(UDMI_REFLECT_TOPIC);
+    return namespacePrefix + baseTopic;
+  }
+
+  /**
    * Create a new instance factory method.
    *
    * @param iotConfig      basic execution configuration
@@ -193,7 +215,7 @@ public class PubSubReflector implements MessagePublisher {
           iotConfig, registryActual);
       String registryId = MessagePublisher.getRegistryId(reflectorConfig);
       String projectId = requireNonNull(iotConfig.project_id, "missing project id");
-      String topicId = namespacePrefix + UDMI_REFLECT_TOPIC;
+      String topicId = resolveReflectTopic(iotConfig.udmi_namespace);
       reflectorClient = new PubSubReflector(projectId, registryId, topicId, userName,
           subscriptionId);
     });

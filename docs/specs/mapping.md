@@ -119,7 +119,7 @@ Received new family virtual generation Mon Aug 29 18:47:43 PDT 2022
 The mapping `service` receives discovery complete and mapping events to perform the mapping process.
 
 ```
-$ services/bin/mapping_service //pubsub/bos-platform-dev/namespace //gbos/bos-platform-dev/namespace tmp/udmi/sites/ --local
+$ services/bin/mapping_service //pubsub/bos-platform-dev/namespace //gref/bos-platform-dev/namespace tmp/udmi/sites/ --local
 ...
 Received discovery event for generation Mon Aug 29 18:48:43 PDT 2022
 ...

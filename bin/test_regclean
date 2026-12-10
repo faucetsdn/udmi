@@ -119,9 +119,7 @@ topic_prefix=null
 auth_provider=null
 transport=null
 
-if [[ $iot_provider == \"gbos\" ]]; then
-    broker_hostname=mqtt.bos.goog
-elif [[ $iot_provider == \"gref\" ]]; then
+if [[ $iot_provider == \"gref\" ]]; then
     broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == \"mqtt\" ]]; then
     broker_hostname=$project_id

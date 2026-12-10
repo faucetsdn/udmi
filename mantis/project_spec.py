@@ -11,7 +11,7 @@ except ImportError:
     base_parse_project_spec = None
 
 
-CLOUD_PROVIDERS = ("gbos", "gref", "pubsub", "iotcore", "jwt", "gcp")
+CLOUD_PROVIDERS = ("gref", "pubsub", "iotcore", "jwt", "gcp")
 LOCAL_PROVIDERS = ("mqtt", "local", "zanzara", "implicit", "dynamic", "etcd")
 VALID_PROVIDERS = CLOUD_PROVIDERS + LOCAL_PROVIDERS
 
@@ -27,7 +27,7 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
 
     Returns:
         Dictionary containing parsed components:
-            provider: str ('mqtt', 'pubsub', 'gbos', 'gref', 'jwt', etc.)
+            provider: str ('mqtt', 'pubsub', 'gref', 'jwt', etc.)
             project: Optional[str] (hostname or GCP project id, None for NO_SITE)
             bridge_host: Optional[str] (explicit bridge host or hostname:port)
             port: Optional[int] (port override if provided)
@@ -127,7 +127,7 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
     # Default provider resolution
     if not provider:
         if project and ("bos-platform" in project or project.startswith("gcp-")):
-            provider = "gbos"
+            provider = "gref"
         else:
             provider = "mqtt"
     prov = provider.lower()
@@ -229,12 +229,12 @@ def normalize_project_spec(spec: Optional[str]) -> str:
             f"Must start with '//' or a known provider ({', '.join(sorted(known_providers))})."
         )
 
-    if s.startswith("bos-platform-"):
-        return f"//gbos/{s}"
-
     if "@" in s:
         # e.g. bos-platform-dev@mqtt.bos.goog
-        return f"//gbos/{s}"
+        return f"//jwt/{s}"
+
+    if s.startswith("bos-platform-"):
+        return f"//gref/{s}"
 
     if ":" in s:
         # e.g. localhost:18833
@@ -250,7 +250,7 @@ def normalize_project_spec(spec: Optional[str]) -> str:
 
     raise ValueError(
         f"Unrecognized target project spec '{spec}'. "
-        f"Specify a full URI (e.g. '//gbos/{s}' or '//mqtt/localhost:18833/{s}')."
+        f"Specify a full URI (e.g. '//gref/{s}' or '//mqtt/localhost:18833/{s}')."
     )
 
 
