@@ -1,9 +1,9 @@
-[**UDMI**](../../) / [**Docs**](../) / [**Specs**](./) / [Upload/Download](#)
+[**UDMI**](../../) / [**Docs**](../) / [**Specs**](./) / [Uploads and Downloads](#)
 
-# Upload and Download Channels
+# Uploads and Downloads
 
-UDMI defines two dedicated out-of-band data-plane channels alongside `config`, `state`, `events`,
-and `commands`:
+UDMI defines two dedicated out-of-band data-plane message types alongside `config`, `state`,
+`events`, and `commands`:
 
 1. **`uploads` (Device → Cloud)**: Chunked device-to-cloud binary transfers (`QoS = 1`,
    `retain = false`) for bulk payloads such as packet captures or diagnostic archives.
@@ -11,7 +11,7 @@ and `commands`:
    (`QoS = 0`, `retain = false`) for secret-bearing payloads such as credentials or short-lived
    tokens that must remain out of retained `config`.
 
-## Channel Matrix & Topic Rationale
+## Message Matrix & Topic Rationale
 
 Message `subType` values classify directionality, persistence, and routing plane:
 
@@ -83,16 +83,16 @@ Binary transfers use non-zero `event_no` sequence numbering (`event_no = 0` is i
 
 ---
 
-## The `uploads` Channel (Device → Cloud)
+## `uploads` (Device → Cloud)
 
-The `uploads` channel carries chunked device-to-cloud transfers on
-`{topic_prefix}/uploads/<subFolder>`, framed by `config.<subFolder>` and `state.<subFolder>`.
+`uploads` carries chunked device-to-cloud transfers on `{topic_prefix}/uploads/<subFolder>`, framed
+by `config.<subFolder>` and `state.<subFolder>`.
 
 ### Framing Flow
 
-1. **Channel Setup (`config.<subFolder>`)**: The framing control flow establishes a named upload
-   channel, its target parameters, and a `generation` timestamp.
-2. **Lifecycle Reporting (`state.<subFolder>`)**: When the device accepts the upload framing, it
+1. **Transfer Setup (`config.<subFolder>`)**: The framing control flow establishes a named `uploads`
+   transfer, its target parameters, and a `generation` timestamp.
+2. **Lifecycle Reporting (`state.<subFolder>`)**: When the device accepts the `uploads` framing, it
    reports the active `generation` and transitions its lifecycle phase to active, tracking progress
    as chunks are published, and transitions to its stopped/terminal phase on completion or failure.
 3. **Chunk Transport (`{topic_prefix}/uploads/<subFolder>`)**:
@@ -107,8 +107,8 @@ The `uploads` channel carries chunked device-to-cloud transfers on
 **Schema:** [`uploads_discovery.json`](../../schema/uploads_discovery.json)
 ([_🧬schema_](../../gencode/docs/uploads_discovery.html))
 
-For discovery trace captures, the [discovery](discovery.md) setup flow establishes the named upload
-channel under `config.discovery.scans.<scan>` and reports lifecycle state under
+For discovery trace captures, the [discovery](discovery.md) setup flow establishes the named
+`uploads` transfer under `config.discovery.scans.<scan>` and reports lifecycle state under
 `state.discovery.scans.<scan>`:
 
 * Every `uploads/discovery` message **MUST** set `scan` matching the named scan key and `family`
@@ -150,7 +150,7 @@ channel under `config.discovery.scans.<scan>` and reports lifecycle state under
 
 ---
 
-## The `downloads` Channel (Cloud → Device)
+## `downloads` (Cloud → Device)
 
 **Schema:** [`downloads_blobset.json`](../../schema/downloads_blobset.json)
 ([_🧬schema_](../../gencode/docs/downloads_blobset.html))
@@ -182,7 +182,7 @@ standard `https://` or `data:` URLs rather than `downloads://`.
      loaded in memory (including after a reboot or crash), it publishes
      `state.blobset.blobs.<key> = { "phase": "fetch", "generation": "<T>" }`.
    * Because `state` is sticky and shared across subblocks, unrelated `state` updates will
-     republish `phase: "fetch"` while a download is active. Cloud publishers **SHOULD** apply a
+     republish `phase: "fetch"` while a transfer is active. Cloud publishers **SHOULD** apply a
      per-`(device, blob, generation)` delivery hold-off window (e.g. 5–10 seconds) to suppress
      duplicate sends from unrelated `state` publishes, while redelivering when `phase: "fetch"`
      persists past that window after a dropped QoS 0 frame.
@@ -219,7 +219,7 @@ standard `https://` or `data:` URLs rather than `downloads://`.
   and the new `generation` before publishing the new `downloads/blobset` transfer.
 * **Revocation**: When `config.blobset.blobs.<key>` is removed, the device **MUST** immediately
   purge any in-memory secret and buffered chunks and remove `<key>` from `state.blobset.blobs`.
-* **Superseded `generation`**: If `config.blobset.blobs.<key>.generation` changes while a download
+* **Superseded `generation`**: If `config.blobset.blobs.<key>.generation` changes while a transfer
   is in progress, the device **MUST** discard partial chunks for the superseded `generation` and
   report `phase: "fetch"` for the new `generation`.
 

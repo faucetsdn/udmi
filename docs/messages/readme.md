@@ -30,7 +30,7 @@ define both the direction of message flow and the storage/routing treatment of t
   of them should make it through although any individual message may be lost in transit. Each 'stream'
   message has its own folder/block associated with it (not shared).
   * __Transfer__: Out-of-band bulk or ephemeral data-plane transfers framed by `config` and `state`,
-  bypassing operational databases and fan-out topics (see [Upload/Download Channels](../specs/upload_download.md)).
+  bypassing operational databases and fan-out topics (see [Uploads and Downloads](../specs/uploads_downloads.md)).
 
 |         | __Uplink__  | __Downlink__  |
 |---------|---------|-----------|
@@ -62,7 +62,7 @@ See the individual block folder documentation to learn more about those aspects.
   - [Alarmset (telemetry)](alarmset.md#telemetry) ([_🧬schema_](../../gencode/docs/events_alarmset.html))
   - [System (logging, etc)](system.md) ([_🧬schema_](../../gencode/docs/events_system.html))
   - [Discovery](../specs/discovery.md) ([_🧬schema_](../../gencode/docs/events_discovery.html))
-- [Upload/Download](../specs/upload_download.md)
+- [Uploads and Downloads](../specs/uploads_downloads.md)
   - Discovery Uploads ([_🧬schema_](../../gencode/docs/uploads_discovery.html))
   - Blobset Downloads ([_🧬schema_](../../gencode/docs/downloads_blobset.html))
 - [envelope](envelope.md)

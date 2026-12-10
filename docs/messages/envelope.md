@@ -22,7 +22,7 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
   that scopes a logical subset of messages within a `subFolder`. For example, site model
   discovery sets `subFolder` to `discovery` and `subSetKey` to `model` so consumers can
   distinguish model discovery streams from standard network discovery scans.
-* **`uploads` and `downloads` `subType`s**: Out-of-band transfer channels framed by `config` and
-  `state` (see [Upload/Download Channels](../specs/upload_download.md)). `uploads` carries chunked
+* **`uploads` and `downloads` `subType`s**: Out-of-band transfers framed by `config` and `state`
+  (see [Uploads and Downloads](../specs/uploads_downloads.md)). `uploads` carries chunked
   device-to-cloud transfers (such as `uploads/discovery`); `downloads` carries ephemeral
   cloud-to-device payloads (such as `downloads/blobset`) over non-retained QoS 0 MQTT.

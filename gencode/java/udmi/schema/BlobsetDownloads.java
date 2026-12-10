@@ -11,19 +11,19 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 /**
  * Blobset Downloads
  * <p>
- * Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)
+ * Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class BlobsetDownloads {
 
     /**
-     * RFC 3339 UTC timestamp the download chunk or marker was generated
+     * RFC 3339 UTC timestamp the `downloads` chunk or marker was generated
      * (Required)
      * 
      */
     @JsonProperty("timestamp")
-    @JsonPropertyDescription("RFC 3339 UTC timestamp the download chunk or marker was generated")
+    @JsonPropertyDescription("RFC 3339 UTC timestamp the `downloads` chunk or marker was generated")
     public Date timestamp;
     /**
      * Version of the UDMI schema

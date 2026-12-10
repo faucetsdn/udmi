@@ -13,7 +13,7 @@ from .entry import Entry
 @dataclass
 class BlobsetDownloads(DataModel):
     """
-    Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)
+    Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)
     """
 
     timestamp: Optional[str] = None

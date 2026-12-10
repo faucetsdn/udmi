@@ -21,7 +21,7 @@
         </div>
 
     <div class="breadcrumbs"></div> <h1>Discovery Uploads</h1><br/>
-<span class="description"><p>Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by <code>config.discovery</code> and <code>state.discovery</code>. <a href="../../docs/specs/upload_download.md">Upload/Download Specification</a></p>
+<span class="description"><p>Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by <code>config.discovery</code> and <code>state.discovery</code>. <a href="../../docs/specs/uploads_downloads.md">Uploads and Downloads Specification</a></p>
 </span> <span class="badge badge-info no-additional">No Additional Properties</span><div class="not-value">
 <h4>Must <strong>not</strong> be:</h4>
 <div class="card">
@@ -1050,7 +1050,7 @@
             />
         </svg>
     <a href="#timestamp" onclick="anchorLink('timestamp')">timestamp</a></div><span class="badge badge-dark value-type">Type: string</span><span class="badge badge-info value-type">Format: date-time</span><br/>
-<span class="description"><p>RFC 3339 UTC timestamp the upload chunk or marker was emitted</p>
+<span class="description"><p>RFC 3339 UTC timestamp the <code>uploads</code> chunk or marker was emitted</p>
 </span>
         
 
@@ -1160,7 +1160,7 @@
             />
         </svg>
     <a href="#family" onclick="anchorLink('family')">family</a></div><span class="badge badge-dark value-type">Type: string</span><br/>
-<span class="description"><p>Protocol family identifier for this discovery upload (e.g. <code>bacnet</code>, <code>ipv4</code>, <code>ethmac</code>)</p>
+<span class="description"><p>Protocol family identifier for this <code>uploads/discovery</code> transfer (e.g. <code>bacnet</code>, <code>ipv4</code>, <code>ethmac</code>)</p>
 </span><span class="pattern-value" id="family_pattern">Must match regular expression: <code>^[a-z][a-z0-9]*(_[a-z0-9]+)*$</code></span>
         
 
@@ -1194,7 +1194,7 @@
             />
         </svg>
     <a href="#scan" onclick="anchorLink('scan')">scan</a></div><span class="badge badge-dark value-type">Type: string</span><br/>
-<span class="description"><p>Name of the configured scan in <code>config.discovery.scans</code> that produced this upload</p>
+<span class="description"><p>Name of the configured scan in <code>config.discovery.scans</code> that produced this <code>uploads/discovery</code> transfer</p>
 </span><span class="pattern-value" id="scan_pattern">Must match regular expression: <code>^[a-z][a-z0-9]*(_[a-z0-9]+)*$</code></span>
         
 

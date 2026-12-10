@@ -1,14 +1,14 @@
 {
   "$udmi_version": "1.5.7",
   "title": "Blobset Downloads",
-  "description": "Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../docs/specs/upload_download.md)",
+  "description": "Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)",
   "$section": "Messages",
   "type": "object",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
     "timestamp": {
-      "description": "RFC 3339 UTC timestamp the download chunk or marker was generated",
+      "description": "RFC 3339 UTC timestamp the `downloads` chunk or marker was generated",
       "type": "string",
       "format": "date-time",
       "examples": ["2026-09-22T08:00:00Z"]

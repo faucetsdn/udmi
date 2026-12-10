@@ -18,7 +18,7 @@ The [`blobset` block in configuration](../../schema/config_blobset.json) contain
 
 * **`phase`**: The desired management phase of the blob. Supported value:
   * `final`: The cloud expects the device to fully download, verify, and apply this blob version.
-* **`url`**: The location from which the device can fetch the blob payload. This could be an external URL (HTTP/HTTPS), a cloud storage URI, inline base64 data encoded via a data URI schema (e.g., `data:application/json;base64,...`), or an ephemeral MQTT download reference (`downloads://blobset/<key>`, see [Upload/Download Channels](upload_download.md)) for secret-bearing payloads that must not be stored in `config`.
+* **`url`**: The location from which the device can fetch the blob payload. This could be an external URL (HTTP/HTTPS), a cloud storage URI, inline base64 data encoded via a data URI schema (e.g., `data:application/json;base64,...`), or an ephemeral MQTT `downloads` reference (`downloads://blobset/<key>`, see [Uploads and Downloads](uploads_downloads.md)) for secret-bearing payloads that must not be stored in `config`.
 * **`sha256`**: A 64-character lowercase hexadecimal string representing the expected SHA-256 cryptographic checksum of the unencoded blob payload. This ensures tamper protection and validation.
 * **`generation`**: An RFC 3339 UTC timestamp indicating when this version of the blob was generated. This serves as a unique version identifier.
 
@@ -79,7 +79,7 @@ Granular observability relies on consistent telemetry. When tracking the lifecyc
 | **`blobset.blob.abort`** | `NOTICE`| Information: The active download or update process was canceled by the cloud or aborted locally. |
 | **`blobset.blob.rollback`** | `NOTICE`| Information: A problem was detected post-apply, and the device is rolling back to the previous version. |
 
-For ephemeral `downloads://blobset/<key>` transfers (see [Upload/Download Channels](upload_download.md)), devices map lifecycle milestones onto these same categories: emit `blobset.blob.receive` when accepting a new `generation`, `blobset.blob.fetch` (`DEBUG`) when entering `phase: "fetch"` (including post-reboot re-acquisition) and `blobset.blob.fetch` (`ERROR`) on QoS 0 receive timeouts, `blobset.blob.parse` (`DEBUG`/`ERROR`) during SHA-256 verification and reassembly, `blobset.blob.apply` (`NOTICE`/`ERROR`) upon transitioning to `phase: "apply"`, and `blobset.blob.abort` (`NOTICE`) when a terminal abort marker or config removal cancels an active download.
+For ephemeral `downloads://blobset/<key>` transfers (see [Uploads and Downloads](uploads_downloads.md)), devices map lifecycle milestones onto these same categories: emit `blobset.blob.receive` when accepting a new `generation`, `blobset.blob.fetch` (`DEBUG`) when entering `phase: "fetch"` (including post-reboot re-acquisition) and `blobset.blob.fetch` (`ERROR`) on QoS 0 receive timeouts, `blobset.blob.parse` (`DEBUG`/`ERROR`) during SHA-256 verification and reassembly, `blobset.blob.apply` (`NOTICE`/`ERROR`) upon transitioning to `phase: "apply"`, and `blobset.blob.abort` (`NOTICE`) when a terminal abort marker or config removal cancels an active transfer.
 
 ---
 

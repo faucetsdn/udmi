@@ -8,7 +8,7 @@
 ## Messages
 * [**config**](config.html) - The config block controls a device's intended behavior. [Config Documentation](../../docs/messages/config.md)
 * [**control_uufi**](control_uufi.html) - Control-plane payload for UUFI status, progress, and error replies
-* [**downloads_blobset**](downloads_blobset.html) - Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Upload/Download Specification](../../docs/specs/upload_download.md)
+* [**downloads_blobset**](downloads_blobset.html) - Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Uploads and Downloads Specification](../../docs/specs/uploads_downloads.md)
 * [**events_alarmset**](events_alarmset.html) - A set of alarms reporting telemetry data. [Alarmset Events Documentation](../../docs/messages/alarmset.md#telemetry)
 * [**events_discovery**](events_discovery.html) - [Discovery result](../../docs/specs/discovery.md) with implicit discovery
 * [**events_pointset**](events_pointset.html) - A set of points reporting telemetry data. [Pointset Events Documentation](../../docs/messages/pointset.md#telemetry)
@@ -16,7 +16,7 @@
 * [**events_system**](events_system.html) - Used for system events such as logging. [System Event Documentation](../../docs/messages/system.md#event)
 * [**events_udmi**](events_udmi.html) - Used for udmi events such as logging.
 * [**state**](state.html) - [State](../../docs/messages/state.md) message, defined by [`state.json`]
-* [**uploads_discovery**](uploads_discovery.html) - Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Upload/Download Specification](../../docs/specs/upload_download.md)
+* [**uploads_discovery**](uploads_discovery.html) - Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Uploads and Downloads Specification](../../docs/specs/uploads_downloads.md)
 
 ## Site Model
 * [**metadata**](metadata.html) - [Metadata](../../docs/specs/metadata.md) is a description about the device: a specification about how the device should be configured and expectations about what the device should be doing. Defined by `metadata.json`

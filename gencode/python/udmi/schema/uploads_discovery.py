@@ -13,7 +13,7 @@ from .entry import Entry
 @dataclass
 class DiscoveryUploads(DataModel):
     """
-    Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Upload/Download Specification](../docs/specs/upload_download.md)
+    Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)
     """
 
     timestamp: Optional[str] = None

@@ -11,19 +11,19 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 /**
  * Discovery Uploads
  * <p>
- * Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Upload/Download Specification](../docs/specs/upload_download.md)
+ * Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class DiscoveryUploads {
 
     /**
-     * RFC 3339 UTC timestamp the upload chunk or marker was emitted
+     * RFC 3339 UTC timestamp the `uploads` chunk or marker was emitted
      * (Required)
      * 
      */
     @JsonProperty("timestamp")
-    @JsonPropertyDescription("RFC 3339 UTC timestamp the upload chunk or marker was emitted")
+    @JsonPropertyDescription("RFC 3339 UTC timestamp the `uploads` chunk or marker was emitted")
     public Date timestamp;
     /**
      * Version of the UDMI schema
@@ -42,20 +42,20 @@ public class DiscoveryUploads {
     @JsonPropertyDescription("Active capture run generation ID matching `state.discovery.scans.<scan>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)")
     public Date generation;
     /**
-     * Protocol family identifier for this discovery upload (e.g. `bacnet`, `ipv4`, `ethmac`)
+     * Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`)
      * (Required)
      * 
      */
     @JsonProperty("family")
-    @JsonPropertyDescription("Protocol family identifier for this discovery upload (e.g. `bacnet`, `ipv4`, `ethmac`)")
+    @JsonPropertyDescription("Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`)")
     public String family;
     /**
-     * Name of the configured scan in `config.discovery.scans` that produced this upload
+     * Name of the configured scan in `config.discovery.scans` that produced this `uploads/discovery` transfer
      * (Required)
      * 
      */
     @JsonProperty("scan")
-    @JsonPropertyDescription("Name of the configured scan in `config.discovery.scans` that produced this upload")
+    @JsonPropertyDescription("Name of the configured scan in `config.discovery.scans` that produced this `uploads/discovery` transfer")
     public String scan;
     /**
      * Non-zero chunk sequence number: `1..N` for data chunks and `-(N+1)` for mandatory stream termination (EOF or abort; `event_no = -1` when `N = 0`)

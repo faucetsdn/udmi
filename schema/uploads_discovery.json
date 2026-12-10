@@ -1,14 +1,14 @@
 {
   "$udmi_version": "1.5.7",
   "title": "Discovery Uploads",
-  "description": "Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Upload/Download Specification](../docs/specs/upload_download.md)",
+  "description": "Sequential chunk transport for bulk device-to-cloud discovery uploads (such as PCAP traces), framed by `config.discovery` and `state.discovery`. [Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)",
   "$section": "Messages",
   "type": "object",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
     "timestamp": {
-      "description": "RFC 3339 UTC timestamp the upload chunk or marker was emitted",
+      "description": "RFC 3339 UTC timestamp the `uploads` chunk or marker was emitted",
       "type": "string",
       "format": "date-time",
       "examples": ["2026-09-22T08:00:02Z"]
@@ -24,12 +24,12 @@
       "examples": ["2026-09-22T08:00:00Z"]
     },
     "family": {
-      "description": "Protocol family identifier for this discovery upload (e.g. `bacnet`, `ipv4`, `ethmac`)",
+      "description": "Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`)",
       "type": "string",
       "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "scan": {
-      "description": "Name of the configured scan in `config.discovery.scans` that produced this upload",
+      "description": "Name of the configured scan in `config.discovery.scans` that produced this `uploads/discovery` transfer",
       "type": "string",
       "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
