@@ -27,7 +27,7 @@ The [`blobset` block in configuration](../../schema/config_blobset.json) contain
 The [`blobset` block in state](../../schema/state_blobset.json) reflects the processed condition of each blob. For each blob target, the device must report:
 
 * **`phase`**: The current operational phase or result. Supported values:
-  * `fetch`: (Optional/Intermediate) The device is requesting or retrieving an ephemeral blob payload (used by `downloads://blobset/<key>` before payload receipt and verification).
+  * `fetch`: (Optional/Intermediate) The device is signaling readiness to retrieve an ephemeral blob payload (used by `downloads://blobset/<key>` before payload receipt and verification).
   * `apply`: (Optional/Intermediate) The device has fetched and verified the blob payload and is actively applying it.
   * `final`: The device has completed processing the blob (successfully or with terminal failure).
 * **`generation`**: The generation timestamp of the configuration blob currently active or processed.

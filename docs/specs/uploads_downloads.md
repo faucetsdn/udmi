@@ -26,7 +26,7 @@ Message `subType` values classify directionality, persistence, and routing plane
 `uploads` and `downloads` are distinct top-level `subType`s rather than subfolders under `events`
 or `commands` for three wire-contract reasons:
 
-* **Device-initiated pull (`downloads`)**: `downloads` transfers are requested by the device via
+* **Device-signaled pull (`downloads`)**: `downloads` transfers are signaled by the device's
   `state` (`phase: "fetch"`) rather than issued as imperative cloud RPCs (`commands`).
 * **Strict QoS and non-retention isolation**: `downloads` requires `QoS = 0` and `retain = false`
   on both publisher and subscriber so secret payloads are never persisted in broker queues, while
@@ -177,7 +177,7 @@ standard `https://` or `data:` URLs rather than `downloads://`.
      * `generation`: RFC 3339 UTC timestamp uniquely identifying this blob version
      * `sha256`: 64-character lowercase hex SHA-256 digest of the complete decoded blob bytes
      * `url`: `"downloads://blobset/<key>"`
-2. **Device Pull Trigger (`state.blobset`, `phase: "fetch"`)**:
+2. **Device Fetch Signal (`state.blobset`, `phase: "fetch"`)**:
    * When the device observes a `downloads://blobset/<key>` URL whose `generation` is not yet
      loaded in memory (including after a reboot or crash), it publishes
      `state.blobset.blobs.<key> = { "phase": "fetch", "generation": "<T>" }`.
