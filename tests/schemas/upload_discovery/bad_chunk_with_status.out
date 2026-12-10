@@ -1,2 +1,0 @@
-1 schema violations found
-  data is required iff event_no > 0, sha256 and status are only allowed on terminal event_no < 0, and terminal event_no < 0 requires exactly one of sha256 or status

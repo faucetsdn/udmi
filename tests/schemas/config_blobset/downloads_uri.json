@@ -1,0 +1,12 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2026-09-22T08:00:00Z",
+  "blobs": {
+    "tls_client_key": {
+      "phase": "final",
+      "url": "downloads://blobset/tls_client_key",
+      "sha256": "a20242e4638c4141b367c195a7aa09cb53d2a9e63a7c61a73d6ab371da302608",
+      "generation": "2026-09-22T08:00:00Z"
+    }
+  }
+}

@@ -9,6 +9,7 @@
       "$ref": "file:common.json#/definitions/phase"
     },
     "url": {
+      "description": "Location of the blob payload (e.g. `https://`, `data:`, or `downloads://blobset/<key>` for ephemeral MQTT delivery)",
       "type": "string"
     },
     "sha256": {

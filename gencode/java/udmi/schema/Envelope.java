@@ -186,8 +186,8 @@ public class Envelope {
         REPLY("reply"),
         MODEL("model"),
         PROPOSE("propose"),
-        UPLOAD("upload"),
-        DOWNLOAD("download");
+        UPLOADS("uploads"),
+        DOWNLOADS("downloads");
         private final String value;
         private final static Map<String, Envelope.SubType> CONSTANTS = new HashMap<String, Envelope.SubType>();
 

@@ -1,3 +1,4 @@
+ACL
 ACLs
 AHU
 AHUs
@@ -44,7 +45,6 @@ ETL
 FCU
 Fallbacks
 FastMCP
-GC
 GCP
 GCR
 GCS
@@ -75,6 +75,7 @@ JVM
 JWT
 JWTs
 KNX
+KiB
 Kubernetes
 LLM
 LWT
@@ -99,7 +100,6 @@ Optionality
 PCAP
 PID
 PIDs
-PKI
 PUBACKs
 Pathing
 Pluggable
@@ -112,6 +112,7 @@ QoS
 RDF
 REPL
 RPC
+RPCs
 RSA
 RTU
 Readme
@@ -129,7 +130,6 @@ Subprocess
 SystemModel
 TLS
 TODO
-TTL
 Tagabase
 Teardown
 Tekton

@@ -32,11 +32,12 @@ public class BlobBlobsetConfig {
     @JsonPropertyDescription("Phase for the management of a configuration blob.")
     public BlobBlobsetConfig.BlobPhase phase;
     /**
-     * 
+     * Location of the blob payload (e.g. `https://`, `data:`, or `downloads://blobset/<key>` for ephemeral MQTT delivery)
      * (Required)
      * 
      */
     @JsonProperty("url")
+    @JsonPropertyDescription("Location of the blob payload (e.g. `https://`, `data:`, or `downloads://blobset/<key>` for ephemeral MQTT delivery)")
     public String url;
     /**
      * Expected hash of the retrieved resource
@@ -86,6 +87,7 @@ public class BlobBlobsetConfig {
      */
     public enum BlobPhase {
 
+        FETCH("fetch"),
         APPLY("apply"),
         FINAL("final");
         private final String value;

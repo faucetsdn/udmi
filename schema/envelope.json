@@ -101,8 +101,8 @@
         "reply",
         "model",
         "propose",
-        "upload",
-        "download"
+        "uploads",
+        "downloads"
       ]
     }
   },

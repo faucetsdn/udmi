@@ -36,7 +36,7 @@ define both the direction of message flow and the storage/routing treatment of t
 |---------|---------|-----------|
 | __Sticky__  | _state_ | _config_  |
 | __Stream__  | _events_ | _command_ |
-| __Transfer__ | _upload_ | _download_ |
+| __Transfer__ | _uploads_ | _downloads_ |
 
 The properties and uses of the six types fall out from this accordingly:
 * _state_: Sticky to the cloud information from the device, including information such as the overall
@@ -45,9 +45,9 @@ status of the device, and any errors or conditions from, e.g., writing points.
 like temperature readings or system memory utilization.
 * _config_: Ability to control the behavior of a device, e.g. for key rotation, writeback, etc...
 * _command_: Direct but transitory messages to a device, e.g. to perform diagnostic operations.
-* _upload_: Chunked device-to-cloud bulk transfers (e.g. PCAP traces) routed directly to object
-storage and framed by `config`/`state`.
-* _download_: Ephemeral cloud-to-device delivery of secret-bearing blobs/credentials over
+* _uploads_: Chunked device-to-cloud bulk transfers (e.g. packet capture traces) framed by
+`config`/`state`.
+* _downloads_: Ephemeral cloud-to-device delivery of secret-bearing blobs or credentials over
 non-retained QoS 0 MQTT, framed by `config`/`state`.
 
 Individual blocks (folders), such as _system_ or _pointset_ will have their own semantic uses for the various types.
@@ -63,8 +63,8 @@ See the individual block folder documentation to learn more about those aspects.
   - [System (logging, etc)](system.md) ([_🧬schema_](../../gencode/docs/events_system.html))
   - [Discovery](../specs/discovery.md) ([_🧬schema_](../../gencode/docs/events_discovery.html))
 - [Upload/Download](../specs/upload_download.md)
-  - Discovery Upload ([_🧬schema_](../../gencode/docs/upload_discovery.html))
-  - Blobset Download ([_🧬schema_](../../gencode/docs/download_blobset.html))
+  - Discovery Uploads ([_🧬schema_](../../gencode/docs/uploads_discovery.html))
+  - Blobset Downloads ([_🧬schema_](../../gencode/docs/downloads_blobset.html))
 - [envelope](envelope.md)
 
 ## MQTT Topics
