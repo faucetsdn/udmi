@@ -121,7 +121,7 @@ def get_udmis_runtime_logs(
         window_start: Optional ISO-8601 start of the incident window.
         window_end: Optional ISO-8601 end of the incident window.
         project_spec: Target spec of the run under investigation (e.g.
-            '//gbos/my-project'). Required to reach the cloud tier.
+            '//gref/my-project'). Required to reach the cloud tier.
         log_filter: Explicit Cloud Logging filter, for when a free-text search on
             'pattern' is too coarse. Deployment shape is never assumed.
         max_lines: Maximum number of log lines or entries to return.

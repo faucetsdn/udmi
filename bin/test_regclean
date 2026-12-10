@@ -121,8 +121,6 @@ transport=null
 
 if [[ $iot_provider == \"clearblade\" ]]; then
     broker_hostname=${cloud_region}-mqtt.clearblade.com
-elif [[ $iot_provider == \"gbos\" ]]; then
-    broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == \"gref\" ]]; then
     broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == \"mqtt\" ]]; then

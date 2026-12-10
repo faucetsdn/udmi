@@ -66,7 +66,7 @@ open across both screens.
   `~/.config/udmi/workbench.json`.
 * **Device**: searchable device picker for the selected site model.
 * **Project spec**: the target, in the form `bin/sequencer` accepts, e.g.
-  `//mqtt/localhost:18833` locally or `//gbos/bos-platform-staging` in the cloud.
+  `//mqtt/localhost:18833` locally or `//gref/bos-platform-staging` in the cloud.
   Suggestions come from the site model's `cloud_iot_config.json`.
 * **Options**: log level (`INFO`, `DEBUG` = `-v`, `TRACE` = `-vv`) and an optional
   serial number (`-s`).

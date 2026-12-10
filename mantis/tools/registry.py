@@ -79,7 +79,7 @@ def _tool_ensure_test_setup(session_mgr: SessionManager, **kwargs):
 
 @register_tool(
     name="run_sequencer_test",
-    description="Launches a sequencer test sequence (e.g. 'pointset_publish', 'system_last_update') against a local broker or remote cloud endpoint (e.g. '//gbos/bos-platform-dev/faucetsdn', '//gcp/project/registry', '//mqtt/localhost:28430'). Does not require local Docker/infrastructure setup for cloud endpoints.",
+    description="Launches a sequencer test sequence (e.g. 'pointset_publish', 'system_last_update') against a local broker or remote cloud endpoint (e.g. '//gref/bos-platform-dev/faucetsdn', '//gcp/project/registry', '//mqtt/localhost:28430'). Does not require local Docker/infrastructure setup for cloud endpoints.",
     request_model=RunSequencerTestRequest,
 )
 def _tool_run_sequencer_test(
@@ -377,7 +377,7 @@ def _tool_search_codebase(
             "pattern": {"type": "string", "description": "Literal substring to match (case-insensitive) in log lines; becomes a free-text search for the cloud tier."},
             "window_start": {"type": "string", "description": "Optional ISO-8601 start of the incident window (e.g. '2026-09-14T18:00:00Z')."},
             "window_end": {"type": "string", "description": "Optional ISO-8601 end of the incident window."},
-            "project_spec": {"type": "string", "description": "Target spec of the run under investigation (e.g. '//gbos/my-project'). Required to reach the cloud tier."},
+            "project_spec": {"type": "string", "description": "Target spec of the run under investigation (e.g. '//gref/my-project'). Required to reach the cloud tier."},
             "log_filter": {"type": "string", "description": "Explicit Cloud Logging filter, for when free-text search on 'pattern' is too coarse."},
             "max_lines": {"type": "integer", "description": "Maximum number of log lines or entries to return (default 200)."},
         },

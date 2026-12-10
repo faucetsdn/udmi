@@ -48,4 +48,4 @@ by different tools for managing the devices.
 
 ## `reflector/`
 
-The `reflector` directory contains the key pair (`rsa_private.pem`, `rsa_private.pkcs8`, and `rsa_public.pem`) used by reflector tools (`registrar`, `validator`, `sequencer`) to authenticate as this site (`projects/<PROJECT_ID>/locations/<REGION>/registries/UDMI-REFLECT/devices/<SITE_ID>`) when connecting via `//gbos/<PROJECT_ID>`. The corresponding `rsa_public.pem` must be registered under `devices/<SITE_ID>/` in the target project's `UDMI-REFLECT` registry.
+The `reflector` directory contains the key pair (`rsa_private.pem`, `rsa_private.pkcs8`, and `rsa_public.pem`) used by reflector tools (`registrar`, `validator`, `sequencer`) to authenticate as this site (`projects/<PROJECT_ID>/locations/<REGION>/registries/UDMI-REFLECT/devices/<SITE_ID>`) when connecting via an MQTT reflector. The corresponding `rsa_public.pem` must be registered under `devices/<SITE_ID>/` in the target project's `UDMI-REFLECT` registry.

@@ -119,20 +119,20 @@ class TestConfigGenerator(unittest.TestCase):
     self.assertEqual(config["bacnet"]["ip"], "192.168.1.5")
 
   def test_generate_spotter_config_bacnet_ip_from_metadata(self):
-    """Verifies bacnet IP extraction from device metadata.json."""
+    """Verifies bacnet IP and device_id extraction from device metadata.json."""
     device_dir = os.path.join(self.site_path, "devices", "DSN-1")
     metadata = {
         "localnet": {
             "families": {
                 "bacnet": {
-                    "ip": "10.0.0.42"
+                    "ip": "10.0.0.42",
+                    "addr": "291842",
                 }
             }
         }
     }
-    with open(
-        os.path.join(device_dir, "metadata.json"), "w", encoding="utf-8"
-    ) as f:
+    metadata_file = os.path.join(device_dir, "metadata.json")
+    with open(metadata_file, "w", encoding="utf-8") as f:
       json.dump(metadata, f)
 
     config = generate_spotter_config(
@@ -141,6 +141,47 @@ class TestConfigGenerator(unittest.TestCase):
         device_id="DSN-1",
     )
     self.assertEqual(config["bacnet"]["ip"], "10.0.0.42")
+    self.assertEqual(config["bacnet"]["device_id"], 291842)
+
+    # Wildcard BACnet device instance 4194303 (0x3FFFFF) is ignored
+    metadata["localnet"]["families"]["bacnet"]["addr"] = "4194303"
+    with open(metadata_file, "w", encoding="utf-8") as f:
+      json.dump(metadata, f)
+    config_wild = generate_spotter_config(
+        site_path=self.site_path,
+        project_spec="//mqtt/localhost:18883",
+        device_id="DSN-1",
+    )
+    self.assertNotIn("device_id", config_wild["bacnet"])
+
+    # Null metadata sub-objects do not raise AttributeError
+    with open(metadata_file, "w", encoding="utf-8") as f:
+      json.dump({"cloud": None, "localnet": {"families": None}}, f)
+    config_nulls = generate_spotter_config(
+        site_path=self.site_path,
+        project_spec="//mqtt/localhost:18883",
+        device_id="DSN-1",
+    )
+    self.assertEqual(config_nulls["bacnet"], {})
+
+    # Non-ASCII Unicode digits in addr are ignored safely
+    with open(metadata_file, "w", encoding="utf-8") as f:
+      json.dump({"localnet": {"families": {"bacnet": {"addr": "²"}}}}, f)
+    config_unicode = generate_spotter_config(
+        site_path=self.site_path,
+        project_spec="//mqtt/localhost:18883",
+        device_id="DSN-1",
+    )
+    self.assertEqual(config_unicode["bacnet"], {})
+
+    with open(metadata_file, "w", encoding="utf-8") as f:
+      f.write("{corrupted_json")
+    with self.assertRaises(ValueError):
+      generate_spotter_config(
+          site_path=self.site_path,
+          project_spec="//mqtt/localhost:18883",
+          device_id="DSN-1",
+      )
 
 
 if __name__ == "__main__":

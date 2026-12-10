@@ -39,7 +39,7 @@ public interface MessagePublisher {
     }
     return switch (iotProvider) {
       case GREF -> PubSubReflector.from(iotConfig, messageHandler, errorHandler);
-      case MQTT, JWT, GBOS -> MqttPublisher.from(iotConfig, messageHandler, errorHandler);
+      case MQTT, JWT -> MqttPublisher.from(iotConfig, messageHandler, errorHandler);
       case PUBSUB -> PubSubClient.from(iotConfig, messageHandler, errorHandler);
       default -> throw new RuntimeException("Unsupported iot provider " + iotProvider);
     };
