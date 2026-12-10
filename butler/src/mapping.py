@@ -308,7 +308,6 @@ def run_mapping(
         topic_msg_pairs = []
         for out in outputs:
             dev_id = out["deviceId"]
-            tx_id = f"TXN-{uuid.uuid4().hex[:8]}"
             source_id = "butler"
             model = out["model"]
             update_from = out.get("updateFrom", "")
@@ -325,23 +324,32 @@ def run_mapping(
             if not subfolders_to_publish:
                 subfolders_to_publish.append(("localnet", {"version": "1.5.7", "timestamp": now, "families": {}}))
 
-            for sub_folder, sub_payload in subfolders_to_publish:
+            for sub_folder, sub_content in subfolders_to_publish:
+                tx_id = f"TXN-{uuid.uuid4().hex[:8]}"
                 msg = {
+                    "plane": "data",
                     "subType": "propose",
                     "subFolder": sub_folder,
                     "deviceRegistryId": actual_registry,
                     "deviceId": dev_id,
-                    "projectId": connection.project or "vibrant",
                     "transactionId": tx_id,
                     "publishTime": now,
-                    "updateFrom": update_from,
                     "source": source_id,
                     "principal": source_id,
-                    "payload": sub_payload,
+                    "content": sub_content,
                 }
+                if connection.provider == "pubsub" and connection.project:
+                    msg["projectId"] = connection.project
+                if update_from:
+                    msg["updateFrom"] = update_from
                 topics = connection.get_propose_topics(dev_id, sub_folder)
                 for t in topics:
-                    topic_msg_pairs.append((t, msg))
+                    payload = (
+                        msg
+                        if ("/uufi/" in t and not t.startswith("/devices/"))
+                        else sub_content
+                    )
+                    topic_msg_pairs.append((t, payload))
 
                 if butler:
                     try:
@@ -350,8 +358,8 @@ def run_mapping(
                             device_id=dev_id,
                             sub_type="propose",
                             sub_folder=sub_folder,
-                            payload=sub_payload,
-                            project_id=connection.project or "vibrant",
+                            payload=sub_content,
+                            project_id=connection.project,
                             timestamp=now,
                         )
                     except Exception:

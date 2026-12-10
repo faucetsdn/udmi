@@ -1,7 +1,8 @@
 package com.google.bos.udmi.service.messaging.impl;
 
 import static com.google.api.client.util.Preconditions.checkState;
-import static com.google.udmi.util.Common.GATEWAY_ID_KEY;
+import static com.google.udmi.util.Common.PLANE_CONTROL;
+import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.RAWFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
@@ -15,6 +16,7 @@ import static com.google.udmi.util.GeneralUtils.stackTraceString;
 import static com.google.udmi.util.JsonUtil.convertTo;
 import static com.google.udmi.util.JsonUtil.fromString;
 import static com.google.udmi.util.JsonUtil.parseJson;
+import static com.google.udmi.util.JsonUtil.parseJsonObjectStrict;
 import static com.google.udmi.util.JsonUtil.stringify;
 import static java.lang.String.format;
 import static java.util.Objects.isNull;
@@ -22,16 +24,16 @@ import static java.util.Objects.requireNonNull;
 import static java.util.Optional.ofNullable;
 
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.NullMessage;
 import com.google.bos.udmi.service.messaging.MessageDispatcher.RawString;
-import com.google.bos.udmi.service.messaging.MessageDispatcher.SentinelPayload;
 import com.google.bos.udmi.service.messaging.MessagePipe;
 import com.google.bos.udmi.service.pod.ContainerBase;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.AtomicDouble;
+import com.google.udmi.util.CleanDateFormat;
 import com.google.udmi.util.JsonUtil;
+import com.google.udmi.util.MessageValidator;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.AbstractMap.SimpleEntry;
@@ -53,11 +55,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
+import udmi.schema.Category;
 import udmi.schema.EndpointConfiguration;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
 import udmi.schema.UdmiConfig;
+import udmi.schema.UufiControl;
+import udmi.schema.UufiControlBlock;
 
 /**
  * Base class for supporting a variety of messaging interfaces.
@@ -75,6 +80,7 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
   public static final double QUEUE_THROTTLE_MARK = 0.6;
   static final String TERMINATE_MARKER = "terminate";
   private static final String DEFAULT_NAMESPACE = "default-namespace";
+  private static final String UDMIS_SOURCE = "udmis";
   private static final Set<Object> HANDLED_QUEUES = new HashSet<>();
   private static final long DEFAULT_POLL_TIME_SEC = 1;
   private static final long AWAIT_TERMINATION_SEC = 10;
@@ -153,6 +159,30 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     return bundle;
   }
 
+  protected Bundle makeUufiHelloBundle() {
+    final Date now = CleanDateFormat.cleanDate();
+    udmi.schema.Entry status = new udmi.schema.Entry();
+    status.category = Category.SYSTEM_BASE_START;
+    status.level = Category.SYSTEM_BASE_START_VALUE;
+    status.message = "UUFI publisher started (" + containerId + ")";
+    status.timestamp = now;
+
+    UufiControl control = new UufiControl();
+    control.timestamp = now;
+    control.version = UdmiServicePod.UDMI_VERSION;
+    control.control = new UufiControlBlock();
+    control.control.result = null;
+    control.control.status = status;
+
+    Bundle bundle = new Bundle(control);
+    bundle.envelope.plane = PLANE_CONTROL;
+    bundle.envelope.source = UDMIS_SOURCE;
+    bundle.envelope.subType = SubType.CONFIG;
+    bundle.envelope.subFolder = SubFolder.UDMI;
+    bundle.envelope.publishTime = now;
+    return bundle;
+  }
+
   protected abstract void publishRaw(Bundle bundle);
 
   protected void pushQueueEntry(BlockingQueue<QueueEntry> queue, String stringBundle) {
@@ -186,6 +216,40 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
 
   protected void receiveMessage(Map<String, String> envelope, Object object) {
     receiveMessage(envelope, stringify(object));
+  }
+
+  /**
+   * Receive a strict raw JSON object message without POJO coercion, synthetic error subfolders, or
+   * invalid-enum rewriting. Preserves the raw JSON payload text across the internal queue.
+   */
+  protected void receiveRawObjectMessage(Map<String, String> attributesMap, String messageString) {
+    grabExecutionContext();
+    final Instant start = Instant.now();
+    try {
+      try {
+        parseJsonObjectStrict(messageString);
+      } catch (Exception e) {
+        receiveException(attributesMap, messageString, e, null);
+        return;
+      }
+      enqueueValidatedRawObject(attributesMap, messageString);
+    } finally {
+      accumulateStats(RECEIVE_STATS, receiveStats, Duration.between(start, Instant.now()));
+    }
+  }
+
+  /**
+   * Enqueue a JSON object string already validated by {@link JsonUtil#parseJsonObjectStrict}.
+   */
+  protected void receiveValidatedRawObject(Map<String, String> attributesMap,
+      String messageString) {
+    grabExecutionContext();
+    final Instant start = Instant.now();
+    try {
+      enqueueValidatedRawObject(attributesMap, messageString);
+    } finally {
+      accumulateStats(RECEIVE_STATS, receiveStats, Duration.between(start, Instant.now()));
+    }
   }
 
   protected void setSourceQueue(BlockingQueue<QueueEntry> queueForScope) {
@@ -341,31 +405,44 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
       Exception e, SubFolder forceFolder) {
     Bundle bundle = new Bundle();
     bundle.message = friendlyStackTrace(e);
-    bundle.payload = messageString;
+    bundle.payload = Strings.nullToEmpty(messageString);
     HashMap<String, String> mutableMap = new HashMap<>(attributesMap);
     bundle.attributesMap = mutableMap;
     ifNotNullThen(forceFolder, folder -> mutableMap.put(SUBFOLDER_PROPERTY_KEY, folder.value()));
     receiveBundle(stringify(bundle));
   }
 
-  private boolean isUufiChannel(Map<String, String> attributesMap) {
-    return "uufi".equals(containerId)
-        || (attributesMap != null && "uufi".equals(attributesMap.get(GATEWAY_ID_KEY)));
+  private void enqueueValidatedRawObject(Map<String, String> attributesMap, String messageString) {
+    final Envelope envelope;
+    try {
+      String publishTime = attributesMap.get(PUBLISH_TIME_KEY);
+      if (publishTime != null && !MessageValidator.isStrictUtcDateTime(publishTime)) {
+        throw new IllegalArgumentException(
+            "Invalid RFC 3339 UTC publishTime: " + publishTime);
+      }
+      envelope = convertTo(Envelope.class, attributesMap);
+    } catch (Exception e) {
+      Map<String, String> errAttrs = new HashMap<>(attributesMap);
+      errAttrs.put(INVALID_ENVELOPE_KEY, friendlyStackTrace(e));
+      receiveException(errAttrs, messageString, e, null);
+      return;
+    }
+
+    try {
+      Bundle bundle = new Bundle(envelope, MessageDispatcher.rawString(messageString));
+      debug("Received raw %s %s/%s -> %s %s", bundle.envelope.deviceRegistryId,
+          bundle.envelope.subType, bundle.envelope.subFolder, queueIdentifier(),
+          bundle.envelope.transactionId);
+      receiveBundle(bundle);
+    } catch (Exception e) {
+      receiveException(attributesMap, messageString, e, null);
+    }
   }
 
   private void receiveMessageRaw(Map<String, String> attributesMap, String messageString) {
     Object messageObject;
     try {
-      String trimmed = messageString == null ? null : messageString.trim();
-      if (isUufiChannel(attributesMap)
-          && (Strings.isNullOrEmpty(trimmed) || "null".equals(trimmed))) {
-        messageObject = MessageDispatcher.nullMessage();
-      } else if (isUufiChannel(attributesMap)
-          && trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
-        messageObject = MessageDispatcher.sentinelPayload(fromString(String.class, trimmed));
-      } else {
-        messageObject = parseJson(messageString);
-      }
+      messageObject = parseJson(messageString);
     } catch (Exception e) {
       receiveException(attributesMap, messageString, e, SubFolder.ERROR);
       messageObject = MessageDispatcher.rawString(messageString);
@@ -531,8 +608,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     public Object message;
     public Map<String, String> attributesMap;
     public String payload;
-    public Boolean nullMessage;
-    public String sentinelValue;
 
     public Bundle() {
       this.envelope = new Envelope();
@@ -556,10 +631,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
     private void assignMessage(Object checkMessage) {
       if (checkMessage instanceof RawString rawString) {
         payload = rawString.rawString;
-      } else if (checkMessage instanceof NullMessage) {
-        nullMessage = true;
-      } else if (checkMessage instanceof SentinelPayload sentinelPayload) {
-        sentinelValue = sentinelPayload.value;
       } else {
         message = checkMessage;
       }
@@ -569,12 +640,6 @@ public abstract class MessageBase extends ContainerBase implements MessagePipe {
      * Get the actual send bytes for this bundle, either from raw payload or message object.
      */
     public byte[] sendBytes() {
-      if (Boolean.TRUE.equals(nullMessage)) {
-        return "null".getBytes();
-      }
-      if (sentinelValue != null) {
-        return JsonUtil.stringifyTerse(sentinelValue).getBytes();
-      }
       checkState(message != null || payload != null, "no message or payload");
       checkState(message == null || payload == null, "both message and payload");
       return ofNullable(message).map(JsonUtil::stringifyTerse).orElse(payload).getBytes();

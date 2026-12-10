@@ -37,19 +37,9 @@
       "send_id": "${UDMI_PREFIX}udmi_target",
       "side_id": ""
     },
-    "uufi_out": {
+    "uufi_stream": {
       "enabled": "true",
-      "recv_id": "reflect",
-      "send_id": "/uufi/#"
-    },
-    "uufi_state": {
-      "enabled": "true",
-      "recv_id": "state/#",
-      "send_id": "/uufi/#"
-    },
-    "uufi_events": {
-      "enabled": "true",
-      "recv_id": "events/#",
+      "recv_id": "!{events,state,model}/#",
       "send_id": "/uufi/#"
     }
   },

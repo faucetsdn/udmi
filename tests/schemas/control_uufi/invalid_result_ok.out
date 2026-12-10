@@ -1,0 +1,2 @@
+1 schema violations found
+  $.control.result: does not match the regex pattern ^(deleted|missing|conflict|error)$

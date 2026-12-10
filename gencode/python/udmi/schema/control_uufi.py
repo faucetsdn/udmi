@@ -16,13 +16,15 @@ class Control(DataModel):
     UUFI control-plane payload block
     """
 
+    action: Optional[str] = None
+    result: Optional[str] = None
     status: Optional[Entry] = None
 
 
 @dataclass
 class UufiControl(DataModel):
     """
-    Control-plane payload for UUFI status, progress, and error replies
+    Control-plane payload for UUFI actions, terminal results, progress, and error status
     """
 
     timestamp: Optional[str] = None

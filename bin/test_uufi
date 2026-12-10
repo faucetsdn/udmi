@@ -17,11 +17,16 @@ $UDMI_ROOT/bin/start_dut $SITE_MODEL $PROJECT_ID $DEVICE_ID "uufi-serial"
 # We don't remove the device directory because it's part of the base site model
 trap "pkill -f pubber || true" EXIT
 
-# 2. Run Comprehensive Test
+# 2. Run Comprehensive UUFI Tests
 echo "Starting UUFI Test Client on port ${MQTT_PORT:-8883}..."
 set +e
 $UDMI_ROOT/bin/test_uufi_client localhost ${MQTT_PORT:-8883} rocket monkey $SITE_MODEL
 TEST_EXIT=$?
+if [[ $TEST_EXIT -eq 0 ]]; then
+    echo "Starting UUFI Config Test on port ${MQTT_PORT:-8883}..."
+    $UDMI_ROOT/bin/test_uufi_config localhost ${MQTT_PORT:-8883} rocket monkey $SITE_MODEL
+    TEST_EXIT=$?
+fi
 set -e
 
 if [[ $TEST_EXIT -ne 0 ]]; then

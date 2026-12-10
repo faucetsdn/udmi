@@ -17,7 +17,7 @@
     "subSetKey": {
       "description": "Optional key scoping a logical subset of messages within a subFolder",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+      "pattern": "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "deviceGuid": {
       "description": "Globally unique identifier for the device",
@@ -43,6 +43,16 @@
     "payload": {
       "type": "string"
     },
+    "content": {
+      "description": "Embedded JSON object payload (mutually exclusive with Base64 payload)",
+      "type": "object",
+      "existingJavaType": "java.util.Map<String, Object>"
+    },
+    "plane": {
+      "description": "Message plane separating domain payloads from control-plane directives",
+      "type": "string",
+      "pattern": "^(data|control)$"
+    },
     "source": {
       "type": "string"
     },
@@ -54,14 +64,16 @@
       "type": "string"
     },
     "principal": {
-      "type": "string"
+      "description": "Caller or endpoint principal identifier (supports bare IDs, user@, user@domain, IAM prefixes, and /-delimited MQTT client paths)",
+      "type": "string",
+      "pattern": "^/?[a-zA-Z0-9][a-zA-Z0-9._/@:~-]{0,127}$"
     },
     "publishTime": {
       "type": "string",
       "format": "date-time"
     },
     "updateFrom": {
-      "description": "Timestamp of the base model message this update or proposal is derived from",
+      "description": "Base model timestamp for proposals, or opaque optimistic-concurrency version token exchanged bidirectionally on UUFI config messages",
       "type": "string"
     },
     "rawFolder": {
@@ -104,16 +116,47 @@
       ]
     }
   },
-  "required": [
-    "deviceRegistryId"
-  ],
-  "not": {
-    "required": [
-      "deviceId",
-      "providerId"
-    ]
-  },
-  "message": {
-    "not": "deviceId and providerId are mutually exclusive"
-  }
+  "allOf": [
+    {
+      "if": {
+        "not": {
+          "properties": {
+            "subFolder": {
+              "const": "udmi"
+            }
+          },
+          "required": [
+            "subFolder"
+          ]
+        }
+      },
+      "then": {
+        "required": [
+          "deviceRegistryId"
+        ]
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "deviceId",
+          "providerId"
+        ]
+      },
+      "message": {
+        "not": "deviceId and providerId are mutually exclusive"
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "payload",
+          "content"
+        ]
+      },
+      "message": {
+        "not": "payload and content are mutually exclusive"
+      }
+    }
+  ]
 }

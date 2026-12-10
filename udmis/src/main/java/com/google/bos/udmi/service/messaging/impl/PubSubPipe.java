@@ -67,10 +67,14 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   public static final int MS_PER_SEC = 1000;
   public static final String SOURCE_KEY = "source";
   public static final String PUBSUB_SOURCE = "pubsub";
+  private static final String UUFI_FLOW_NAME = "uufi";
+  private static final String UUFI_STREAM_FLOW_NAME = "uufi_stream";
   private final Publisher publisher;
   private final String projectId;
   private final String topicId;
   private final Set<String> subscriberSet;
+  private final boolean rawUufiIngress;
+  private final boolean uufiOutput;
   private List<Subscriber> subscribers;
   private final AtomicInteger publisherQueueSize = new AtomicInteger();
 
@@ -79,6 +83,8 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
    */
   public PubSubPipe(EndpointConfiguration configuration) {
     super(configuration);
+    rawUufiIngress = UUFI_FLOW_NAME.equals(configuration.name);
+    uufiOutput = isUufiOutputFlow(configuration);
     try {
       projectId = variableSubstitution(configuration.hostname,
           "no project id defined in configuration as 'hostname'");
@@ -94,6 +100,11 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
     } catch (Exception e) {
       throw new RuntimeException("While creating PubSub pipe", e);
     }
+  }
+
+  private static boolean isUufiOutputFlow(EndpointConfiguration configuration) {
+    return (UUFI_FLOW_NAME.equals(configuration.name) && configuration.recv_id == null)
+        || UUFI_STREAM_FLOW_NAME.equals(configuration.name);
   }
 
   private static void checkSubscription(ProjectSubscriptionName subscriptionName) {
@@ -148,15 +159,9 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
       int currentQueueSize = publisherQueueSize.incrementAndGet();
       Envelope envelope = ofNullable(bundle.envelope).orElse(new Envelope());
       Map<String, String> stringMap = toMap(envelope).entrySet().stream()
-          .filter(entry -> !(Common.GATEWAY_ID_KEY.equals(entry.getKey())
-              && "uufi".equals(entry.getValue())))
           .collect(Collectors.toMap(Entry::getKey, entry -> (String) entry.getValue()));
       String dataString;
-      if (Boolean.TRUE.equals(bundle.nullMessage)) {
-        dataString = "null";
-      } else if (bundle.sentinelValue != null) {
-        dataString = stringify(bundle.sentinelValue);
-      } else if (bundle.message != null) {
+      if (bundle.message != null) {
         dataString = stringify(bundle.message);
       } else {
         dataString = ofNullable(bundle.payload).orElse("null");
@@ -234,7 +239,7 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
   }
 
   private void checkPublisher() {
-    publish(makeHelloBundle());
+    publish(uufiOutput ? makeUufiHelloBundle() : makeHelloBundle());
   }
 
   private List<Subscriber> getSubscribers(Set<String> names) {
@@ -273,6 +278,12 @@ public class PubSubPipe extends MessageBase implements MessageReceiver {
         messageTransactionId, publishTime, latencyMs));
 
     Map<String, String> attributesMap = new HashMap<>(message.getAttributesMap());
+    if (rawUufiIngress) {
+      // Preserve client attributes verbatim for MQTT/PubSub parity on the UUFI ingress pipe.
+      receiveRawObjectMessage(attributesMap, message.getData().toStringUtf8());
+      return;
+    }
+
     attributesMap.computeIfAbsent("publishTime",
         key -> isoConvert(ofEpochSecond(message.getPublishTime().getSeconds())));
     attributesMap.computeIfAbsent(Common.TRANSACTION_KEY, key -> PS_TXN_PREFIX + messageId);

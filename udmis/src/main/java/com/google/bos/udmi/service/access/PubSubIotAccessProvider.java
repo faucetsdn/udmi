@@ -87,9 +87,14 @@ public class PubSubIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long version) {
+  public boolean supportsStickyConfig() {
+    return false;
+  }
+
+  @Override
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
     publish(envelope, CONFIG_SUBTYPE, null, config);
-    return config;
+    return new ConfigUpdateResult(config, null);
   }
 
   private Publisher getPublisher(String topicName) {

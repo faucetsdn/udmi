@@ -1,0 +1,17 @@
+{
+  "deviceRegistryId": "ZZ-TRI-FECTA",
+  "deviceId": "AHU-1",
+  "plane": "data",
+  "subType": "config",
+  "subFolder": "pointset",
+  "subSetKey": "zone_temp",
+  "updateFrom": "42",
+  "principal": "alice@example.com",
+  "transactionId": "UUFI:tx-1",
+  "source": "app-1",
+  "publishTime": "2026-12-05T12:00:00Z",
+  "content": {
+    "ref": "AV/1",
+    "units": "Degrees-Celsius"
+  }
+}

@@ -22,62 +22,76 @@ import com.fasterxml.jackson.annotation.JsonValue;
 public class Envelope {
 
     @JsonProperty("deviceId")
-    public String deviceId;
+    public java.lang.String deviceId;
     /**
      * Identifier for a non-device backend provider emitting this message. Mutually exclusive with deviceId.
      * 
      */
     @JsonProperty("providerId")
     @JsonPropertyDescription("Identifier for a non-device backend provider emitting this message. Mutually exclusive with deviceId.")
-    public String providerId;
+    public java.lang.String providerId;
     /**
      * Optional key scoping a logical subset of messages within a subFolder
      * 
      */
     @JsonProperty("subSetKey")
     @JsonPropertyDescription("Optional key scoping a logical subset of messages within a subFolder")
-    public String subSetKey;
+    public java.lang.String subSetKey;
     /**
      * Globally unique identifier for the device
      * 
      */
     @JsonProperty("deviceGuid")
     @JsonPropertyDescription("Globally unique identifier for the device")
-    public String deviceGuid;
+    public java.lang.String deviceGuid;
     @JsonProperty("deviceNumId")
-    public String deviceNumId;
+    public java.lang.String deviceNumId;
+    @JsonProperty("deviceRegistryId")
+    public java.lang.String deviceRegistryId;
+    @JsonProperty("deviceRegistryLocation")
+    public java.lang.String deviceRegistryLocation;
+    @JsonProperty("projectId")
+    public java.lang.String projectId;
+    @JsonProperty("payload")
+    public java.lang.String payload;
     /**
-     * 
-     * (Required)
+     * Embedded JSON object payload (mutually exclusive with Base64 payload)
      * 
      */
-    @JsonProperty("deviceRegistryId")
-    public String deviceRegistryId;
-    @JsonProperty("deviceRegistryLocation")
-    public String deviceRegistryLocation;
-    @JsonProperty("projectId")
-    public String projectId;
-    @JsonProperty("payload")
-    public String payload;
+    @JsonProperty("content")
+    @JsonPropertyDescription("Embedded JSON object payload (mutually exclusive with Base64 payload)")
+    public Map<String, Object> content;
+    /**
+     * Message plane separating domain payloads from control-plane directives
+     * 
+     */
+    @JsonProperty("plane")
+    @JsonPropertyDescription("Message plane separating domain payloads from control-plane directives")
+    public java.lang.String plane;
     @JsonProperty("source")
-    public String source;
+    public java.lang.String source;
     @JsonProperty("gatewayId")
-    public String gatewayId;
+    public java.lang.String gatewayId;
     @JsonProperty("transactionId")
-    public String transactionId;
+    public java.lang.String transactionId;
+    /**
+     * Caller or endpoint principal identifier (supports bare IDs, user@, user@domain, IAM prefixes, and /-delimited MQTT client paths)
+     * 
+     */
     @JsonProperty("principal")
-    public String principal;
+    @JsonPropertyDescription("Caller or endpoint principal identifier (supports bare IDs, user@, user@domain, IAM prefixes, and /-delimited MQTT client paths)")
+    public java.lang.String principal;
     @JsonProperty("publishTime")
     public Date publishTime;
     /**
-     * Timestamp of the base model message this update or proposal is derived from
+     * Base model timestamp for proposals, or opaque optimistic-concurrency version token exchanged bidirectionally on UUFI config messages
      * 
      */
     @JsonProperty("updateFrom")
-    @JsonPropertyDescription("Timestamp of the base model message this update or proposal is derived from")
-    public String updateFrom;
+    @JsonPropertyDescription("Base model timestamp for proposals, or opaque optimistic-concurrency version token exchanged bidirectionally on UUFI config messages")
+    public java.lang.String updateFrom;
     @JsonProperty("rawFolder")
-    public String rawFolder;
+    public java.lang.String rawFolder;
     @JsonProperty("subFolder")
     public Envelope.SubFolder subFolder;
     @JsonProperty("subType")
@@ -87,6 +101,7 @@ public class Envelope {
     public int hashCode() {
         int result = 1;
         result = ((result* 31)+((this.deviceRegistryLocation == null)? 0 :this.deviceRegistryLocation.hashCode()));
+        result = ((result* 31)+((this.plane == null)? 0 :this.plane.hashCode()));
         result = ((result* 31)+((this.publishTime == null)? 0 :this.publishTime.hashCode()));
         result = ((result* 31)+((this.subFolder == null)? 0 :this.subFolder.hashCode()));
         result = ((result* 31)+((this.updateFrom == null)? 0 :this.updateFrom.hashCode()));
@@ -94,6 +109,7 @@ public class Envelope {
         result = ((result* 31)+((this.source == null)? 0 :this.source.hashCode()));
         result = ((result* 31)+((this.subSetKey == null)? 0 :this.subSetKey.hashCode()));
         result = ((result* 31)+((this.deviceId == null)? 0 :this.deviceId.hashCode()));
+        result = ((result* 31)+((this.content == null)? 0 :this.content.hashCode()));
         result = ((result* 31)+((this.transactionId == null)? 0 :this.transactionId.hashCode()));
         result = ((result* 31)+((this.principal == null)? 0 :this.principal.hashCode()));
         result = ((result* 31)+((this.deviceNumId == null)? 0 :this.deviceNumId.hashCode()));
@@ -108,7 +124,7 @@ public class Envelope {
     }
 
     @Override
-    public boolean equals(Object other) {
+    public boolean equals(java.lang.Object other) {
         if (other == this) {
             return true;
         }
@@ -116,7 +132,7 @@ public class Envelope {
             return false;
         }
         Envelope rhs = ((Envelope) other);
-        return (((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
+        return (((((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.plane == rhs.plane)||((this.plane!= null)&&this.plane.equals(rhs.plane))))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.content == rhs.content)||((this.content!= null)&&this.content.equals(rhs.content))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
     }
 
     public enum SubFolder {
@@ -137,8 +153,8 @@ public class Envelope {
         BLOBSET("blobset"),
         MONITORING("monitoring"),
         STREAMS("streams");
-        private final String value;
-        private final static Map<String, Envelope.SubFolder> CONSTANTS = new HashMap<String, Envelope.SubFolder>();
+        private final java.lang.String value;
+        private final static Map<java.lang.String, Envelope.SubFolder> CONSTANTS = new HashMap<java.lang.String, Envelope.SubFolder>();
 
         static {
             for (Envelope.SubFolder c: values()) {
@@ -146,22 +162,22 @@ public class Envelope {
             }
         }
 
-        SubFolder(String value) {
+        SubFolder(java.lang.String value) {
             this.value = value;
         }
 
         @Override
-        public String toString() {
+        public java.lang.String toString() {
             return this.value;
         }
 
         @JsonValue
-        public String value() {
+        public java.lang.String value() {
             return this.value;
         }
 
         @JsonCreator
-        public static Envelope.SubFolder fromValue(String value) {
+        public static Envelope.SubFolder fromValue(java.lang.String value) {
             Envelope.SubFolder constant = CONSTANTS.get(value);
             if (constant == null) {
                 throw new IllegalArgumentException(value);
@@ -186,8 +202,8 @@ public class Envelope {
         REPLY("reply"),
         MODEL("model"),
         PROPOSE("propose");
-        private final String value;
-        private final static Map<String, Envelope.SubType> CONSTANTS = new HashMap<String, Envelope.SubType>();
+        private final java.lang.String value;
+        private final static Map<java.lang.String, Envelope.SubType> CONSTANTS = new HashMap<java.lang.String, Envelope.SubType>();
 
         static {
             for (Envelope.SubType c: values()) {
@@ -195,22 +211,22 @@ public class Envelope {
             }
         }
 
-        SubType(String value) {
+        SubType(java.lang.String value) {
             this.value = value;
         }
 
         @Override
-        public String toString() {
+        public java.lang.String toString() {
             return this.value;
         }
 
         @JsonValue
-        public String value() {
+        public java.lang.String value() {
             return this.value;
         }
 
         @JsonCreator
-        public static Envelope.SubType fromValue(String value) {
+        public static Envelope.SubType fromValue(java.lang.String value) {
             Envelope.SubType constant = CONSTANTS.get(value);
             if (constant == null) {
                 throw new IllegalArgumentException(value);

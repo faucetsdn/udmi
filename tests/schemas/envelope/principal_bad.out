@@ -1,0 +1,2 @@
+1 schema violations found
+  $.principal: does not match the regex pattern ^/?[a-zA-Z0-9][a-zA-Z0-9._/@:~-]{0,127}$

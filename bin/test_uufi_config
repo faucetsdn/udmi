@@ -1,0 +1,170 @@
+#!/bin/bash -e
+
+# UUFI Scoped Config Test Client
+# Standalone test for scoped full-replacement config updates (subSetKey entry and sub-block),
+# bidirectional updateFrom CAS conflict handling, sibling preservation, scoped queries, and
+# UufiControl delete/missing semantics.
+
+CLIENT_ID="uufi-test-config"
+source "$(dirname "$0")/test_uufi_setup" "$@"
+
+# 1. UUFI Session Query
+uufi_handshake
+
+# 2. Seed baseline whole-block pointset config so sibling preservation works standalone
+echo "Starting scoped config lifecycle test..."
+SIBLING_KEY="filter_differential_pressure_setpoint"
+SUBSET_KEY="cooling_request_count"
+WHOLE_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset"
+SUBSET_TOPIC="$WHOLE_TOPIC/$SUBSET_KEY"
+LOCALNET_TOPIC="/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/localnet"
+
+SUBSET_REPLY_FILE=$(mktemp)
+TEMP_FILES+=("$SUBSET_REPLY_FILE")
+
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SEED_TXN="${TXN_ID}-seed"
+SEED_MSG="{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SEED_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"points\":{\"$SIBLING_KEY\":{\"set_value\":42}}}}"
+uufi_config_rpc "$WHOLE_TOPIC" "$SEED_TXN" "$SEED_MSG" "$SUBSET_REPLY_FILE"
+SEED_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+SEED_VAL=$(jq -r ".content.points.${SIBLING_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+SEED_VER=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SEED_PLANE" != "data" || "$SEED_VAL" != "42" || -z "$SEED_VER" ]]; then
+    echo "ERROR: Unexpected baseline seed Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Baseline pointset seed SUCCESS (updateFrom=$SEED_VER)!"
+
+# 3. Scoped subSetKey entry replacement (bare value-only fragment, bidirectional updateFrom)
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_SET_TXN="${TXN_ID}-subset-set"
+SUB_SET_MSG="{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"updateFrom\":\"$SEED_VER\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SUB_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"units\":\"No-units\",\"set_value\":5}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_SET_TXN" "$SUB_SET_MSG" "$SUBSET_REPLY_FILE"
+SUB_ACK_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_VAL=$(jq -r '.content.set_value // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_UNITS=$(jq -r '.content.units // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_UPDATE_FROM=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_SCHEMA_VER=$(jq -r '.schemaVersion // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_CFG_VER=$(jq -r '.configVersion // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_VER=$(jq -r '.content.version // empty' < "$SUBSET_REPLY_FILE")
+SUB_ACK_TS=$(jq -r '.content.timestamp // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_ACK_PLANE" != "data" || "$SUB_ACK_KEY" != "$SUBSET_KEY" || "$SUB_ACK_VAL" != "5" || "$SUB_ACK_UNITS" != "No-units" || -z "$SUB_ACK_UPDATE_FROM" || -n "$SUB_ACK_SCHEMA_VER" || -n "$SUB_ACK_CFG_VER" || -n "$SUB_ACK_VER" || -n "$SUB_ACK_TS" ]]; then
+    echo "ERROR: Unexpected scoped subSetKey replace Ack: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey replace SUCCESS (updateFrom=$SUB_ACK_UPDATE_FROM)!"
+
+# 3b. Stale updateFrom precondition -> plane=control, control.result="conflict", level=400, current updateFrom
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STALE_TXN="${TXN_ID}-subset-stale"
+STALE_MSG="{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"updateFrom\":\"0\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$STALE_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"set_value\":99}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$STALE_TXN" "$STALE_MSG" "$SUBSET_REPLY_FILE"
+STALE_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+STALE_RES=$(jq -r '.content.control.result // empty' < "$SUBSET_REPLY_FILE")
+STALE_LVL=$(jq -r '.content.control.status.level // empty' < "$SUBSET_REPLY_FILE")
+STALE_CUR=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$STALE_PLANE" != "control" || "$STALE_RES" != "conflict" || "$STALE_LVL" != "400" || "$STALE_CUR" != "$SUB_ACK_UPDATE_FROM" ]]; then
+    echo "ERROR: Expected updateFrom conflict (result=conflict, level=400, updateFrom=$SUB_ACK_UPDATE_FROM), got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey stale updateFrom conflict rejection SUCCESS!"
+
+# 4. Verify sibling preservation via whole-block query
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_SIB_TXN="${TXN_ID}-subset-sib"
+SUB_SIB_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SUB_SIB_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "$WHOLE_TOPIC" "$SUB_SIB_TXN" "$SUB_SIB_MSG" "$SUBSET_REPLY_FILE"
+SIB_ORIG=$(jq -r ".content.points.${SIBLING_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+SIB_NEW=$(jq -r ".content.points.${SUBSET_KEY}.set_value // empty" < "$SUBSET_REPLY_FILE")
+if [[ "$SIB_ORIG" != "42" || "$SIB_NEW" != "5" ]]; then
+    echo "ERROR: Sibling preservation check failed: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey sibling preservation SUCCESS!"
+
+# 5. Single-entry subSetKey Query (present)
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_QRY1_TXN="${TXN_ID}-subset-qry1"
+SUB_QRY1_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SUB_QRY1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY1_TXN" "$SUB_QRY1_MSG" "$SUBSET_REPLY_FILE"
+SUB_QRY1_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+SUB_QRY1_VAL=$(jq -r '.content.set_value // empty' < "$SUBSET_REPLY_FILE")
+SUB_QRY1_VER=$(jq -r '.content.version // empty' < "$SUBSET_REPLY_FILE")
+SUB_QRY1_UF=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_QRY1_PLANE" != "data" || "$SUB_QRY1_VAL" != "5" || -n "$SUB_QRY1_VER" || -z "$SUB_QRY1_UF" ]]; then
+    echo "ERROR: Unexpected single-entry query reply: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey Query (present) SUCCESS!"
+
+# 6. First UufiControl delete action -> control.result="deleted" with updateFrom
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_DEL1_TXN="${TXN_ID}-subset-del1"
+SUB_DEL1_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SUB_DEL1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"delete\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL1_TXN" "$SUB_DEL1_MSG" "$SUBSET_REPLY_FILE"
+SUB_DEL1_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL1_RES=$(jq -r '.content.control.result // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL1_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL1_UF=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_DEL1_PLANE" != "control" || "$SUB_DEL1_RES" != "deleted" || "$SUB_DEL1_KEY" != "$SUBSET_KEY" || -z "$SUB_DEL1_UF" ]]; then
+    echo "ERROR: Expected plane=control result='deleted' with updateFrom on first delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey first delete -> control.result='deleted' (updateFrom=$SUB_DEL1_UF) SUCCESS!"
+
+# 7. Second UufiControl delete action -> control.result="missing" with updateFrom
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_DEL2_TXN="${TXN_ID}-subset-del2"
+SUB_DEL2_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SUB_DEL2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"delete\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_DEL2_TXN" "$SUB_DEL2_MSG" "$SUBSET_REPLY_FILE"
+SUB_DEL2_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL2_RES=$(jq -r '.content.control.result // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL2_KEY=$(jq -r '.subSetKey // empty' < "$SUBSET_REPLY_FILE")
+SUB_DEL2_UF=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_DEL2_PLANE" != "control" || "$SUB_DEL2_RES" != "missing" || "$SUB_DEL2_KEY" != "$SUBSET_KEY" || -z "$SUB_DEL2_UF" ]]; then
+    echo "ERROR: Expected plane=control result='missing' with updateFrom on second delete, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey second delete -> control.result='missing' (updateFrom=$SUB_DEL2_UF) SUCCESS!"
+
+# 8. Single-entry Query after deletion -> control.result="missing" with updateFrom
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SUB_QRY2_TXN="${TXN_ID}-subset-qry2"
+SUB_QRY2_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"subSetKey\":\"$SUBSET_KEY\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$SUB_QRY2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
+uufi_config_rpc "$SUBSET_TOPIC" "$SUB_QRY2_TXN" "$SUB_QRY2_MSG" "$SUBSET_REPLY_FILE"
+SUB_QRY2_PLANE=$(jq -r '.plane // empty' < "$SUBSET_REPLY_FILE")
+SUB_QRY2_RES=$(jq -r '.content.control.result // empty' < "$SUBSET_REPLY_FILE")
+SUB_QRY2_UF=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$SUB_QRY2_PLANE" != "control" || "$SUB_QRY2_RES" != "missing" || -z "$SUB_QRY2_UF" ]]; then
+    echo "ERROR: Expected plane=control result='missing' with updateFrom on post-delete query, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Scoped subSetKey post-delete Query -> control.result='missing' SUCCESS!"
+
+# 9. Whole sub-block config write + delete lifecycle (config/localnet)
+NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+LN_SET_TXN="${TXN_ID}-localnet-set"
+LN_SET_MSG="{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"localnet\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$LN_SET_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"families\":{}}}"
+uufi_config_rpc "$LOCALNET_TOPIC" "$LN_SET_TXN" "$LN_SET_MSG" "$SUBSET_REPLY_FILE"
+LN_DEL1_TXN="${TXN_ID}-localnet-del1"
+LN_DEL1_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"localnet\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$LN_DEL1_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"delete\"}}}"
+uufi_config_rpc "$LOCALNET_TOPIC" "$LN_DEL1_TXN" "$LN_DEL1_MSG" "$SUBSET_REPLY_FILE"
+LN_DEL1_RES=$(jq -r '.content.control.result // empty' < "$SUBSET_REPLY_FILE")
+LN_DEL1_UF=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$LN_DEL1_RES" != "deleted" || -z "$LN_DEL1_UF" ]]; then
+    echo "ERROR: Expected whole-block delete result='deleted' with updateFrom, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+LN_DEL2_TXN="${TXN_ID}-localnet-del2"
+LN_DEL2_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"localnet\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$LN_DEL2_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"delete\"}}}"
+uufi_config_rpc "$LOCALNET_TOPIC" "$LN_DEL2_TXN" "$LN_DEL2_MSG" "$SUBSET_REPLY_FILE"
+LN_DEL2_RES=$(jq -r '.content.control.result // empty' < "$SUBSET_REPLY_FILE")
+LN_DEL2_UF=$(jq -r '.updateFrom // empty' < "$SUBSET_REPLY_FILE")
+if [[ "$LN_DEL2_RES" != "missing" || -z "$LN_DEL2_UF" ]]; then
+    echo "ERROR: Expected second whole-block delete result='missing' with updateFrom, got: $(cat "$SUBSET_REPLY_FILE")" >&2
+    exit 1
+fi
+echo "Whole sub-block config delete lifecycle SUCCESS!"
+
+echo "UUFI Scoped Config Integration Test PASSED"

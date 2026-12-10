@@ -10,6 +10,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import org.jetbrains.annotations.Nullable;
 import udmi.schema.CloudModel;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.SubFolder;
@@ -73,7 +74,17 @@ public interface IotAccessProvider extends UdmiComponent {
 
   CloudModel modelRegistry(String registryId, String deviceId, CloudModel cloudModel);
 
+  /**
+   * Authoritative result of persisting a device configuration, carrying the committed JSON and the
+   * backend-assigned monotonic version (or {@code null} for non-sticky providers).
+   */
+  record ConfigUpdateResult(String configJson, @Nullable Long version) {
+  }
+
   String modifyConfig(Envelope envelope, Function<Entry<Long, String>, String> munger);
+
+  ConfigUpdateResult modifyConfigWithVersion(Envelope envelope, @Nullable Long expectedVersion,
+      Function<Entry<Long, String>, String> munger);
 
   void saveState(String registryId, String deviceId, String stateBlob);
 
@@ -86,10 +97,25 @@ public interface IotAccessProvider extends UdmiComponent {
     return true;
   }
 
+  /**
+   * Returns true if this provider persists sticky device configs (required for read-modify-write
+   * UUFI config reads, writes, deletes, and optimistic concurrency).
+   */
+  default boolean supportsStickyConfig() {
+    return true;
+  }
+
+  /**
+   * Returns true if the resolved provider for the given envelope supports sticky device configs.
+   */
+  default boolean supportsStickyConfig(Envelope envelope) {
+    return supportsStickyConfig();
+  }
+
   default void syncRegistries() {
   }
 
-  String updateConfig(Envelope envelope, String config, Long version);
+  ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version);
 
   void updateRegistryRegions(Map<String, String> regions);
 }

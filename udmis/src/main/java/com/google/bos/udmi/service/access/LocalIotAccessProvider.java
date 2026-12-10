@@ -115,14 +115,15 @@ public class LocalIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long version) {
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
     String deviceId = envelope.deviceId;
     Entry<Long, String> entry = DEVICE_CONFIGS.get(deviceId);
-    if (version != null && !entry.getKey().equals(version)) {
+    if (version != null && (entry == null || !entry.getKey().equals(version))) {
       throw new IllegalStateException("Config version mismatch");
     }
-    Long previous = Optional.ofNullable(entry).orElse(new SimpleEntry<>(0L, "")).getKey();
-    DEVICE_CONFIGS.put(deviceId, new SimpleEntry<>(previous + 1, config));
-    return config;
+    long previous = Optional.ofNullable(entry).orElse(new SimpleEntry<>(0L, "")).getKey();
+    long nextVersion = previous + 1L;
+    DEVICE_CONFIGS.put(deviceId, new SimpleEntry<>(nextVersion, config));
+    return new ConfigUpdateResult(config, nextVersion);
   }
 }

@@ -14,9 +14,15 @@ trap 'echo "pull_mqtt (PID $$) received SIGINT at $(date -u -Is)" >&2' SIGINT
 project_spec=$1
 shift
 
-# Parse project_id from project_spec
+# Parse project_id and optional UUFI topic prefix from project_spec
 spec_clean=${project_spec#//mqtt/}
 spec_clean=${spec_clean%%%*}
+uufi_prefix=""
+if [[ $spec_clean == */* ]]; then
+    uufi_prefix=${spec_clean#*/}
+    uufi_prefix=${uufi_prefix#/}
+    uufi_prefix=${uufi_prefix%/}
+fi
 projectId=$(echo "$spec_clean" | tr '/' ' ' | awk '{print $1}')
 projectId=${projectId%+*}
 projectId=${projectId%@*}
@@ -28,7 +34,11 @@ registry_id=${project_spec##*%}
 source $UDMI_ROOT/etc/mosquitto_ctrl.sh
 
 topic_filter_udmi="/r/${registry_id}/d/+/#"
-topic_filter_uufi="/uufi/#"
+if [[ -n $uufi_prefix ]]; then
+    topic_filter_uufi="/${uufi_prefix}/uufi/#"
+else
+    topic_filter_uufi="/uufi/#"
+fi
 
 echo "Starting mqtt message capture at $(date -u -Is) on topics $topic_filter_udmi and $topic_filter_uufi" >&2
 
@@ -48,38 +58,69 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
 
         readarray -d '/' -t array <<< "${topic}/"
 
-        # Dynamically scan the array to identify key specifiers (r, d, c) in standard or UUFI formats
-        r_idx=-1
-        d_idx=-1
-        c_idx=-1
-        for i in "${!array[@]}"; do
-            part=$(echo "${array[i]}" | xargs)
-            if [[ $part == "r" ]]; then
-                r_idx=$i
-            elif [[ $part == "d" ]]; then
-                d_idx=$i
-            elif [[ $part == "c" ]]; then
-                c_idx=$i
-            fi
-        done
+        # Determine if this is a UUFI topic: starts with /, first segment is not r/devices,
+        # and contains a "uufi" root segment (supporting multi-segment prefixes).
+        uufi_idx=-1
+        if [[ ${array[0]} == "" && ${array[1]:-} != "r" && ${array[1]:-} != "devices" ]]; then
+            for i in "${!array[@]}"; do
+                (( i == 0 )) && continue
+                part=$(echo "${array[i]}" | xargs)
+                if [[ -z $part ]]; then
+                    break
+                fi
+                if [[ $part == "uufi" ]]; then
+                    uufi_idx=$i
+                    break
+                fi
+            done
+        fi
 
         registryId=""
         deviceId=""
         subType=""
         subFolder=""
+        subSetKey=""
 
-        if [[ $r_idx -ge 0 ]]; then
-            registryId=${array[r_idx+1]:-}
-        fi
-        if [[ $d_idx -ge 0 ]]; then
-            deviceId=${array[d_idx+1]:-}
-        fi
-
-        if [[ $c_idx -ge 0 ]]; then
-            subType=${array[c_idx+1]:-}
-            subFolder=${array[c_idx+2]:-}
+        if [[ $uufi_idx -ge 0 ]]; then
+            base=$((uufi_idx + 1))
+            if [[ ${array[base]:-} == "r" ]]; then
+                registryId=${array[base+1]:-}
+                base=$((base + 2))
+                if [[ ${array[base]:-} == "d" ]]; then
+                    deviceId=${array[base+1]:-}
+                    base=$((base + 2))
+                fi
+            fi
+            if [[ ${array[base]:-} == "c" ]]; then
+                subType=${array[base+1]:-}
+                subFolder=${array[base+2]:-}
+                subSetKey=${array[base+3]:-}
+            fi
         else
+            # Standard implicit UDMI topic: /r/REG/d/DEV/[c/SRC/]TYPE[/FOLDER]
+            r_idx=-1
+            d_idx=-1
+            c_idx=-1
+            for i in "${!array[@]}"; do
+                part=$(echo "${array[i]}" | xargs)
+                if [[ $part == "r" && $r_idx -lt 0 ]]; then
+                    r_idx=$i
+                elif [[ $part == "d" && $d_idx -lt 0 ]]; then
+                    d_idx=$i
+                elif [[ $part == "c" && $c_idx -lt 0 ]]; then
+                    c_idx=$i
+                fi
+            done
+            if [[ $r_idx -ge 0 ]]; then
+                registryId=${array[r_idx+1]:-}
+            fi
             if [[ $d_idx -ge 0 ]]; then
+                deviceId=${array[d_idx+1]:-}
+            fi
+            if [[ $c_idx -ge 0 ]]; then
+                subType=${array[c_idx+1]:-}
+                subFolder=${array[c_idx+2]:-}
+            elif [[ $d_idx -ge 0 ]]; then
                 subType=${array[d_idx+2]:-}
                 subFolder=${array[d_idx+3]:-}
             elif [[ $r_idx -ge 0 ]]; then
@@ -88,13 +129,47 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
             fi
         fi
 
+        if [[ $uufi_idx -ge 0 ]]; then
+            subFolder=$(echo "$subFolder" | xargs)
+            subType=$(echo "$subType" | xargs)
+            subSetKey=$(echo "$subSetKey" | xargs)
+            # Unwrap UUFI MQTT JSON envelopes: promote envelope headers and move .content to .payload.
+            jq -n \
+              --arg devId "$deviceId" \
+              --arg regId "$registryId" \
+              --arg subF "$subFolder" \
+              --arg subT "$subType" \
+              --arg subK "$subSetKey" \
+              --arg ts "$timestamp" \
+              --arg rawPayload "$payload" \
+              '(try ($rawPayload | fromjson) catch $rawPayload) as $parsed |
+               ({}
+                + (if $devId != "" then {deviceId: $devId} else {} end)
+                + (if $regId != "" then {deviceRegistryId: $regId} else {} end)
+                + (if $subF != "" then {subFolder: $subF} else {} end)
+                + (if $subT != "" then {subType: $subT} else {} end)
+                + (if $subK != "" then {subSetKey: $subK} else {} end)
+                + (if $ts != "" then {publishTime: $ts} else {} end)) as $topicEnv |
+               if ($parsed | type) == "object" and ($parsed | has("content")) then
+                 {
+                   envelope: ($topicEnv + ($parsed | del(.content) | with_entries(select(.value != null and .value != "")))),
+                   payload: $parsed.content
+                 }
+               else
+                 {
+                   envelope: $topicEnv,
+                   payload: $parsed
+                 }
+               end' -c
+            continue
+        fi
+
         subFolder=$(echo $subFolder | xargs)  # Trim whitespace
         [[ -n $subFolder ]] || subFolder=update
 
         subType=$(echo $subType | xargs)
         [[ -n $subType ]] || subType=events
         [[ $subType != "null" ]] || subType=events
-
 
         if [[ $deviceId == "" ]]; then
             deviceId=empty
