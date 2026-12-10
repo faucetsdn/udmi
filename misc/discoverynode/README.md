@@ -131,13 +131,13 @@ Run the script as root
 
 2. Create a JSON configuration file
 
-    Sample ClearBlade configuration file
+    Sample Cloud MQTT configuration file
 
     ```json
     {
         "mqtt": {
             "device_id": "AHU-1",
-            "host": "us-central1-mqtt.clearblade.com",
+            "host": "mqtt.bos.goog",
             "port": 8883,
             "registry_id": "discovery",
             "region": "us-central1",

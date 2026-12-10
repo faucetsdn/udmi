@@ -24,7 +24,6 @@ public interface IotAccessProvider extends UdmiComponent {
   Map<IotProvider, Class<? extends IotAccessBase>> PROVIDERS =
       ImmutableMap.<IotProvider, Class<? extends IotAccessBase>>builder()
           .put(IotProvider.DYNAMIC, DynamicIotAccessProvider.class)
-          .put(IotProvider.CLEARBLADE, ClearBladeIotAccessProvider.class)
           .put(IotProvider.PUBSUB, PubSubIotAccessProvider.class)
           .put(IotProvider.ZANZARA, ZanzaraIotAccessProvider.class)
           .put(IotProvider.IMPLICIT, ZanzaraIotAccessProvider.class)

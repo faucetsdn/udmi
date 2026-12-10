@@ -142,9 +142,7 @@ auth_provider=null
 transport=null
 target_id=$device_id
 
-if [[ $iot_provider == clearblade ]]; then
-    broker_hostname=${cloud_region}-mqtt.clearblade.com
-elif [[ $iot_provider == gbos ]]; then
+if [[ $iot_provider == gbos ]]; then
     broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == mqtt ]]; then
     [[ -n $broker_hostname ]] || broker_hostname=$project_target
@@ -160,8 +158,14 @@ elif [[ $iot_provider == mqtt ]]; then
     auth_provider="{ \"basic\": { \"username\": $client_id, \"password\": \"$client_pass\" }}"
     transport=\"ssl\"
     topic_prefix=\"/r/$registry_actual/d/$device_id\"
-elif [[ -z $broker_hostname ]]; then
-    broker_hostname=mqtt.googleapis.com
+elif [[ $iot_provider == jwt ]]; then
+    [[ -n $broker_hostname ]] || fail Missing broker hostname for jwt provider
+elif [[ $iot_provider == gcp ]]; then
+    [[ -n $broker_hostname ]] || broker_hostname=mqtt.googleapis.com
+elif [[ -f $ENDPOINT_TMP && ( -z ${iot_provider:-} || $iot_provider == null ) ]]; then
+    true using pre-extracted endpoint config
+else
+    fail Unsupported iot_provider $iot_provider
 fi
 
 if [[ ! -f $ENDPOINT_TMP ]]; then

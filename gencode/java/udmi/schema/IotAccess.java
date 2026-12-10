@@ -88,8 +88,7 @@ public class IotAccess {
         GBOS("gbos"),
         GREF("gref"),
         ETCD("etcd"),
-        JWT("jwt"),
-        CLEARBLADE("clearblade");
+        JWT("jwt");
         private final String value;
         private final static Map<String, IotAccess.IotProvider> CONSTANTS = new HashMap<String, IotAccess.IotProvider>();
 

@@ -33,7 +33,7 @@ Structural representation:
 
 ### Capture Groups & Component Semantics
 1. **Provider (`//provider/`, Group 2, Optional)**:
-   - Evaluated to `IotAccess.IotProvider`: `gbos`, `gref`, `mqtt`, `pubsub`, `jwt`, `clearblade`, `local`, `dynamic`, `implicit`, `etcd`.
+   - Evaluated to `IotAccess.IotProvider`: `gbos`, `gref`, `mqtt`, `pubsub`, `jwt`, `zanzara`, `local`, `dynamic`, `implicit`, `etcd`.
    - If omitted:
      - Strings with `bos-platform-` or cloud patterns default to `gbos`.
      - Strings with `:` (e.g. `localhost:18833`) or standalone words default to `mqtt`.
@@ -52,7 +52,7 @@ Structural representation:
 ### Exhaustive Syntax Variants
 | Syntax Variant | Example | Interpreted Semantics |
 | :--- | :--- | :--- |
-| **Canonical Cloud Reflector** | `//gbos/bos-platform-dev/faucetsdn` | ClearBlade/IoT Core reflector targeting registry `faucetsdn~UDMI-REFLECT` |
+| **Canonical Cloud Reflector** | `//gbos/bos-platform-dev/faucetsdn` | GBOS/Zanzara cloud bridge reflector targeting registry `faucetsdn~UDMI-REFLECT` |
 | **Direct Pub/Sub Reflector** | `//gref/bos-platform-staging+dev_user` | GCP PubSub reflector on topic `udmi_reflect`, reply subscription `udmi_reply+dev_user` |
 | **Direct Local Broker** | `//mqtt/localhost:46432` | Local isolated Mosquitto broker on port 46432 |
 | **Bridge Host Override** | `//gbos/bos-platform-dev@mqtt.bos.goog` | GBOS project `bos-platform-dev` connecting via bridge `mqtt.bos.goog` |
@@ -73,5 +73,5 @@ When diagnosing transport timeouts, connection errors, or communication failures
 - Parse the target specification using `parse_project_spec` or inspect the provider syntax (`//gbos/`, `//gref/`, `//mqtt/`, `//pubsub/`).
 - Determine the transport boundaries:
   * **Direct Local Broker** (`//mqtt/...`): Client connects directly to local MQTT broker (Mosquitto). Verify broker process health, port availability, and credentials.
-  * **Cloud Reflector** (`//gbos/...`): Client connects via cloud bridge (e.g., ClearBlade / IoT Core) through reflector registries (`<namespace>~UDMI-REFLECT`).
+  * **Cloud Reflector** (`//gbos/...`): Client connects via cloud bridge (e.g., GBOS `mqtt.bos.goog`) through reflector registries (`<namespace>~UDMI-REFLECT`).
   * **Direct Cloud Pub/Sub** (`//gref/...` or `//pubsub/...`): Client interacts directly with GCP Pub/Sub topics and subscriptions (`udmi_reflect`, `udmi_reply`).

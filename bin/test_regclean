@@ -119,9 +119,7 @@ topic_prefix=null
 auth_provider=null
 transport=null
 
-if [[ $iot_provider == \"clearblade\" ]]; then
-    broker_hostname=${cloud_region}-mqtt.clearblade.com
-elif [[ $iot_provider == \"gbos\" ]]; then
+if [[ $iot_provider == \"gbos\" ]]; then
     broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == \"gref\" ]]; then
     broker_hostname=mqtt.bos.goog
@@ -136,8 +134,12 @@ elif [[ $iot_provider == \"mqtt\" ]]; then
     topic_prefix=$client_id
     auth_provider="{ \"basic\": { \"username\": $client_id, \"password\": \"$client_pass\" }}"
     transport=\"ssl\"
-elif [[ -z $broker_hostname ]]; then
-    broker_hostname=mqtt.googleapis.com
+elif [[ $iot_provider == \"jwt\" ]]; then
+    [[ -n ${broker_hostname:-} ]] || fail Missing broker hostname for jwt provider
+elif [[ $iot_provider == \"gcp\" ]]; then
+    [[ -n ${broker_hostname:-} ]] || broker_hostname=mqtt.googleapis.com
+else
+    fail Unsupported iot_provider $iot_provider
 fi
 
 port_line=""

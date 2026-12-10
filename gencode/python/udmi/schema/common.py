@@ -47,7 +47,6 @@ class IotProvider(Enum):
     gref = 'gref'
     etcd = 'etcd'
     jwt = 'jwt'
-    clearblade = 'clearblade'
 
 
 class Operation(Enum):

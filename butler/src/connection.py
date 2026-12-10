@@ -12,7 +12,6 @@ import jwt
 import paho.mqtt.client as mqtt
 
 DEFAULT_GBOS_HOSTNAME = "mqtt.bos.goog"
-DEFAULT_CLEARBLADE_HOSTNAME_FORMAT = "{}-mqtt.clearblade.com"
 DEFAULT_REGION = "us-central1"
 DEFAULT_BRIDGE_PORT = 8883
 HASH_PASSWORD_LENGTH = 8
@@ -191,21 +190,6 @@ class ButlerConnection:
                 f"registries/{self.actual_registry}/devices/{target_device}"
             )
 
-        elif self.provider == "clearblade":
-            self.host = DEFAULT_CLEARBLADE_HOSTNAME_FORMAT.format(self.cloud_region)
-            self.port = self.port_override or DEFAULT_BRIDGE_PORT
-            self.is_tls = True
-            self.username = "unused"
-            if self.key_obj:
-                self.password = create_jwt(self.project, self.key_obj)
-            else:
-                print("Warning: No private key found for ClearBlade JWT signing", file=sys.stderr)
-            target_device = self.device_id or "UDMI-REFLECT"
-            self.client_id = (
-                f"projects/{self.project}/locations/{self.cloud_region}/"
-                f"registries/{self.actual_registry}/devices/{target_device}"
-            )
-
         elif self.provider == "jwt":
             self.host = self.project
             self.port = self.port_override or DEFAULT_BRIDGE_PORT
@@ -215,7 +199,7 @@ class ButlerConnection:
                 self.password = create_jwt(self.project, self.key_obj)
             self.client_id = f"butler_{client_uuid}"
 
-        else:  # 'mqtt', 'ssl', 'local', etc.
+        elif self.provider in ("mqtt", "ssl", "mqtts", "local", "zanzara", "implicit"):
             self.host = self.project or "localhost"
             env_port = os.environ.get("MQTT_PORT")
             self.port = self.port_override or (int(env_port) if env_port else DEFAULT_BRIDGE_PORT)
@@ -241,9 +225,12 @@ class ButlerConnection:
                 self.username = f"/r/{ns_prefix}UDMI-REFLECT/d/{self.actual_registry}"
                 self.password = derived_pass
 
+        else:
+            raise ValueError(f"Unsupported iot_provider: {self.provider}")
+
     def get_discovery_topics(self, device_id):
         """Returns list of topics to publish discovery config for target device."""
-        if self.provider in ("gbos", "clearblade"):
+        if self.provider == "gbos":
             return [
                 f"/devices/{device_id}/commands/discovery",
                 f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
@@ -260,7 +247,7 @@ class ButlerConnection:
 
     def get_model_topics(self, device_id):
         """Returns list of topics to publish model update for target device."""
-        if self.provider in ("gbos", "clearblade"):
+        if self.provider == "gbos":
             return [
                 f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system",
                 f"/devices/{device_id}/model",
@@ -277,7 +264,7 @@ class ButlerConnection:
 
     def get_propose_topics(self, device_id, sub_folder="system"):
         """Returns list of topics to publish propose update for target device."""
-        if self.provider in ("gbos", "clearblade"):
+        if self.provider == "gbos":
             return [
                 f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",
                 f"/devices/{device_id}/propose",

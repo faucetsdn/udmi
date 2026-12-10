@@ -23,7 +23,6 @@ from udmi.common.site_model import (
 )
 
 DEFAULT_GBOS_HOSTNAME = "mqtt.bos.goog"
-DEFAULT_CLEARBLADE_HOSTNAME_FORMAT = "{}-mqtt.clearblade.com"
 DEFAULT_BRIDGE_PORT = 8883
 HASH_PASSWORD_LENGTH = 8
 
@@ -80,19 +79,6 @@ class MessageConnection:
                 f"registries/{self.actual_registry}/devices/{target_device}"
             )
 
-        elif self.provider == "clearblade":
-            self.host = DEFAULT_CLEARBLADE_HOSTNAME_FORMAT.format(self.cloud_region)
-            self.port = self.port_override or DEFAULT_BRIDGE_PORT
-            self.is_tls = True
-            self.username = "unused"
-            if self.key_obj:
-                self.password = create_jwt(self.project, self.key_obj)
-            target_device = self.device_id or "UDMI-REFLECT"
-            self.client_id = (
-                f"projects/{self.project}/locations/{self.cloud_region}/"
-                f"registries/{self.actual_registry}/devices/{target_device}"
-            )
-
         elif self.provider == "jwt":
             self.host = self.project
             self.port = self.port_override or DEFAULT_BRIDGE_PORT
@@ -107,7 +93,7 @@ class MessageConnection:
             self.port = None
             self.client_id = f"udmi_{client_uuid}"
 
-        else:  # 'mqtt', 'ssl', 'local', etc.
+        elif self.provider in ("mqtt", "ssl", "mqtts", "local", "zanzara", "implicit"):
             self.host = self.project or "localhost"
             env_port = os.environ.get("MQTT_PORT")
             self.port = self.port_override or (
@@ -133,6 +119,9 @@ class MessageConnection:
                 ns_prefix = f"{self.prefix}~" if self.prefix else ""
                 self.username = f"/r/{ns_prefix}UDMI-REFLECT/d/{self.actual_registry}"
                 self.password = derived_pass
+
+        else:
+            raise ValueError(f"Unsupported iot_provider: {self.provider}")
 
     def create_mqtt_client(self) -> mqtt.Client:
         """Creates and configures a paho MQTT client instance."""

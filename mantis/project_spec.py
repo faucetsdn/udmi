@@ -11,6 +11,11 @@ except ImportError:
     base_parse_project_spec = None
 
 
+CLOUD_PROVIDERS = ("gbos", "gref", "pubsub", "iotcore", "jwt", "gcp")
+LOCAL_PROVIDERS = ("mqtt", "local", "zanzara", "implicit", "dynamic", "etcd")
+VALID_PROVIDERS = CLOUD_PROVIDERS + LOCAL_PROVIDERS
+
+
 def derive_port_from_namespace(namespace: str) -> int:
     """Derive deterministic port number from namespace string (20000..54990)."""
     slot = int(hashlib.sha256(namespace.encode("utf-8")).hexdigest(), 16) % 3500
@@ -22,7 +27,7 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
 
     Returns:
         Dictionary containing parsed components:
-            provider: str ('mqtt', 'pubsub', 'gbos', 'gref', 'clearblade', 'jwt', etc.)
+            provider: str ('mqtt', 'pubsub', 'gbos', 'gref', 'jwt', etc.)
             project: Optional[str] (hostname or GCP project id, None for NO_SITE)
             bridge_host: Optional[str] (explicit bridge host or hostname:port)
             port: Optional[int] (port override if provided)
@@ -128,10 +133,15 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
     prov = provider.lower()
     proj = project
 
+    if prov not in VALID_PROVIDERS:
+        raise ValueError(
+            f"Unrecognized provider '{prov}' in target spec '{spec}'. "
+            f"Valid providers: {', '.join(sorted(VALID_PROVIDERS))}."
+        )
+
     # Determine is_cloud
-    cloud_providers = ("gbos", "gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp")
     local_hosts = ("localhost", "127.0.0.1", None, "_", "--")
-    if prov in cloud_providers:
+    if prov in CLOUD_PROVIDERS:
         is_cloud = True
     elif bridge_host and not any(bridge_host.startswith(h) for h in ("localhost", "127.0.0.1")):
         is_cloud = True
@@ -194,20 +204,29 @@ def normalize_project_spec(spec: Optional[str]) -> str:
         return s
 
     if s.startswith("//"):
+        raw = s[2:]
+        prefix = (raw.split("/", 1)[0] if "/" in raw else raw).lower()
+        if prefix in ("ssl", "mqtts"):
+            prefix = "mqtt"
+        if prefix not in VALID_PROVIDERS:
+            raise ValueError(
+                f"Unrecognized provider '{prefix}' in target spec '{s}'. "
+                f"Must be a known provider ({', '.join(sorted(VALID_PROVIDERS))})."
+            )
         return s
 
     if s.startswith(("mqtt://", "mqtts://", "ssl://")):
         parsed = parse_project_spec(s)
         return format_project_spec(parsed)
 
-    cloud_providers = ("gbos", "gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp", "mqtt")
+    known_providers = CLOUD_PROVIDERS + ("mqtt",)
     if "/" in s:
         prefix = s.split("/", 1)[0]
-        if prefix in cloud_providers:
+        if prefix in known_providers:
             return f"//{s}"
         raise ValueError(
             f"Unrecognized provider '{prefix}' in target spec '{s}'. "
-            f"Must start with '//' or a known provider ({', '.join(sorted(cloud_providers))})."
+            f"Must start with '//' or a known provider ({', '.join(sorted(known_providers))})."
         )
 
     if s.startswith("bos-platform-"):

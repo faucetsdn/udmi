@@ -47,11 +47,7 @@ def parse_project_spec(project_spec, site_config):
   cloud_region = site_config.get("cloud_region") or "us-central1"
   registry_id = f"{udmi_prefix}{registry_base}"
 
-  if iot_provider == "clearblade":
-    host = f"{cloud_region}-mqtt.clearblade.com"
-    port = 8883
-    auth_mechanism = "jwt_gcp"
-  elif iot_provider == "gbos":
+  if iot_provider == "gbos":
     host = "mqtt.bos.goog"
     port = 8883
     auth_mechanism = "jwt_gcp"
@@ -59,10 +55,12 @@ def parse_project_spec(project_spec, site_config):
     host = "mqtt.googleapis.com"
     port = 8883
     auth_mechanism = "jwt_gcp"
-  else:  # default: mqtt
+  elif iot_provider == "mqtt":
     auth_mechanism = "udmi_local"
     port = 18883
     host = project_id
+  else:
+    raise ValueError(f"Unsupported iot_provider: {iot_provider}")
 
   if broker_spec:
     match = re.search(r":(\d+)$", broker_spec)

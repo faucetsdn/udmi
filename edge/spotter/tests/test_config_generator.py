@@ -54,17 +54,23 @@ class TestConfigGenerator(unittest.TestCase):
     self.assertEqual(parsed["port"], 46432)
     self.assertEqual(parsed["auth_mechanism"], "udmi_local")
 
-  def test_parse_project_spec_clearblade(self):
-    """Verifies parsing of ClearBlade GCP IoT project spec."""
+  def test_parse_project_spec_gbos(self):
+    """Verifies parsing of GBOS cloud IoT project spec."""
     site_config = {"registry_id": "ZZ-TRI-FECTA", "cloud_region": "us-central1"}
     parsed = parse_project_spec(
-        "//clearblade/bos-platform-dev/my-namespace", site_config
+        "//gbos/bos-platform-dev/my-namespace", site_config
     )
-    self.assertEqual(parsed["iot_provider"], "clearblade")
-    self.assertEqual(parsed["host"], "us-central1-mqtt.clearblade.com")
+    self.assertEqual(parsed["iot_provider"], "gbos")
+    self.assertEqual(parsed["host"], "mqtt.bos.goog")
     self.assertEqual(parsed["port"], 8883)
     self.assertEqual(parsed["auth_mechanism"], "jwt_gcp")
     self.assertEqual(parsed["registry_id"], "my-namespace~ZZ-TRI-FECTA")
+
+  def test_parse_project_spec_rejects_unsupported_provider(self):
+    """Verifies that removed/unsupported providers like clearblade fail fast."""
+    site_config = {"registry_id": "ZZ-TRI-FECTA", "cloud_region": "us-central1"}
+    with self.assertRaises(ValueError):
+      parse_project_spec("//clearblade/bos-platform-dev/my-namespace", site_config)
 
   def test_generate_spotter_config(self):
     """Verifies configuration file generation from site model files."""

@@ -45,12 +45,9 @@ def test_parse_project_spec_pubsub_with_namespace_and_user():
     assert res["is_cloud"] is True
 
 
-def test_parse_project_spec_clearblade():
-    res = parse_project_spec("//clearblade/my-project/my-registry")
-    assert res["provider"] == "clearblade"
-    assert res["project"] == "my-project"
-    assert res["namespace"] == "my-registry"
-    assert res["is_cloud"] is True
+def test_parse_project_spec_rejects_clearblade():
+    with pytest.raises(ValueError, match="Unrecognized provider"):
+        parse_project_spec("//clearblade/my-project/my-registry")
 
 
 def test_parse_project_spec_mqtt_url():
@@ -101,7 +98,6 @@ def test_normalize_project_spec():
     assert normalize_project_spec("gbos/bos-platform-dev/faucetsdn") == "//gbos/bos-platform-dev/faucetsdn"
     assert normalize_project_spec("gref/bos-platform-staging+user") == "//gref/bos-platform-staging+user"
     assert normalize_project_spec("pubsub/bos-platform-dev") == "//pubsub/bos-platform-dev"
-    assert normalize_project_spec("clearblade/proj/reg") == "//clearblade/proj/reg"
     assert normalize_project_spec("bos-platform-dev@mqtt.bos.goog") == "//gbos/bos-platform-dev@mqtt.bos.goog"
     assert normalize_project_spec("bos-platform-staging") == "//gbos/bos-platform-staging"
     assert normalize_project_spec("btesting") == "//mqtt/localhost:35300/btesting"
@@ -113,6 +109,10 @@ def test_normalize_project_spec():
     import pytest
     with pytest.raises(ValueError, match="Unrecognized provider"):
         normalize_project_spec("invalid_prov/my-project")
+    with pytest.raises(ValueError, match="Unrecognized provider"):
+        normalize_project_spec("clearblade/proj/reg")
+    with pytest.raises(ValueError, match="Unrecognized provider"):
+        normalize_project_spec("//clearblade/proj/reg")
     with pytest.raises(ValueError, match="Unrecognized target project spec"):
         normalize_project_spec("my-random-project")
 
@@ -121,7 +121,6 @@ def test_is_cloud_spec():
     assert is_cloud_spec("//gbos/bos-platform-dev/faucetsdn") is True
     assert is_cloud_spec("//gref/bos-platform-staging+user") is True
     assert is_cloud_spec("//pubsub/bos-platform-dev") is True
-    assert is_cloud_spec("//clearblade/my-project/my-reg") is True
     assert is_cloud_spec("//jwt/bos-platform-dev@mqtt.bos.goog") is True
     assert is_cloud_spec("//gcp/my-project/my-registry") is True
     assert is_cloud_spec("gcp/my-project/my-registry") is True
@@ -171,12 +170,12 @@ def test_resolve_target_spec_precedence(tmp_path, monkeypatch):
     cloud_site.mkdir()
     cfg_file = cloud_site / "cloud_iot_config.json"
     cfg_file.write_text(json.dumps({
-        "iot_provider": "clearblade",
-        "project_id": "cb-project-123",
+        "iot_provider": "gbos",
+        "project_id": "gbos-project-123",
         "udmi_namespace": "reg-abc",
     }), encoding="utf-8")
     res = resolve_target_spec(site_model=str(cloud_site))
-    assert res == "//clearblade/cb-project-123/reg-abc"
+    assert res == "//gbos/gbos-project-123/reg-abc"
 
     # 7. Default fallback
     res = resolve_target_spec()

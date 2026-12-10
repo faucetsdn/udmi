@@ -15,7 +15,7 @@ def publish_mqtt_message(
     site_model: str = "sites/udmi_site_model",
     device_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Publish a message to Mosquitto MQTT broker or remote cloud endpoint (gbos, gref, pubsub, clearblade)."""
+    """Publish a message to Mosquitto MQTT broker or remote cloud endpoint (gbos, gref, pubsub, jwt)."""
     info = session_mgr.get_session_info(test_id) or {}
     resolved_spec = resolve_target_spec(
         target_spec=target_spec,
@@ -59,7 +59,7 @@ def publish_mqtt_message(
                     "error": f"PubSub publish failed: {e}",
                 }
 
-        # gbos, clearblade, jwt, or remote mqtt broker with TLS
+        # gbos, jwt, or remote mqtt broker with TLS
         try:
             from udmi.common.connection import MessageConnection
             conn = MessageConnection(

@@ -81,7 +81,7 @@ def test_run_sequencer_test_pubsub_endpoint():
     assert "//pubsub/bos-platform-dev/faucetsdn+debug" in res["command"]
 
 
-def test_run_sequencer_test_clearblade_endpoint():
+def test_run_sequencer_test_jwt_endpoint():
     mgr = SessionManager()
     mgr.is_session_active = MagicMock(return_value=True)
     mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
@@ -90,12 +90,27 @@ def test_run_sequencer_test_clearblade_endpoint():
         session_mgr=mgr,
         test_name="pointset_publish",
         device_id="AHU-1",
-        target_spec="//clearblade/my-cb-proj/my-reg",
+        target_spec="//jwt/my-proj@mqtt.bos.goog/my-reg",
         site_model="sites/udmi_site_model",
     )
     assert res["status"] == "LAUNCHED"
     assert res["is_cloud"] is True
-    assert res["target_spec"] == "//clearblade/my-cb-proj/my-reg"
+    assert res["target_spec"] == "//jwt/my-proj@mqtt.bos.goog/my-reg"
+
+
+def test_run_sequencer_test_rejects_clearblade_endpoint():
+    mgr = SessionManager()
+    mgr.is_session_active = MagicMock(return_value=True)
+    mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
+
+    with pytest.raises(ValueError, match="Unrecognized provider"):
+        run_sequencer_test(
+            session_mgr=mgr,
+            test_name="pointset_publish",
+            device_id="AHU-1",
+            target_spec="//clearblade/my-cb-proj/my-reg",
+            site_model="sites/udmi_site_model",
+        )
 
 
 def test_run_sequencer_test_url_normalization():

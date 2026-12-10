@@ -9,7 +9,7 @@ technology stack for compliant IoT devices.
 
 * MQTT broker or bridge
   * Available with a local setup using the standard `mosquitto`
-  * Cloud-based solutions such as [ClearBlade IoT Core](https://www.clearblade.com/iot-core/)
+  * Cloud-based MQTT bridges and managed IoT brokers
   * Anything else that works... (it's OSS so go crazy!)
 * Utilizes the MQTT Topic table listed below (can be customized)
 * JSON encoding following the core schema definition, specifying the semantic structure of the data.
