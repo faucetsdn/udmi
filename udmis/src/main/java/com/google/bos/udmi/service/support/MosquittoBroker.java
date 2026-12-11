@@ -482,14 +482,16 @@ public class MosquittoBroker extends ContainerBase implements ConnectionBroker {
         addRoleAcl(roleName, "publishClientSend", deviceId + "/state", true);
     CompletableFuture<Void> a6 =
         addRoleAcl(roleName, "publishClientSend", deviceId + "/attach", true);
+    CompletableFuture<Void> a7 =
+        addRoleAcl(roleName, "publishClientSend", deviceId + "/detach", true);
 
     if (isReflectRegistry(deviceId)) {
-      CompletableFuture<Void> a7 =
+      CompletableFuture<Void> a8 =
           addRoleAcl(roleName, "publishClientSend", deviceId + "/reflect", true);
-      return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7);
+      return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7, a8);
     }
 
-    return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6);
+    return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7);
   }
 
   @Override
@@ -513,14 +515,16 @@ public class MosquittoBroker extends ContainerBase implements ConnectionBroker {
         removeRoleAcl(roleName, "publishClientSend", deviceId + "/state");
     CompletableFuture<Void> a6 =
         removeRoleAcl(roleName, "publishClientSend", deviceId + "/attach");
+    CompletableFuture<Void> a7 =
+        removeRoleAcl(roleName, "publishClientSend", deviceId + "/detach");
 
     if (isReflectRegistry(deviceId)) {
-      CompletableFuture<Void> a7 =
+      CompletableFuture<Void> a8 =
           removeRoleAcl(roleName, "publishClientSend", deviceId + "/reflect");
-      return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7);
+      return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7, a8);
     }
 
-    return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6);
+    return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7);
   }
 
   private CompletableFuture<Void> removeRoleAcl(String roleName, String type, String pattern) {

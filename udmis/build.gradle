@@ -109,7 +109,10 @@ dependencies {
     implementation 'org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5'
     implementation 'org.eclipse.paho:org.eclipse.paho.mqttv5.client:1.2.5'
     implementation 'org.postgresql:postgresql:42.7.3'
-    implementation 'io.etcd:jetcd-core:0.6.1'
+    implementation 'io.etcd:jetcd-core:0.8.5'
+    implementation platform('io.grpc:grpc-bom:1.70.0')
+    implementation platform('io.netty:netty-bom:4.1.141.Final')
+    implementation 'io.netty:netty-codec-mqtt'
 
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.junit.jupiter:junit-jupiter-api:5.9.2'

@@ -50,8 +50,20 @@ UDMIS_DIR=udmis
 [[ -d $UDMIS_DIR ]] || UDMIS_DIR=..
 
 
-jq --arg u "$SERV_USER" --arg p "$SERV_PASS" --arg host_var "$MQTT_HOST" \
-'.flow_defaults.auth_provider.basic.username = $u | .flow_defaults.auth_provider.basic.password = $p | .flow_defaults.hostname=$host_var | .iot_access.implicit.endpoint.hostname=$host_var' \
+[[ -n "${PROXY_PASS:-}" ]] || fail "PROXY_PASS environment variable is required for UDMIS use_password."
+
+jq --arg u "$SERV_USER" --arg p "$SERV_PASS" --arg host_var "$MQTT_HOST" --arg proxy_pass "$PROXY_PASS" \
+'(if (.iot_access | has("zanzara")) then "zanzara"
+  elif (.iot_access | has("implicit")) then "implicit"
+  else error("local_pod.json is missing both iot_access.zanzara and iot_access.implicit") end) as $access_key
+ | .flow_defaults.auth_provider.basic.username = $u
+ | .flow_defaults.auth_provider.basic.password = $p
+ | .flow_defaults.hostname = $host_var
+ | .iot_access[$access_key].endpoint.hostname = $host_var
+ | .iot_access[$access_key].options = ((.iot_access[$access_key].options // "")
+     | if contains("use_password=") then sub("use_password=[^,]*"; "use_password=" + $proxy_pass)
+       elif length > 0 then . + ",use_password=" + $proxy_pass
+       else "use_password=" + $proxy_pass end)' \
 /root/var/local_pod.json > /root/var/local_pod.tmp && mv /root/var/local_pod.tmp /root/var/local_pod.json
 
 $(realpath $UDMIS_DIR/bin/run) /root/var/local_pod.json >> $LOGFILE 2>&1 &
