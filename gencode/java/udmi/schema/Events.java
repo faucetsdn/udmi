@@ -46,11 +46,11 @@ public class Events {
     /**
      * Streams Events
      * <p>
-     * Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).
+     * Deprecated: superseded by `uploads_discovery.json` ([Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)) for chunked binary transport over MQTT. Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).
      * 
      */
     @JsonProperty("streams")
-    @JsonPropertyDescription("Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).")
+    @JsonPropertyDescription("Deprecated: superseded by `uploads_discovery.json` ([Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)) for chunked binary transport over MQTT. Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).")
     public StreamsEvents streams;
 
     @Override

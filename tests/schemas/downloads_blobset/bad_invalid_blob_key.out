@@ -1,2 +1,0 @@
-1 schema violations found
-  $.blob: does not match the regex pattern ^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$

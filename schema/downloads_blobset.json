@@ -18,15 +18,10 @@
       "type": "string"
     },
     "generation": {
-      "description": "Generation timestamp matching `config.blobset.blobs.<blob>.generation`",
+      "description": "Generation timestamp matching `config.blobset.blobs.<subSetKey>.generation` (the target blob key is carried in the topic `{topic_prefix}/downloads/blobset/<subSetKey>` and `Envelope.subSetKey`)",
       "type": "string",
       "format": "date-time",
       "examples": ["2026-09-22T08:00:00Z"]
-    },
-    "blob": {
-      "description": "Target blob key matching `config.blobset.blobs.<blob>` (leading underscore for universal system blobs)",
-      "type": "string",
-      "pattern": "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
     "event_no": {
       "description": "Non-zero chunk sequence number: `1..N` for data chunks and `-(N+1)` for mandatory stream termination (EOF or abort; `event_no = -1` when `N = 0`)",
@@ -51,7 +46,6 @@
     "timestamp",
     "version",
     "generation",
-    "blob",
     "event_no"
   ],
   "not": {

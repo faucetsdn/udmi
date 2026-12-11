@@ -35,7 +35,7 @@ define both the direction of message flow and the storage/routing treatment of t
 |         | __Uplink__  | __Downlink__  |
 |---------|---------|-----------|
 | __Sticky__  | _state_ | _config_  |
-| __Stream__  | _events_ | _command_ |
+| __Stream__  | _events_ | _commands_ |
 | __Transfer__ | _uploads_ | _downloads_ |
 
 The properties and uses of the six types fall out from this accordingly:
@@ -44,7 +44,7 @@ status of the device, and any errors or conditions from, e.g., writing points.
 * _events_: The canonical streaming telemetry messages from the device, usually containing things
 like temperature readings or system memory utilization.
 * _config_: Ability to control the behavior of a device, e.g. for key rotation, writeback, etc...
-* _command_: Direct but transitory messages to a device, e.g. to perform diagnostic operations.
+* _commands_: Direct but transitory messages to a device, e.g. to perform diagnostic operations.
 * _uploads_: Chunked device-to-cloud bulk transfers (e.g. packet capture traces) framed by
 `config`/`state`.
 * _downloads_: Ephemeral cloud-to-device delivery of secret-bearing blobs or credentials over

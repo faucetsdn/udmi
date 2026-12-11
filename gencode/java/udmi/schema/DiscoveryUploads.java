@@ -34,29 +34,21 @@ public class DiscoveryUploads {
     @JsonPropertyDescription("Version of the UDMI schema")
     public String version;
     /**
-     * Active capture run generation ID matching `state.discovery.scans.<scan>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)
+     * Active capture run generation ID matching `state.discovery.scans.<subSetKey>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)
      * (Required)
      * 
      */
     @JsonProperty("generation")
-    @JsonPropertyDescription("Active capture run generation ID matching `state.discovery.scans.<scan>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)")
+    @JsonPropertyDescription("Active capture run generation ID matching `state.discovery.scans.<subSetKey>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)")
     public Date generation;
     /**
-     * Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`)
+     * Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`), carried per chunk for stateless routing; the named scan key is carried in the topic (`{topic_prefix}/uploads/discovery/<subSetKey>`) and `Envelope.subSetKey`
      * (Required)
      * 
      */
     @JsonProperty("family")
-    @JsonPropertyDescription("Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`)")
+    @JsonPropertyDescription("Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`), carried per chunk for stateless routing; the named scan key is carried in the topic (`{topic_prefix}/uploads/discovery/<subSetKey>`) and `Envelope.subSetKey`")
     public String family;
-    /**
-     * Name of the configured scan in `config.discovery.scans` that produced this `uploads/discovery` transfer
-     * (Required)
-     * 
-     */
-    @JsonProperty("scan")
-    @JsonPropertyDescription("Name of the configured scan in `config.discovery.scans` that produced this `uploads/discovery` transfer")
-    public String scan;
     /**
      * Non-zero chunk sequence number: `1..N` for data chunks and `-(N+1)` for mandatory stream termination (EOF or abort; `event_no = -1` when `N = 0`)
      * (Required)
@@ -95,7 +87,6 @@ public class DiscoveryUploads {
         result = ((result* 31)+((this.data == null)? 0 :this.data.hashCode()));
         result = ((result* 31)+((this.sha256 == null)? 0 :this.sha256 .hashCode()));
         result = ((result* 31)+((this.event_no == null)? 0 :this.event_no.hashCode()));
-        result = ((result* 31)+((this.scan == null)? 0 :this.scan.hashCode()));
         result = ((result* 31)+((this.family == null)? 0 :this.family.hashCode()));
         result = ((result* 31)+((this.version == null)? 0 :this.version.hashCode()));
         result = ((result* 31)+((this.timestamp == null)? 0 :this.timestamp.hashCode()));
@@ -112,7 +103,7 @@ public class DiscoveryUploads {
             return false;
         }
         DiscoveryUploads rhs = ((DiscoveryUploads) other);
-        return ((((((((((this.generation == rhs.generation)||((this.generation!= null)&&this.generation.equals(rhs.generation)))&&((this.data == rhs.data)||((this.data!= null)&&this.data.equals(rhs.data))))&&((this.sha256 == rhs.sha256)||((this.sha256 != null)&&this.sha256 .equals(rhs.sha256))))&&((this.event_no == rhs.event_no)||((this.event_no!= null)&&this.event_no.equals(rhs.event_no))))&&((this.scan == rhs.scan)||((this.scan!= null)&&this.scan.equals(rhs.scan))))&&((this.family == rhs.family)||((this.family!= null)&&this.family.equals(rhs.family))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))))&&((this.status == rhs.status)||((this.status!= null)&&this.status.equals(rhs.status))));
+        return (((((((((this.generation == rhs.generation)||((this.generation!= null)&&this.generation.equals(rhs.generation)))&&((this.data == rhs.data)||((this.data!= null)&&this.data.equals(rhs.data))))&&((this.sha256 == rhs.sha256)||((this.sha256 != null)&&this.sha256 .equals(rhs.sha256))))&&((this.event_no == rhs.event_no)||((this.event_no!= null)&&this.event_no.equals(rhs.event_no))))&&((this.family == rhs.family)||((this.family!= null)&&this.family.equals(rhs.family))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))))&&((this.status == rhs.status)||((this.status!= null)&&this.status.equals(rhs.status))));
     }
 
 }

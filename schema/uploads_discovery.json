@@ -18,18 +18,13 @@
       "type": "string"
     },
     "generation": {
-      "description": "Active capture run generation ID matching `state.discovery.scans.<scan>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)",
+      "description": "Active capture run generation ID matching `state.discovery.scans.<subSetKey>.generation` (equals `config.generation` for one-shot scans, or `>= config.generation` for periodic scans)",
       "type": "string",
       "format": "date-time",
       "examples": ["2026-09-22T08:00:00Z"]
     },
     "family": {
-      "description": "Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`)",
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
-    },
-    "scan": {
-      "description": "Name of the configured scan in `config.discovery.scans` that produced this `uploads/discovery` transfer",
+      "description": "Protocol family identifier for this `uploads/discovery` transfer (e.g. `bacnet`, `ipv4`, `ethmac`), carried per chunk for stateless routing; the named scan key is carried in the topic (`{topic_prefix}/uploads/discovery/<subSetKey>`) and `Envelope.subSetKey`",
       "type": "string",
       "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
     },
@@ -57,7 +52,6 @@
     "version",
     "generation",
     "family",
-    "scan",
     "event_no"
   ],
   "not": {

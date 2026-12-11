@@ -1,0 +1,26 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2026-09-22T08:00:01Z",
+  "system": {
+    "hardware": {
+      "make": "ACME",
+      "model": "Bird Trap"
+    },
+    "software": {
+      "firmware": "1.2"
+    },
+    "serial_no": "000000",
+    "last_config": "2026-09-22T08:00:00Z",
+    "operation": {
+      "operational": true
+    }
+  },
+  "blobset": {
+    "blobs": {
+      "tls_client_key": {
+        "phase": "fetch",
+        "generation": "2026-09-22T08:00:00Z"
+      }
+    }
+  }
+}

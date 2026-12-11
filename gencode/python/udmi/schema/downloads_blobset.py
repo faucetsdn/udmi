@@ -19,7 +19,6 @@ class BlobsetDownloads(DataModel):
     timestamp: Optional[str] = None
     version: Optional[str] = None
     generation: Optional[str] = None
-    blob: Optional[str] = None
     event_no: Optional[int] = None
     data: Optional[str] = None
     sha256: Optional[str] = None

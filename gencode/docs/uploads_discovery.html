@@ -1122,7 +1122,7 @@
             />
         </svg>
     <a href="#generation" onclick="anchorLink('generation')">generation</a></div><span class="badge badge-dark value-type">Type: string</span><span class="badge badge-info value-type">Format: date-time</span><br/>
-<span class="description"><p>Active capture run generation ID matching <code>state.discovery.scans.&lt;scan&gt;.generation</code> (equals <code>config.generation</code> for one-shot scans, or <code>&gt;= config.generation</code> for periodic scans)</p>
+<span class="description"><p>Active capture run generation ID matching <code>state.discovery.scans.&lt;subSetKey&gt;.generation</code> (equals <code>config.generation</code> for one-shot scans, or <code>&gt;= config.generation</code> for periodic scans)</p>
 </span>
         
 
@@ -1160,42 +1160,8 @@
             />
         </svg>
     <a href="#family" onclick="anchorLink('family')">family</a></div><span class="badge badge-dark value-type">Type: string</span><br/>
-<span class="description"><p>Protocol family identifier for this <code>uploads/discovery</code> transfer (e.g. <code>bacnet</code>, <code>ipv4</code>, <code>ethmac</code>)</p>
+<span class="description"><p>Protocol family identifier for this <code>uploads/discovery</code> transfer (e.g. <code>bacnet</code>, <code>ipv4</code>, <code>ethmac</code>), carried per chunk for stateless routing; the named scan key is carried in the topic (<code>{topic_prefix}/uploads/discovery/&lt;subSetKey&gt;</code>) and <code>Envelope.subSetKey</code></p>
 </span><span class="pattern-value" id="family_pattern">Must match regular expression: <code>^[a-z][a-z0-9]*(_[a-z0-9]+)*$</code></span>
-        
-
-        
-        
-
-        
-            </div>
-        </div>
-    </div>
-</div>
-<div class="accordion" id="accordionscan">
-    <div class="card">
-        <div class="card-header" id="headingscan">
-            <h2 class="mb-0">
-                <button class="btn btn-link property-name-button" type="button" data-toggle="collapse" data-target="#scan"
-                        aria-expanded="" aria-controls="scan" onclick="setAnchor('#scan')"><span class="property-name">scan</span> <span class="badge badge-warning required-property">Required</span></button>
-            </h2>
-        </div>
-
-        <div id="scan"
-             class="collapse property-definition-div" aria-labelledby="headingscan"
-             data-parent="#accordionscan">
-            <div class="card-body pl-5">
-
-    <div class="breadcrumbs">root
-        <svg width="1em" height="1em" viewBox="0 0 16 16" class="bi bi-arrow-right-short" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
-            <path
-                fill-rule="evenodd"
-                d="M4 8a.5.5 0 0 1 .5-.5h5.793L8.146 5.354a.5.5 0 1 1 .708-.708l3 3a.5.5 0 0 1 0 .708l-3 3a.5.5 0 0 1-.708-.708L10.293 8.5H4.5A.5.5 0 0 1 4 8z"
-            />
-        </svg>
-    <a href="#scan" onclick="anchorLink('scan')">scan</a></div><span class="badge badge-dark value-type">Type: string</span><br/>
-<span class="description"><p>Name of the configured scan in <code>config.discovery.scans</code> that produced this <code>uploads/discovery</code> transfer</p>
-</span><span class="pattern-value" id="scan_pattern">Must match regular expression: <code>^[a-z][a-z0-9]*(_[a-z0-9]+)*$</code></span>
         
 
         

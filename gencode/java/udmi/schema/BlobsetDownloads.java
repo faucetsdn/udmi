@@ -34,21 +34,13 @@ public class BlobsetDownloads {
     @JsonPropertyDescription("Version of the UDMI schema")
     public String version;
     /**
-     * Generation timestamp matching `config.blobset.blobs.<blob>.generation`
+     * Generation timestamp matching `config.blobset.blobs.<subSetKey>.generation` (the target blob key is carried in the topic `{topic_prefix}/downloads/blobset/<subSetKey>` and `Envelope.subSetKey`)
      * (Required)
      * 
      */
     @JsonProperty("generation")
-    @JsonPropertyDescription("Generation timestamp matching `config.blobset.blobs.<blob>.generation`")
+    @JsonPropertyDescription("Generation timestamp matching `config.blobset.blobs.<subSetKey>.generation` (the target blob key is carried in the topic `{topic_prefix}/downloads/blobset/<subSetKey>` and `Envelope.subSetKey`)")
     public Date generation;
-    /**
-     * Target blob key matching `config.blobset.blobs.<blob>` (leading underscore for universal system blobs)
-     * (Required)
-     * 
-     */
-    @JsonProperty("blob")
-    @JsonPropertyDescription("Target blob key matching `config.blobset.blobs.<blob>` (leading underscore for universal system blobs)")
-    public String blob;
     /**
      * Non-zero chunk sequence number: `1..N` for data chunks and `-(N+1)` for mandatory stream termination (EOF or abort; `event_no = -1` when `N = 0`)
      * (Required)
@@ -84,7 +76,6 @@ public class BlobsetDownloads {
     public int hashCode() {
         int result = 1;
         result = ((result* 31)+((this.generation == null)? 0 :this.generation.hashCode()));
-        result = ((result* 31)+((this.blob == null)? 0 :this.blob.hashCode()));
         result = ((result* 31)+((this.data == null)? 0 :this.data.hashCode()));
         result = ((result* 31)+((this.sha256 == null)? 0 :this.sha256 .hashCode()));
         result = ((result* 31)+((this.event_no == null)? 0 :this.event_no.hashCode()));
@@ -103,7 +94,7 @@ public class BlobsetDownloads {
             return false;
         }
         BlobsetDownloads rhs = ((BlobsetDownloads) other);
-        return (((((((((this.generation == rhs.generation)||((this.generation!= null)&&this.generation.equals(rhs.generation)))&&((this.blob == rhs.blob)||((this.blob!= null)&&this.blob.equals(rhs.blob))))&&((this.data == rhs.data)||((this.data!= null)&&this.data.equals(rhs.data))))&&((this.sha256 == rhs.sha256)||((this.sha256 != null)&&this.sha256 .equals(rhs.sha256))))&&((this.event_no == rhs.event_no)||((this.event_no!= null)&&this.event_no.equals(rhs.event_no))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))))&&((this.status == rhs.status)||((this.status!= null)&&this.status.equals(rhs.status))));
+        return ((((((((this.generation == rhs.generation)||((this.generation!= null)&&this.generation.equals(rhs.generation)))&&((this.data == rhs.data)||((this.data!= null)&&this.data.equals(rhs.data))))&&((this.sha256 == rhs.sha256)||((this.sha256 != null)&&this.sha256 .equals(rhs.sha256))))&&((this.event_no == rhs.event_no)||((this.event_no!= null)&&this.event_no.equals(rhs.event_no))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))))&&((this.status == rhs.status)||((this.status!= null)&&this.status.equals(rhs.status))));
     }
 
 }
