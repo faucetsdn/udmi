@@ -6,9 +6,11 @@
   "additionalProperties": false,
   "properties": {
     "phase": {
+      "description": "Desired management phase for the blob (`config.blobset` uses `final`; `fetch` and `apply` are state-only)",
       "$ref": "file:common.json#/definitions/phase"
     },
     "url": {
+      "description": "Location of the blob payload (e.g. `https://`, `data:`, or `downloads://blobset/<key>` for ephemeral MQTT delivery)",
       "type": "string"
     },
     "sha256": {

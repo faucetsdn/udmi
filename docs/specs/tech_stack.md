@@ -16,12 +16,14 @@ technology stack for compliant IoT devices.
 
 # MQTT Topic Suffix Table
 
-| Type     | Category | subFolder | MQTT Topic Suffix                | Schema File   |
-| -------- | -------- | --------- | -------------------------------- | ------------- |
-| state    | state    | _n/a_     | `{topic_prefix}/state`           | state.json    |
-| config   | config   | _n/a_     | `{topic_prefix}/config`          | config.json   |
-| pointset | event    | pointset  | `{topic_prefix}/events/pointset` | pointset.json |
-| system   | event    | system    | `{topic_prefix}/events/system`   | system.json   |
+| Type      | Category  | subFolder | MQTT Topic Suffix                                | Schema File            |
+| --------- | --------- | --------- | ------------------------------------------------ | ---------------------- |
+| state     | state     | _n/a_     | `{topic_prefix}/state`                           | state.json             |
+| config    | config    | _n/a_     | `{topic_prefix}/config`                          | config.json            |
+| pointset  | event     | pointset  | `{topic_prefix}/events/pointset`                 | pointset.json          |
+| system    | event     | system    | `{topic_prefix}/events/system`                   | system.json            |
+| discovery | uploads   | discovery | `{topic_prefix}/uploads/discovery/<subSetKey>`   | uploads_discovery.json |
+| blobset   | downloads | blobset   | `{topic_prefix}/downloads/blobset/<subSetKey>`   | downloads_blobset.json |
 
 For many implementations the full topic would be `/devices/{device_id}/{suffix}`
 

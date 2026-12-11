@@ -100,7 +100,9 @@
         "query",
         "reply",
         "model",
-        "propose"
+        "propose",
+        "uploads",
+        "downloads"
       ]
     }
   },

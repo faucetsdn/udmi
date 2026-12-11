@@ -18,7 +18,7 @@ The [`blobset` block in configuration](../../schema/config_blobset.json) contain
 
 * **`phase`**: The desired management phase of the blob. Supported value:
   * `final`: The cloud expects the device to fully download, verify, and apply this blob version.
-* **`url`**: The location from which the device can fetch the blob payload. This could be an external URL (HTTP/HTTPS), a cloud storage URI, or inline base64 data encoded via a data URI schema (e.g., `data:application/json;base64,...`).
+* **`url`**: The location from which the device can fetch the blob payload. This could be an external URL (HTTP/HTTPS), a cloud storage URI, inline base64 data encoded via a data URI schema (e.g., `data:application/json;base64,...`), or an ephemeral MQTT `downloads` reference (`downloads://blobset/<key>`, see [Uploads and Downloads](uploads_downloads.md)) for secret-bearing payloads that must not be stored in `config`.
 * **`sha256`**: A 64-character lowercase hexadecimal string representing the expected SHA-256 cryptographic checksum of the unencoded blob payload. This ensures tamper protection and validation.
 * **`generation`**: An RFC 3339 UTC timestamp indicating when this version of the blob was generated. This serves as a unique version identifier.
 
@@ -27,7 +27,8 @@ The [`blobset` block in configuration](../../schema/config_blobset.json) contain
 The [`blobset` block in state](../../schema/state_blobset.json) reflects the processed condition of each blob. For each blob target, the device must report:
 
 * **`phase`**: The current operational phase or result. Supported values:
-  * `apply`: (Optional/Intermediate) The device is actively processing or applying the blob payload.
+  * `fetch`: (Optional/Intermediate) The device is signaling readiness to retrieve an ephemeral blob payload (used by `downloads://blobset/<key>` before payload receipt and verification).
+  * `apply`: (Optional/Intermediate) The device has fetched and verified the blob payload and is actively applying it.
   * `final`: The device has completed processing the blob (successfully or with terminal failure).
 * **`generation`**: The generation timestamp of the configuration blob currently active or processed.
 * **`status`**: A standard [Entry status object](../../schema/entry.json) providing the success or failure results of the last processing attempt, including error levels, categories, and descriptive messages.
@@ -77,6 +78,14 @@ Granular observability relies on consistent telemetry. When tracking the lifecyc
 | **`blobset.blob.apply`** | `NOTICE`/`ERROR`| Emitted when applying or executing the update block, or when application fails (dependency/installer failure), or when a restart is required. |
 | **`blobset.blob.abort`** | `NOTICE`| Information: The active download or update process was canceled by the cloud or aborted locally. |
 | **`blobset.blob.rollback`** | `NOTICE`| Information: A problem was detected post-apply, and the device is rolling back to the previous version. |
+
+For ephemeral `downloads://blobset/<key>` transfers (see [Uploads and Downloads](uploads_downloads.md)), devices map lifecycle milestones onto these same categories:
+
+* **`blobset.blob.receive`** (`DEBUG`): Emitted when accepting a new `generation`.
+* **`blobset.blob.fetch`** (`DEBUG`/`ERROR`): Emitted as `DEBUG` when entering `phase: "fetch"` (including post-reboot re-acquisition) and as `ERROR` on QoS 0 receive timeouts.
+* **`blobset.blob.parse`** (`DEBUG`/`ERROR`): Emitted during chunk reassembly and SHA-256 verification.
+* **`blobset.blob.apply`** (`NOTICE`/`ERROR`): Emitted upon transitioning to `phase: "apply"`.
+* **`blobset.blob.abort`** (`NOTICE`): Emitted when a terminal abort marker or config removal cancels an active transfer.
 
 ---
 

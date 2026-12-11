@@ -1,0 +1,2 @@
+1 schema violations found
+  event_no must be non-zero (1..N for chunks, -(N+1) for terminal), data is required iff event_no > 0, sha256 and status are only allowed on terminal event_no < 0, terminal event_no < 0 requires exactly one of sha256 or status, and status.level must be >= 500
