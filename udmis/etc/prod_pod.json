@@ -98,8 +98,7 @@
       "project_id": "zanzara, pubsub"
     },
     "zanzara": {
-      "provider": "zanzara",
-      "profile_sec": 10
+      "provider": "zanzara"
     },
     "pubsub": {
       "provider": "pubsub",

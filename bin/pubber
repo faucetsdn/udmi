@@ -116,7 +116,7 @@ elif [[ $project_id =~ @ ]]; then
     project_target=${project_id%@*}
 elif [[ -z ${iot_provider:-} ]]; then
     warn no iot_provider provided.
-    iot_provider=gbos
+    iot_provider=gref
 fi
 
 if [[ $project_target == *@* ]]; then
@@ -142,8 +142,11 @@ auth_provider=null
 transport=null
 target_id=$device_id
 
-if [[ $iot_provider == gbos ]]; then
-    broker_hostname=mqtt.bos.goog
+if [[ -f $ENDPOINT_TMP ]]; then
+    [[ ${iot_provider:-} != clearblade ]] || fail Unsupported iot_provider $iot_provider
+    true using pre-extracted endpoint config
+elif [[ $iot_provider == gref ]]; then
+    [[ -n $broker_hostname ]] || broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == mqtt ]]; then
     [[ -n $broker_hostname ]] || broker_hostname=$project_target
     gateway_id=$(jq -r .gateway.gateway_id $site_model/devices/$device_id/metadata.json) || true
@@ -162,8 +165,6 @@ elif [[ $iot_provider == jwt ]]; then
     [[ -n $broker_hostname ]] || fail Missing broker hostname for jwt provider
 elif [[ $iot_provider == gcp ]]; then
     [[ -n $broker_hostname ]] || broker_hostname=mqtt.googleapis.com
-elif [[ -f $ENDPOINT_TMP && ( -z ${iot_provider:-} || $iot_provider == null ) ]]; then
-    true using pre-extracted endpoint config
 else
     fail Unsupported iot_provider $iot_provider
 fi

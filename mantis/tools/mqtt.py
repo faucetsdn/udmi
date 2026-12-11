@@ -15,7 +15,7 @@ def publish_mqtt_message(
     site_model: str = "sites/udmi_site_model",
     device_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Publish a message to Mosquitto MQTT broker or remote cloud endpoint (gref, pubsub, jwt)."""
+    """Publish a message to Mosquitto MQTT broker or remote cloud endpoint (pubsub, jwt)."""
     info = session_mgr.get_session_info(test_id) or {}
     resolved_spec = resolve_target_spec(
         target_spec=target_spec,

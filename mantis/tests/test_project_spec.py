@@ -180,3 +180,23 @@ def test_resolve_target_spec_precedence(tmp_path, monkeypatch):
     # 7. Default fallback
     res = resolve_target_spec()
     assert res == "//mqtt/localhost"
+
+
+def test_resolve_target_spec_fails_fast_on_invalid_site_config(tmp_path):
+    """Removed providers and malformed cloud_iot_config.json must fail fast."""
+    bad_provider_site = tmp_path / "clearblade_site"
+    bad_provider_site.mkdir()
+    (bad_provider_site / "cloud_iot_config.json").write_text(
+        json.dumps({"iot_provider": "clearblade", "project_id": "legacy-proj"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unrecognized provider"):
+        resolve_target_spec(site_model=str(bad_provider_site))
+
+    bad_json_site = tmp_path / "malformed_site"
+    bad_json_site.mkdir()
+    (bad_json_site / "cloud_iot_config.json").write_text(
+        "{not valid json", encoding="utf-8"
+    )
+    with pytest.raises(json.JSONDecodeError):
+        resolve_target_spec(site_model=str(bad_json_site))

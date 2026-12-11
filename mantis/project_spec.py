@@ -303,18 +303,15 @@ def resolve_target_spec(
     if site_model:
         cfg_file = os.path.join(site_model, "cloud_iot_config.json")
         if os.path.isfile(cfg_file):
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                provider = cfg.get("iot_provider")
-                project = cfg.get("project_id")
-                namespace = cfg.get("udmi_namespace")
-                if provider and project:
-                    spec = f"//{provider}/{project}"
-                    if namespace:
-                        spec += f"/{namespace}"
-                    return normalize_project_spec(spec)
-            except Exception:
-                pass
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            provider = cfg.get("iot_provider")
+            project = cfg.get("project_id")
+            namespace = cfg.get("udmi_namespace")
+            if provider and project:
+                spec = f"//{provider}/{project}"
+                if namespace:
+                    spec += f"/{namespace}"
+                return normalize_project_spec(spec)
 
     return "//mqtt/localhost"
