@@ -33,7 +33,7 @@ Structural representation:
 
 ### Capture Groups & Component Semantics
 1. **Provider (`//provider/`, Group 2, Optional)**:
-   - Evaluated to `IotAccess.IotProvider`: `gref`, `mqtt`, `pubsub`, `jwt`, `clearblade`, `local`, `dynamic`, `implicit`, `etcd`.
+   - Evaluated to `IotAccess.IotProvider`: `gref`, `mqtt`, `pubsub`, `jwt`, `zanzara`, `local`, `dynamic`, `implicit`, `etcd`.
    - If omitted:
      - Strings with `bos-platform-` or cloud patterns default to `gref`.
      - Strings with `:` (e.g. `localhost:18833`) or standalone words default to `mqtt`.

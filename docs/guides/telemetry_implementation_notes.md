@@ -56,7 +56,7 @@ UDMI does not stipulate other features of MQTT such as LWT, retained messages, o
 ## MQTT topic structure and naming
 UDMI [stipulates](../specs/tech_stack.md#mqtt-topic-suffix-table) the names for the lower topic levels that a device must use when publishing messages. It does not stipulate the names to use for the higher topic levels, nor its structure.
 
-Some MQTT implementations, such as ClearBlade IoT Core's MQTT bridge, [stipulate](https://docs.clearblade.com/iotcore/publishing-over-mqtt#PublishingoverMQTT-Publishingtelemetryevents) what the complete topic structure and naming must be. In the case of ClearBlade IoT Core, for an `/events/pointset` message from device FCU-1 it would mandate the topic structure and naming below.
+Some managed cloud MQTT bridges stipulate what the complete topic structure and naming must be. For example, for an `/events/pointset` message from device FCU-1, a cloud MQTT bridge may mandate the topic structure and naming below.
 
 ```
 /devices/FCU-1/events/pointset

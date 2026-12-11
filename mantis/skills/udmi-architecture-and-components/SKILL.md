@@ -78,7 +78,7 @@ graph TD
     * `ControlProcessor.java`: Handles control directives, heartbeats, and connection tracking.
   * **IoT Access Providers (`access/`)**:
     * `DynamicIotAccessProvider.java`: Dynamically resolves and caches downlink communication routes to target registries.
-    * `IotAccessBase.java`: Base connection and session management across IoT providers (ClearBlade, GCP Pub/Sub, local MQTT).
+    * `IotAccessBase.java`: Base connection and session management across IoT providers (Zanzara, GCP Pub/Sub, local MQTT).
   * **Messaging Pipeline (`messaging/`)**:
     * `MessageDispatcherImpl.java` & `SimpleMqttPipe.java` (in `messaging/impl/`): Asynchronous internal message dispatching, queue buffering, and transport piping.
   * **Pod & Container Launcher (`pod/`)**:
@@ -95,7 +95,7 @@ graph TD
 ### 5. Registrar
 * **Role**: Site model synchronization and device provisioning tool.
 * **Key Files & Classes**:
-  * `validator/src/main/java/com/google/daq/mqtt/registrar/Registrar.java`: Synchronizes local site model device definitions with cloud registries (Cloud IoT Core, ClearBlade, or local brokers).
+  * `validator/src/main/java/com/google/daq/mqtt/registrar/Registrar.java`: Synchronizes local site model device definitions with cloud registries (Zanzara, GCP Pub/Sub, or local brokers).
   * `services/src/main/java/com/google/daq/mqtt/registrar/RegistrarService.java`: Standalone service listening for repository push events to provision devices on the fly.
 
 ### 6. Common (`common/src/main/java/com/google/udmi/util/`)

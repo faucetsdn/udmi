@@ -71,16 +71,6 @@ else
     echo No SHUNT_CONFIGURATION defined, so no SHUNT_NAME configured.
 fi
 
-if [[ -n $CLEARBLADE_PROJECT ]]; then
-    echo CLEARBLADE_PROJECT defined, would be clobbered by value from CLEARBLADE_CONFIGURATION
-    false
-fi
-
-if [[ -n $CLEARBLADE_CONFIGURATION && -s $CLEARBLADE_CONFIGURATION ]]; then
-    export CLEARBLADE_PROJECT=$(jq -r .project $CLEARBLADE_CONFIGURATION)
-    echo Extracted ClearBlade project $CLEARBLADE_PROJECT from $CLEARBLADE_CONFIGURATION
-fi
-
 if [[ -z $is_local_pod ]]; then
     gce_sa=$(fetch_gce_metadata "instance/service-accounts/default/email")
     if [[ -n $gce_sa ]]; then
