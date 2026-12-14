@@ -1,0 +1,13 @@
+{
+  "timestamp": "2026-09-22T08:00:12Z",
+  "version": "1.5.7",
+  "generation": "2026-09-22T08:00:00Z",
+  "family": "bacnet",
+  "event_no": -4,
+  "status": {
+    "message": "Capture interface eth0 link down",
+    "category": "discovery.family.scan",
+    "timestamp": "2026-09-22T08:00:12Z",
+    "level": 500
+  }
+}

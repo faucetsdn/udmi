@@ -1,0 +1,2 @@
+1 schema violations found
+  $.sha256: does not match the regex pattern ^[0-9a-f]{64}$
