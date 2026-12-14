@@ -715,7 +715,7 @@ def test_nested_udmi_subfolder_layout_naming_and_discovery(tmp_path):
         json.dumps({
             "site_name": "ZZ-TEST-SITE",
             "registry_id": "ZZ-TEST-SITE",
-            "iot_provider": "gbos",
+            "iot_provider": "gref",
             "project_id": "bos-platform-staging",
         }),
         encoding="utf-8",

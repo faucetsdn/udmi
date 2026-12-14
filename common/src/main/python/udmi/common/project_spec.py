@@ -12,7 +12,7 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
 
     Returns:
         Dictionary containing parsed components:
-            provider: str ('mqtt', 'pubsub', 'gbos', 'clearblade', 'jwt', etc.)
+            provider: str ('mqtt', 'pubsub', 'clearblade', 'jwt', etc.)
             project: str (hostname or GCP project id)
             port: Optional[int] (port override if provided)
             namespace: Optional[str] (registry namespace prefix)

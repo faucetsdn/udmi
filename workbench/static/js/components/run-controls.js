@@ -266,7 +266,7 @@ export class RunControls {
     if (!state.deviceId) return 'Select a device to continue.';
     const spec = state.projectSpec.trim();
     if (!spec) {
-      return 'Enter a project spec: //mqtt/localhost:18833 (local) or //gbos/<project_id> (cloud).';
+      return 'Enter a project spec: //mqtt/localhost:18833 (local) or //gref/<project_id> (cloud).';
     }
     // bin/sequencer fails any spec not starting with '//' ("Unrecognized
     // project spec"), so catch it here instead of after the process launches.
@@ -274,7 +274,7 @@ export class RunControls {
       return (
         `Project spec "${spec}" is not valid: it must start with // as ` +
         '//<provider>/<project>[/<namespace>], e.g. //mqtt/localhost:18833 (local) ' +
-        'or //gbos/bos-platform-staging (cloud).'
+        'or //gref/bos-platform-staging (cloud).'
       );
     }
     if (state.selectedTests.length === 0) return 'Select at least one sequence to run.';

@@ -11,15 +11,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import com.networknt.schema.AbsoluteIri;
+import com.networknt.schema.Error;
 import com.networknt.schema.ExecutionContext;
-import com.networknt.schema.JsonMetaSchema;
-import com.networknt.schema.JsonSchema;
-import com.networknt.schema.JsonSchemaFactory;
-import com.networknt.schema.NonValidationKeyword;
-import com.networknt.schema.ValidationMessage;
+import com.networknt.schema.Schema;
+import com.networknt.schema.SchemaRegistry;
+import com.networknt.schema.SchemaRegistryConfig;
+import com.networknt.schema.dialect.Dialect;
+import com.networknt.schema.dialect.Dialects;
 import com.networknt.schema.format.DateTimeFormat;
+import com.networknt.schema.keyword.NonValidationKeyword;
+import com.networknt.schema.path.PathType;
 import com.networknt.schema.resource.InputStreamSource;
-import com.networknt.schema.resource.SchemaLoader;
+import com.networknt.schema.resource.ResourceLoader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -63,18 +66,21 @@ public class MessageValidator {
           value == null ? null : value.replaceFirst("\\+0000$", "Z"));
     }
   };
-  private static final JsonMetaSchema V4_META_SCHEMA = JsonMetaSchema.builder(
-      JsonMetaSchema.getV4().getUri(), JsonMetaSchema.getV4())
-      .addKeywords(NON_VALIDATION_KEYWORDS)
-      .addFormat(DATE_TIME_FORMAT)
+  private static final Dialect V4_DIALECT = Dialect.builder(Dialects.getDraft4())
+      .keywords(NON_VALIDATION_KEYWORDS)
+      .format(DATE_TIME_FORMAT)
       .build();
-  private static final JsonMetaSchema V7_META_SCHEMA = JsonMetaSchema.builder(
-      JsonMetaSchema.getV7().getUri(), JsonMetaSchema.getV7())
-      .addKeywords(NON_VALIDATION_KEYWORDS)
-      .addFormat(DATE_TIME_FORMAT)
+  private static final Dialect V7_DIALECT = Dialect.builder(Dialects.getDraft7())
+      .keywords(NON_VALIDATION_KEYWORDS)
+      .format(DATE_TIME_FORMAT)
       .build();
+  private static final SchemaRegistryConfig SCHEMA_REGISTRY_CONFIG =
+      SchemaRegistryConfig.builder()
+          .pathType(PathType.LEGACY)
+          .errorMessageKeyword("message")
+          .build();
 
-  private final Map<String, JsonSchema> schemaMap = Maps.newConcurrentMap();
+  private final Map<String, Schema> schemaMap = Maps.newConcurrentMap();
   private final File schemaRoot;
 
   /**
@@ -96,38 +102,42 @@ public class MessageValidator {
    * @param report Report to convert
    * @return Converted exception.
    */
-  public static ValidationException fromProcessingReport(Set<ValidationMessage> report) {
+  public static ValidationException fromProcessingReport(List<Error> report) {
     checkArgument(!report.isEmpty(), "Report must not be empty");
     Set<String> failedOneOfPrefixes = report.stream()
-        .filter(msg -> "oneOf".equals(msg.getType()))
-        .map(msg -> oneOfKey(msg) + "[")
+        .filter(error -> "oneOf".equals(error.getKeyword()))
+        .map(error -> oneOfKey(error) + "[")
         .collect(Collectors.toSet());
     ImmutableList<ValidationException> causingExceptions =
         report.stream()
-            .filter(msg -> isNotPrunedByOneOf(msg, failedOneOfPrefixes))
+            .distinct()
+            .filter(error -> isNotPrunedByOneOf(error, failedOneOfPrefixes))
             .filter(MessageValidator::notOnIgnoreList)
             .map(MessageValidator::convertMessage).collect(toImmutableList());
     return causingExceptions.isEmpty() ? null : new ValidationException(
         format("%d schema violations found", causingExceptions.size()), causingExceptions);
   }
 
-  private static String oneOfKey(ValidationMessage validationMessage) {
-    return validationMessage.getInstanceLocation() + "|" + validationMessage.getEvaluationPath();
+  private static String oneOfKey(Error error) {
+    return error.getInstanceLocation() + "|" + error.getEvaluationPath();
   }
 
-  private static boolean isNotPrunedByOneOf(
-      ValidationMessage validationMessage, Set<String> failedOneOfPrefixes) {
-    String key = oneOfKey(validationMessage);
+  private static boolean isNotPrunedByOneOf(Error error, Set<String> failedOneOfPrefixes) {
+    String key = oneOfKey(error);
     return failedOneOfPrefixes.stream().noneMatch(key::startsWith);
   }
 
-  private static boolean notOnIgnoreList(ValidationMessage validationMessage) {
+  private static boolean notOnIgnoreList(Error error) {
     return IGNORE_PATTERNS.stream()
-        .noneMatch(p -> p.matcher(validationMessage.getMessage()).matches());
+        .noneMatch(p -> p.matcher(formatError(error)).matches());
   }
 
-  private static ValidationException convertMessage(ValidationMessage validationMessage) {
-    return new ValidationException(validationMessage.getMessage());
+  private static ValidationException convertMessage(Error error) {
+    return new ValidationException(formatError(error));
+  }
+
+  private static String formatError(Error error) {
+    return error.isCustomMessage() ? error.getMessage() : error.toString();
   }
 
   /**
@@ -138,9 +148,9 @@ public class MessageValidator {
    * @return list of validation results
    */
   public List<String> validateMessage(String subFolder, String data) {
-    JsonSchema schema = schemaMap.computeIfAbsent(subFolder, this::getSchema);
+    Schema schema = schemaMap.computeIfAbsent(subFolder, this::getSchema);
     try {
-      Set<ValidationMessage> report = schema.validate(OBJECT_MAPPER.readTree(data));
+      List<Error> report = schema.validate(OBJECT_MAPPER.readTree(data));
       if (report.isEmpty()) {
         return ImmutableList.of();
       }
@@ -156,42 +166,39 @@ public class MessageValidator {
     }
   }
 
-  private JsonSchema getSchema(String subFolder) {
+  private Schema getSchema(String subFolder) {
     return getSchema(new File(schemaRoot, subFolder + ".json"));
   }
 
   /**
-   * Create a schema factory configured for UDMI Draft-07 schemas and date-time formats.
+   * Create a schema registry configured for UDMI Draft-07 schemas and date-time formats.
    *
-   * @param schemaLoader loader for relative schema references
-   * @return configured JsonSchemaFactory
+   * @param resourceLoader loader for relative schema references
+   * @return configured SchemaRegistry
    */
-  public static JsonSchemaFactory getSchemaFactory(SchemaLoader schemaLoader) {
-    return JsonSchemaFactory.builder()
-        .defaultMetaSchemaURI(V7_META_SCHEMA.getUri())
-        .addMetaSchema(V4_META_SCHEMA)
-        .addMetaSchema(V7_META_SCHEMA)
-        .schemaLoaders(schemaLoaders -> schemaLoaders.add(schemaLoader))
-        .build();
+  public static SchemaRegistry getSchemaRegistry(ResourceLoader resourceLoader) {
+    return SchemaRegistry.withDialects(List.of(V7_DIALECT, V4_DIALECT),
+        builder -> builder.schemaRegistryConfig(SCHEMA_REGISTRY_CONFIG)
+            .resourceLoaders(loaders -> loaders.add(resourceLoader)));
   }
 
   /**
    * Load and compile a JSON schema file, resolving relative file references from its directory.
    *
    * @param schemaFile schema file to load
-   * @return compiled JsonSchema
+   * @return compiled Schema
    */
-  public static JsonSchema getSchema(File schemaFile) {
+  public static Schema getSchema(File schemaFile) {
     File baseDir = ofNullable(schemaFile.getParentFile()).orElse(new File("."));
     try (InputStream schemaStream = Files.newInputStream(schemaFile.toPath())) {
       JsonNode rawSchema = OBJECT_MAPPER.readTree(schemaStream);
-      return getSchemaFactory(new RelativeDownloader(baseDir)).getSchema(rawSchema);
+      return getSchemaRegistry(new RelativeDownloader(baseDir)).getSchema(rawSchema);
     } catch (Exception e) {
       throw new RuntimeException("While loading schema " + schemaFile.getAbsolutePath(), e);
     }
   }
 
-  static class RelativeDownloader implements SchemaLoader {
+  static class RelativeDownloader implements ResourceLoader {
 
     public static final String FILE_URL_PREFIX = "file:";
     private final File baseDir;
@@ -201,7 +208,7 @@ public class MessageValidator {
     }
 
     @Override
-    public InputStreamSource getSchema(AbsoluteIri iri) {
+    public InputStreamSource getResource(AbsoluteIri iri) {
       return () -> {
         String url = iri.toString();
         try {

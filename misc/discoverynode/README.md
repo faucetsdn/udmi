@@ -92,7 +92,7 @@ bin/run SITE_MODEL TARGET DEVICE_ID
 ```
 
 - SITE_MODEL - Path to site model
-- TARGET - e.g. `//mqtt/localhost` or `//gbos/bos-platform-testing`
+- TARGET - e.g. `//mqtt/localhost` or `//gref/bos-platform-testing`
 - DEVICE_ID - device ID from site model
 
 3. (Optional) Running with UDMIS Locally

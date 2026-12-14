@@ -167,7 +167,7 @@ def test_successful_stop_clears_previous_error(udmi_root, no_services):
     "spec",
     [None, "", "   ", "my-gcp-project", "//mqtt/localhost", "//mqtt/127.0.0.1:18833",
      "//mqtt/localhost:80", "//mqtt/localhost:8883", "//mqtt/localhost:70000",
-     "//gbos/udmi-project"],
+     "//gref/udmi-project"],
 )
 def test_non_local_spec_is_rejected(spec):
     with pytest.raises(SpecError, match="//mqtt/localhost"):

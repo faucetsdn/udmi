@@ -72,9 +72,12 @@ If you prefer to configure `.env` or build and run containers manually:
    1. AUTH_USER & AUTH_PASS: This client is configured to allow you to administer the dynamic security plugin only. It does not have access to publish messages to normal topics.
    2. SERV_USER & SERV_PASS: Service User.
    3. HOST_IP: This is required in order to allow connections to the broker externally from the docker compose environment. You can get your host ip address using: `hostname -I`.
-   4. INFLUXDB_TOKEN: You can generate a random token using: `openssl rand -hex 32`.
-   5. INFLUX_USER & INFLUX_PASSWORD: Credentials for accessing InfluxDB.
-   6. GRAFANA_USER & GRAFANA_PASSWORD: Credentials for accessing Grafana.
+   4. SITE_MODEL_PATH: Absolute or relative path to your cloned site model directory (e.g., `./udmi_site_model`).
+   5. PROJECT_ID & CLOUD_REGION: Match your site model's `cloud_iot_config.json` (`project_id` defaults to `bridgehead` if unset; `cloud_region` is required, e.g. `us-central1`).
+   6. PROXY_PASS: Shared internal password for UDMIS `use_password` / Mosquitto `dynsec` provisioning. Generate a random token using: `openssl rand -hex 16`.
+   7. INFLUXDB_TOKEN: You can generate a random token using: `openssl rand -hex 32`.
+   8. INFLUX_USER & INFLUX_PASSWORD: Credentials for accessing InfluxDB.
+   9. GRAFANA_USER & GRAFANA_PASSWORD: Credentials for accessing Grafana.
    
 5. **Deploy the service:** Execute the following command to build the custom images (if needed) and start the containers in detached mode.
     * **First time/after changes:** Run `docker compose up -d --build`
@@ -197,10 +200,9 @@ By default, Bridgehead serves port `8883` using its persistent private CA (`refl
 To serve a publicly trusted certificate chain (e.g., Let's Encrypt or Google Trust Services via **ACME DNS-01**) on host port `8883` while keeping internal Mosquitto mTLS on the private CA:
 
 1. Point a DNS `A` record for a hostname you control (e.g., `bridgehead-lab1.example.com`) at Bridgehead's LAN IP (`HOST_IP`).
-2. Issue a per-host certificate via ACME DNS-01 (no inbound internet ports needed on Bridgehead) with a renewal hook that restarts `proxy`:
+2. Issue a per-host certificate via ACME DNS-01 (no inbound internet ports needed on Bridgehead); `proxy` automatically hot-reloads renewed certificates from disk when Let's Encrypt updates the symlinks:
    ```bash
-   certbot certonly --dns-<provider> -d bridgehead-lab1.example.com \
-     --deploy-hook "docker restart proxy"
+   certbot certonly --dns-<provider> -d bridgehead-lab1.example.com
    ```
 3. Set all four BYO TLS variables in `bridgehead/.env` (or environment) before running `bin/start_bridgehead` (mount the directory so Let's Encrypt symlinks resolve across renewals):
    ```dotenv

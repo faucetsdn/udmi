@@ -115,7 +115,8 @@ public final class JwtAuthenticator {
     try {
       authRecord = authProvider.loadDeviceAuth(identity.registryId(), identity.deviceId());
     } catch (AuthLookupException e) {
-      throw new AuthenticationException("Failed to load device auth: " + e.getMessage(), e);
+      throw new AuthenticationException(
+          "Failed to load device auth: " + e.getMessage(), e, e.isTransientError());
     }
 
     if (authRecord == null) {
@@ -293,12 +294,23 @@ public final class JwtAuthenticator {
    * Checked exception indicating JWT authentication failure.
    */
   public static final class AuthenticationException extends Exception {
+    private final boolean transientError;
+
     public AuthenticationException(String message) {
-      super(message);
+      this(message, null, false);
     }
 
     public AuthenticationException(String message, Throwable cause) {
+      this(message, cause, false);
+    }
+
+    public AuthenticationException(String message, Throwable cause, boolean transientError) {
       super(message, cause);
+      this.transientError = transientError;
+    }
+
+    public boolean isTransientError() {
+      return transientError;
     }
   }
 }

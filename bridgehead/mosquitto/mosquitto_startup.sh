@@ -1,4 +1,5 @@
 #!/bin/bash
+rm -f /etc/mosquitto/mosquitto.ready
 UDMI_ROOT=/root/udmi
 
 fail() {
@@ -12,7 +13,7 @@ is_valid_persistent_ca() {
     local ca_key="$reflector_dir/rsa_private.pem"
     [[ -s "$ca_crt" && -s "$ca_key" ]] || return 1
 
-    # Reject the non-CA /CN=UDMI-reflector placeholder written by bin/start_bridgehead.
+    # Reject the /CN=UDMI-reflector placeholder written by bin/start_bridgehead.
     if openssl x509 -in "$ca_crt" -noout -subject -nameopt RFC2253 2>/dev/null | grep -Fq "CN=UDMI-reflector"; then
         return 1
     fi
@@ -66,8 +67,6 @@ sync_certs_to_mosquitto() {
     fi
 }
 
-rm -f /etc/mosquitto/mosquitto.ready
-
 echo "persistence true
 persistence_file mosquitto.db
 persistence_location /mosquitto/data/ 
@@ -108,13 +107,11 @@ $MOSQUITTO_CTRL createClient $SERV_USER -p $SERV_PASS 2>/dev/null || true
 $MOSQUITTO_CTRL addClientRole $SERV_USER service 2>/dev/null || true
 $MOSQUITTO_CTRL addClientRole $SERV_USER uufi 2>/dev/null || true
 
-REFLECT_USER="/r/UDMI-REFLECT/d/${registry_id}"
-if $MOSQUITTO_CTRL listClients 2>/dev/null | grep -Fxq "$REFLECT_USER"; then
-    echo "Preserving existing Mosquitto dynamic security clients and roles across restart"
-else
-    echo "Starting initializing site $site_model" | tee -a $UDMIS_LOG
-    bin/mosquctl_site "$site_model"
-fi
+echo "Starting initializing site $site_model" | tee -a $UDMIS_LOG
+bin/mosquctl_site --reflector-only "$site_model"
+for client in $($MOSQUITTO_CTRL listClients 2>/dev/null | grep -E '^/r/[^/]+/d/' | grep -v '^/r/UDMI-REFLECT/' || true); do
+    $MOSQUITTO_CTRL removeClientRole "$client" service 2>/dev/null || true
+done
 $MOSQUITTO_CTRL addClientRole $AUTH_USER service
 
 sleep infinity

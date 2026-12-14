@@ -5,6 +5,7 @@ remote ephemeral packet capture (PCAP), and automated lifecycle management.
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import logging
@@ -22,6 +23,7 @@ from udmi.core.messaging.mqtt_messaging_client import TlsConfig
 from udmi.schema import (
     AuthProvider,
     Basic,
+    DataModel,
     EndpointConfiguration,
     Jwt,
     Protocol,
@@ -111,6 +113,8 @@ def load_config(config_file: str) -> Dict[str, Any]:
   return config
 
 
+# TODO: Remove legacy depth translation once Discovery Node is completely
+# replaced.
 LEGACY_DEPTH_MAP: Dict[str, str] = {
     "ping": "entries",
     "ports": "details",
@@ -135,24 +139,25 @@ def normalize_discovery_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
   discovery = payload.get("discovery")
   if isinstance(discovery, dict):
-    families = discovery.get("families")
-    if isinstance(families, dict):
-      for fam_name, fam_conf in families.items():
-        if isinstance(fam_conf, dict) and "depth" in fam_conf:
-          raw_depth = fam_conf["depth"]
-          if (
-              isinstance(raw_depth, str)
-              and raw_depth.lower() in LEGACY_DEPTH_MAP
-          ):
-            canonical = LEGACY_DEPTH_MAP[raw_depth.lower()]
-            LOGGER.info(
-                "Normalizing legacy discovery depth '%s' -> '%s' for family"
-                " '%s'",
-                raw_depth,
-                canonical,
-                fam_name,
-            )
-            fam_conf["depth"] = canonical
+    for section in ("families", "scans"):
+      entries = discovery.get(section)
+      if isinstance(entries, dict):
+        for entry_name, entry_conf in entries.items():
+          if isinstance(entry_conf, dict) and "depth" in entry_conf:
+            raw_depth = entry_conf["depth"]
+            if (
+                isinstance(raw_depth, str)
+                and raw_depth.lower() in LEGACY_DEPTH_MAP
+            ):
+              canonical = LEGACY_DEPTH_MAP[raw_depth.lower()]
+              LOGGER.info(
+                  "Normalizing legacy discovery depth '%s' -> '%s' for %s '%s'",
+                  raw_depth,
+                  canonical,
+                  section,
+                  entry_name,
+              )
+              entry_conf["depth"] = canonical
     enumerations = discovery.get("enumerations")
     if isinstance(enumerations, dict):
       for enum_field, enum_val in enumerations.items():
@@ -309,8 +314,72 @@ def wait_for_broker_readiness(
   return False
 
 
+def strip_none_fields(obj: Any) -> Any:
+  """Recursively removes None entries from dicts while preserving list items."""
+  if isinstance(obj, dict):
+    return {
+        k: strip_none_fields(v)
+        for k, v in obj.items()
+        if v is not None
+    }
+  if isinstance(obj, list):
+    return [strip_none_fields(v) for v in obj]
+  return obj
+
+
+def build_bacnet_provider(config: Dict[str, Any]) -> BacnetFamilyProvider:
+  """Instantiates BacnetFamilyProvider from runtime bacnet configuration."""
+  bacnet_cfg = config.get("bacnet") or {}
+  kwargs: Dict[str, Any] = {
+      "bacnet_ip": bacnet_cfg.get("ip"),
+      "bacnet_port": bacnet_cfg.get("port"),
+  }
+  raw_device_id = bacnet_cfg.get("device_id")
+  raw_device_id_str = (
+      str(raw_device_id) if raw_device_id is not None else ""
+  )
+  if (
+      raw_device_id is not None
+      and not isinstance(raw_device_id, bool)
+      and raw_device_id_str.isascii()
+      and raw_device_id_str.isdigit()
+  ):
+    dev_id = int(raw_device_id_str)
+    if 0 <= dev_id < 4194303:
+      kwargs["bacnet_device_id"] = dev_id
+    else:
+      LOGGER.warning(
+          "Ignoring out-of-range bacnet.device_id %r (expected 0..4194302)",
+          raw_device_id,
+      )
+  elif raw_device_id is not None:
+    LOGGER.warning("Ignoring invalid bacnet.device_id %r", raw_device_id)
+  return BacnetFamilyProvider(**kwargs)
+
+
+def enable_non_null_serialization() -> None:
+  """Configures UDMI DataModel JSON serialization to omit null fields."""
+  if getattr(DataModel, "_spotter_non_null_patched", False):
+    return
+  orig_to_json = DataModel.to_json
+
+  def _non_null_to_json(self: DataModel, *args: Any, **kwargs: Any) -> str:
+    raw_json = orig_to_json(self, *args, **kwargs)
+    cleaned = strip_none_fields(json.loads(raw_json))
+    dump_kwargs = {
+        k: kwargs[k]
+        for k in ("indent", "separators", "ensure_ascii", "sort_keys")
+        if k in kwargs
+    }
+    return json.dumps(cleaned, **dump_kwargs)
+
+  DataModel.to_json = _non_null_to_json  # type: ignore[method-assign]
+  setattr(DataModel, "_spotter_non_null_patched", True)
+
+
 def main():
   """Main agent launcher."""
+  enable_non_null_serialization()
   parser = argparse.ArgumentParser(
       description="Start Spotter Unified Edge Node"
   )
@@ -360,11 +429,7 @@ def main():
   )
   LOGGER.setLevel(log_level)
 
-  LOGGER.info(
-      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
-  )
-
-  # Initialize device placeholder and register OS signal handlers early
+  # Register OS signal handlers before emitting the startup log line
   device = None
 
   def handle_signal(signum, frame):
@@ -376,6 +441,10 @@ def main():
 
   signal.signal(signal.SIGINT, handle_signal)
   signal.signal(signal.SIGTERM, handle_signal)
+
+  LOGGER.info(
+      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
+  )
 
   endpoint_config = build_endpoint_config(config)
   LOGGER.info("Endpoint Config: %s", endpoint_config)
@@ -457,14 +526,12 @@ def main():
   ipv4_enabled = is_truthy(discovery_cfg.get("ipv4", True))
 
   localnet_manager = LocalnetManager()
+  provider_factories: Dict[str, Any] = {}
 
   if bacnet_enabled:
-    bacnet_cfg = config.get("bacnet", {})
-    bacnet_ip = bacnet_cfg.get("ip")
-    bacnet_port = bacnet_cfg.get("port")
     localnet_manager.register_provider(
         "bacnet",
-        BacnetFamilyProvider(bacnet_ip=bacnet_ip, bacnet_port=bacnet_port),
+        build_bacnet_provider(config),
     )
 
   if ether_enabled:
@@ -473,24 +540,25 @@ def main():
       ping_concurrency = int(ether_cfg.get("ping_concurrency", 4))
     except (ValueError, TypeError):
       ping_concurrency = 4
-    localnet_manager.register_provider(
-        "ether",
-        EtherFamilyProvider(ping_concurrency=ping_concurrency),
+    ether_factory = functools.partial(
+        EtherFamilyProvider, ping_concurrency=ping_concurrency
     )
+    provider_factories["ether"] = ether_factory
+    localnet_manager.register_provider("ether", ether_factory())
 
   if ipv4_enabled:
     ip_cfg = config.get("ip", {})
-    subnet_filter = ip_cfg.get("subnet_filter")
-    interface = ip_cfg.get("interface")
-    localnet_manager.register_provider(
-        "ipv4",
-        PassiveFamilyProvider(
-            interface=interface, subnet_filter=subnet_filter
-        ),
+    ipv4_factory = functools.partial(
+        PassiveFamilyProvider,
+        interface=ip_cfg.get("interface"),
+        subnet_filter=ip_cfg.get("subnet_filter"),
     )
+    provider_factories["ipv4"] = ipv4_factory
+    localnet_manager.register_provider("ipv4", ipv4_factory())
 
   discovery_manager = SpotterDiscoveryManager(
-      max_mem_pct=circuit_breaker_mem_pct
+      max_mem_pct=circuit_breaker_mem_pct,
+      provider_factories=provider_factories,
   )
 
   # Create Unified Device

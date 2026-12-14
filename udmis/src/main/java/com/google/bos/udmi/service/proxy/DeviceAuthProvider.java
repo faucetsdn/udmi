@@ -50,12 +50,23 @@ public interface DeviceAuthProvider extends AutoCloseable {
    * Checked exception indicating a device credential lookup failure.
    */
   final class AuthLookupException extends Exception {
+    private final boolean transientError;
+
     public AuthLookupException(String message) {
-      super(message);
+      this(message, null, false);
     }
 
     public AuthLookupException(String message, Throwable cause) {
+      this(message, cause, false);
+    }
+
+    public AuthLookupException(String message, Throwable cause, boolean transientError) {
       super(message, cause);
+      this.transientError = transientError;
+    }
+
+    public boolean isTransientError() {
+      return transientError;
     }
   }
 }
