@@ -41,6 +41,13 @@ sourceSets {
     }
 }
 
+processResources {
+    from('../schema') {
+        include '*.json'
+        into 'schema'
+    }
+}
+
 test {
     useJUnitPlatform()
     finalizedBy jacocoTestReport

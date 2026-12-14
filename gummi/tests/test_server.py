@@ -218,48 +218,114 @@ class TestGummiServer:
             "latency_ms": 1.5,
         }
         mock_uufi.publish_config.return_value = {
-            "status": "DISPATCHED",
-            "transactionId": "TX-12345",
+            "status": "ACKNOWLEDGED",
+            "transaction_id": "TX-12345",
             "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/system",
+            "update_from": "5",
+        }
+        mock_uufi.delete_config.return_value = {
+            "status": "ACKNOWLEDGED",
+            "result": "deleted",
+            "update_from": "6",
+        }
+        mock_uufi.query_config.return_value = {
+            "found": True,
+            "data": {"set_value": 22.5},
+            "update_from": "5",
         }
 
         client = GummiUUFIClient(uufi_client=mock_uufi)
         assert client.is_connected is True
 
-        res = client.publish_config("ZZ-TRI-FECTA", "AHU-1", "system", {"software": {"system": "1.0.0"}})
-        assert res["status"] == "DISPATCHED"
+        res = client.publish_config(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "system",
+            {"software": {"system": "1.0.0"}},
+            update_from="4",
+        )
+        assert res["status"] == "ACKNOWLEDGED"
         assert res["transaction_id"] == "TX-12345"
+        assert res["update_from"] == "5"
         mock_uufi.publish_config.assert_called_once_with(
-            "ZZ-TRI-FECTA", "AHU-1", "system", {"software": {"system": "1.0.0"}}
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "system",
+            {"software": {"system": "1.0.0"}},
+            wait_for_ack=True,
+            timeout_sec=15.0,
+            update_from="4",
+        )
+
+        # Verify publish_config with sub_set_key emits sub_set_key on config_dispatched SSE
+        sub_q = client.register_sse_subscriber()
+        client.publish_config(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            {"set_value": 22.5},
+            sub_set_key="zone_temp",
+        )
+        sse_msg = sub_q.get_nowait()
+        assert sse_msg.startswith("event: config_dispatched\n")
+        assert '"sub_set_key": "zone_temp"' in sse_msg
+
+        del_res = client.delete_config(
+            "ZZ-TRI-FECTA", "AHU-1", "pointset", sub_set_key="zone_temp", update_from="5"
+        )
+        assert del_res["result"] == "deleted"
+        mock_uufi.delete_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            wait_for_ack=True,
+            timeout_sec=15.0,
+            sub_set_key="zone_temp",
+            update_from="5",
+        )
+
+        qry_res = client.query_config(
+            "ZZ-TRI-FECTA", "AHU-1", "pointset", sub_set_key="zone_temp"
+        )
+        assert qry_res["found"] is True
+        assert qry_res["update_from"] == "5"
+        mock_uufi.query_config.assert_called_once_with(
+            "ZZ-TRI-FECTA",
+            "AHU-1",
+            "pointset",
+            timeout_sec=15.0,
+            sub_set_key="zone_temp",
         )
 
     def test_uufi_control_error_on_state_and_progress_alert_filtering(self):
-        """Verifies state/* control errors emit alerts (not device_state) and level<500 progress does not alert."""
+        """Verifies only plane='control' result='error' and validation events emit alerts."""
         import queue as queue_mod
         from unittest.mock import MagicMock
 
         poll_batches = [
             {
-                "cursor": 2,
+                "cursor": 7,
                 "events": [
                     {
                         "id": 1,
                         "timestamp": "2026-11-24T19:00:01Z",
                         "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/state/pointset",
-                        "subType": "state",
-                        "subFolder": "pointset",
-                        "deviceRegistryId": "ZZ-TRI-FECTA",
-                        "deviceId": "AHU-1",
-                        "payload": {
+                        "plane": "control",
+                        "sub_type": "state",
+                        "sub_folder": "pointset",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {
                             "version": "1.5.7",
                             "timestamp": "2026-11-24T19:00:01Z",
                             "control": {
+                                "result": "error",
                                 "status": {
                                     "message": "State query failed",
                                     "category": "validation.device.receive",
                                     "level": 500,
                                     "timestamp": "2026-11-24T19:00:01Z",
-                                }
+                                },
                             },
                         },
                     },
@@ -267,11 +333,12 @@ class TestGummiServer:
                         "id": 2,
                         "timestamp": "2026-11-24T19:00:02Z",
                         "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset",
-                        "subType": "config",
-                        "subFolder": "pointset",
-                        "deviceRegistryId": "ZZ-TRI-FECTA",
-                        "deviceId": "AHU-1",
-                        "payload": {
+                        "plane": "control",
+                        "sub_type": "config",
+                        "sub_folder": "pointset",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {
                             "version": "1.5.7",
                             "timestamp": "2026-11-24T19:00:02Z",
                             "control": {
@@ -283,6 +350,85 @@ class TestGummiServer:
                                 }
                             },
                         },
+                    },
+                    {
+                        "id": 3,
+                        "timestamp": "2026-11-24T19:00:03Z",
+                        "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset",
+                        "plane": "control",
+                        "sub_type": "config",
+                        "sub_folder": "pointset",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {
+                            "version": "1.5.7",
+                            "timestamp": "2026-11-24T19:00:03Z",
+                            "control": {
+                                "result": "conflict",
+                                "status": {
+                                    "message": "Stale updateFrom",
+                                    "category": "system.config.apply",
+                                    "level": 400,
+                                    "timestamp": "2026-11-24T19:00:03Z",
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "id": 4,
+                        "timestamp": "2026-11-24T19:00:04Z",
+                        "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/state/pointset",
+                        "plane": "control",
+                        "sub_type": "state",
+                        "sub_folder": "pointset",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {
+                            "version": "1.5.7",
+                            "timestamp": "2026-11-24T19:00:04Z",
+                            "control": {"action": "query"},
+                        },
+                    },
+                    {
+                        "id": 5,
+                        "timestamp": "2026-11-24T19:00:05Z",
+                        "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+                        "plane": "control",
+                        "sub_type": "config",
+                        "sub_folder": "pointset",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {
+                            "version": "1.5.7",
+                            "timestamp": "2026-11-24T19:00:05Z",
+                            "control": {"result": "deleted"},
+                        },
+                    },
+                    {
+                        "id": 6,
+                        "timestamp": "2026-11-24T19:00:06Z",
+                        "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+                        "plane": "control",
+                        "sub_type": "config",
+                        "sub_folder": "pointset",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {
+                            "version": "1.5.7",
+                            "timestamp": "2026-11-24T19:00:06Z",
+                            "control": {"result": "missing"},
+                        },
+                    },
+                    {
+                        "id": 7,
+                        "timestamp": "2026-11-24T19:00:07Z",
+                        "topic": "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/events/status",
+                        "plane": "data",
+                        "sub_type": "events",
+                        "sub_folder": "status",
+                        "registry_id": "ZZ-TRI-FECTA",
+                        "device_id": "AHU-1",
+                        "content": {"note": "nonexistent status subfolder must not alert"},
                     },
                 ],
             }

@@ -11,7 +11,7 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 /**
  * Uufi Control
  * <p>
- * Control-plane payload for UUFI status, progress, and error replies
+ * Control-plane payload for UUFI actions, terminal results, progress, and error status
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)

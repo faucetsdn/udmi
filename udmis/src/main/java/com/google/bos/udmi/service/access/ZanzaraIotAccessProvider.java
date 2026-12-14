@@ -695,7 +695,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   @Override
   public CloudModel fetchDevice(String registryId, String deviceId) {
     Map<String, String> properties = registryDeviceRef(registryId, deviceId).entries();
-    if (properties == null) {
+    if (properties == null || properties.isEmpty()) {
       return null;
     }
     CloudModel cloudModel = requireNonNull(JsonUtil.convertTo(CloudModel.class, properties));
@@ -1003,14 +1003,14 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long prevVersion) {
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long prevVersion) {
     String registryId = envelope.deviceRegistryId;
     String deviceId = envelope.deviceId;
     DataRef dataRef = registryDeviceRef(registryId, deviceId);
     try {
-      String prev = prevVersion != null ? prevVersion.toString() : dataRef.get(CONFIG_VER_KEY);
-      String update = ofNullable(prevVersion).map(v -> v + 1)
-          .orElseGet(() -> ofNullable(prev).map(Long::parseLong).orElse(0L) + 1L).toString();
+      String prev = prevVersion != null ? prevVersion.toString() : null;
+      long nextVersion = (prevVersion != null ? prevVersion : 0L) + 1L;
+      String update = String.valueOf(nextVersion);
 
       Map<String, String> puts = Map.of(
           LAST_CONFIG_KEY, config,
@@ -1027,7 +1027,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
       info("Updated config %s #%s to #%s", dataRef, prev, update);
 
       sendConfigUpdate(registryId, deviceId, config);
-      return config;
+      return new ConfigUpdateResult(config, nextVersion);
     } catch (Exception e) {
       throw new RuntimeException(
           format("While updating config for %s/%s", registryId, deviceId), e);
