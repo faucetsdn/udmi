@@ -1,0 +1,9 @@
+{
+  "plane": "control",
+  "subType": "config",
+  "subFolder": "udmi",
+  "principal": "/env/ZZ-TRI-FECTA/uufi_client",
+  "transactionId": "UUFI:sess-1",
+  "source": "uufi_client",
+  "publishTime": "2026-12-05T12:00:00Z"
+}

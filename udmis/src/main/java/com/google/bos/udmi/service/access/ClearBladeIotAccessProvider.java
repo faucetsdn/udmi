@@ -945,7 +945,7 @@ public class ClearBladeIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long version) {
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
     String registryId = envelope.deviceRegistryId;
     String deviceId = envelope.deviceId;
     try {
@@ -957,9 +957,12 @@ public class ClearBladeIotAccessProvider extends IotAccessBase {
               .setName(DeviceName.of(projectId, location, registryId, deviceId).toString())
               .setBinaryData(binaryData).setVersionToUpdate(updateVersion).build();
       DeviceConfig response = deviceManager.modifyCloudToDeviceConfig(request);
+      String responseVersion = response.getVersion();
       debug("Modified %s/%s config version %s -> %s", registryId, deviceId, updateVersion,
-          response.getVersion());
-      return config;
+          responseVersion);
+      Long committed = responseVersion != null && !responseVersion.isEmpty()
+          ? Long.parseLong(responseVersion) : null;
+      return new ConfigUpdateResult(config, committed);
     } catch (Exception e) {
       throw new RuntimeException(
           format("While modifying %s/%s config version %s", registryId, deviceId, version), e);

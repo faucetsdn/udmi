@@ -122,7 +122,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   private static final String DEVICES_ACTIVE = "active";
   private static final String BOUND_TO_KEY = "bound_to";
   private static final String BIND_STATUS_KEY = "bind_status";
-  private static final String BLOCKED_PROPERTY = "blocked";
+  public static final String BLOCKED_PROPERTY = "blocked";
   private static final String CREATED_AT_PROPERTY = "created_at";
   private static final String REGISTRIES_KEY = "registries";
   private static final String NUM_ID_PROPERTY = "num_id";
@@ -130,13 +130,13 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   private static final String DATABASE_COMPONENT = "database";
   private static final String CLIENT_ID_FORMAT = "/r/%s/d/%s";
   private static final String CLIENT_PREFIX = "/r";
-  private static final String AUTH_PASSWORD_PROPERTY = "auth_pass";
-  private static final String AUTH_KEY_PROPERTY = "auth_key";
-  private static final String AUTH_TYPE_PROPERTY = "auth_type";
+  public static final String AUTH_PASSWORD_PROPERTY = "auth_pass";
+  public static final String AUTH_KEY_PROPERTY = "auth_key";
+  public static final String AUTH_TYPE_PROPERTY = "auth_type";
   private static final String LAST_CONFIG_ACKED = "last_config_ack";
   private static final String CONFIG_SUFFIX = "/config";
   private static final String METADATA_STR_KEY = "metadata_str";
-  private static final String RESOURCE_TYPE_PROPERTY = "resource_type";
+  public static final String RESOURCE_TYPE_PROPERTY = "resource_type";
   private static final int DEVICE_FETCH_BATCH_SIZE = 100;
   private static final int MAX_QUEUE_RETRIES = 5;
   private static final long QUEUE_RETRY_DELAY_MS = 1000;
@@ -695,7 +695,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   @Override
   public CloudModel fetchDevice(String registryId, String deviceId) {
     Map<String, String> properties = registryDeviceRef(registryId, deviceId).entries();
-    if (properties == null) {
+    if (properties == null || properties.isEmpty()) {
       return null;
     }
     CloudModel cloudModel = requireNonNull(JsonUtil.convertTo(CloudModel.class, properties));
@@ -1003,14 +1003,14 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long prevVersion) {
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long prevVersion) {
     String registryId = envelope.deviceRegistryId;
     String deviceId = envelope.deviceId;
     DataRef dataRef = registryDeviceRef(registryId, deviceId);
     try {
-      String prev = prevVersion != null ? prevVersion.toString() : dataRef.get(CONFIG_VER_KEY);
-      String update = ofNullable(prevVersion).map(v -> v + 1)
-          .orElseGet(() -> ofNullable(prev).map(Long::parseLong).orElse(0L) + 1L).toString();
+      String prev = prevVersion != null ? prevVersion.toString() : null;
+      long nextVersion = (prevVersion != null ? prevVersion : 0L) + 1L;
+      String update = String.valueOf(nextVersion);
 
       Map<String, String> puts = Map.of(
           LAST_CONFIG_KEY, config,
@@ -1027,7 +1027,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
       info("Updated config %s #%s to #%s", dataRef, prev, update);
 
       sendConfigUpdate(registryId, deviceId, config);
-      return config;
+      return new ConfigUpdateResult(config, nextVersion);
     } catch (Exception e) {
       throw new RuntimeException(
           format("While updating config for %s/%s", registryId, deviceId), e);

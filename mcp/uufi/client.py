@@ -7,9 +7,11 @@ paho-mqtt, TLS certificates, raw topic paths, or broker connection lifecycles.
 
 import itertools
 import json
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
+
+from mcp.uufi.errors import UUFIControlError
 
 
 class UUFIClient:
@@ -61,14 +63,31 @@ class UUFIClient:
                 resp_data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"JSON-RPC HTTP error ({e.code}) connecting to {self.endpoint}: {body}") from e
+            raise RuntimeError(
+                f"JSON-RPC HTTP error ({e.code}) connecting to {self.endpoint}: {body}"
+            ) from e
         except Exception as e:
-            raise RuntimeError(f"Failed to connect to UUFI MCP server at {self.endpoint}: {e}") from e
+            raise RuntimeError(
+                f"Failed to connect to UUFI MCP server at {self.endpoint}: {e}"
+            ) from e
 
         if "error" in resp_data:
             err = resp_data["error"]
-            err_msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-            raise RuntimeError(f"JSON-RPC server error [{err.get('code', -1)}]: {err_msg}")
+            if isinstance(err, dict):
+                err_data = err.get("data")
+                if isinstance(err_data, dict) and "result" in err_data and "category" in err_data:
+                    raise UUFIControlError(
+                        operation=err_data.get("operation", method),
+                        result=err_data["result"],
+                        category=err_data["category"],
+                        level=int(err_data.get("level", 500)),
+                        message=err_data.get("message", err.get("message", "UUFI control error")),
+                        detail=err_data.get("detail"),
+                        update_from=err_data.get("update_from"),
+                    )
+                err_msg = err.get("message", str(err))
+                raise RuntimeError(f"JSON-RPC server error [{err.get('code', -1)}]: {err_msg}")
+            raise RuntimeError(f"JSON-RPC server error: {err}")
 
         return resp_data.get("result")
 
@@ -91,11 +110,11 @@ class UUFIClient:
         """Check connection health, latency, and status of the UUFI broker and session."""
         return self.call_rpc("health")
 
-    def handshake(self, functions_ver: int = 9, timeout_sec: float = 10.0) -> Dict[str, Any]:
-        """Execute Layer 1 UUFI service handshake to establish communication presence and negotiate capabilities."""
+    def handshake(self, timeout_sec: float = 10.0) -> Dict[str, Any]:
+        """Execute single-channel UUFI session/liveness query on /uufi/c/config/udmi."""
         return self.call_rpc(
             "handshake",
-            {"functions_ver": functions_ver, "timeout_sec": timeout_sec},
+            {"timeout_sec": timeout_sec},
             timeout=timeout_sec + 5.0,
         )
 
@@ -104,42 +123,102 @@ class UUFIClient:
         registry_id: str,
         device_id: str,
         sub_folder: str,
-        payload: Union[Dict[str, Any], str],
-        wait_for_ack: bool = False,
+        payload: Dict[str, Any],
+        wait_for_ack: bool = True,
         timeout_sec: float = 15.0,
+        sub_set_key: Optional[str] = None,
+        update_from: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Publish device configuration update to the UUFI bus."""
+        """Publish a scoped full-replacement config update to the UUFI bus."""
         params: Dict[str, Any] = {
             "registry_id": registry_id,
             "device_id": device_id,
             "sub_folder": sub_folder,
             "payload": payload,
+            "wait_for_ack": wait_for_ack,
+            "timeout_sec": timeout_sec,
         }
-        if wait_for_ack:
-            params["wait_for_ack"] = True
-            params["timeout_sec"] = timeout_sec
+        if sub_set_key is not None:
+            params["sub_set_key"] = sub_set_key
+        if update_from is not None:
+            params["update_from"] = update_from
         return self.call_rpc(
             "publish_config",
             params,
             timeout=(timeout_sec + 5.0) if wait_for_ack else None,
         )
 
+    def delete_config(
+        self,
+        registry_id: str,
+        device_id: str,
+        sub_folder: str,
+        sub_set_key: Optional[str] = None,
+        wait_for_ack: bool = True,
+        timeout_sec: float = 15.0,
+        update_from: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Delete a scoped subSetKey entry or whole config sub-block on the UUFI bus."""
+        params: Dict[str, Any] = {
+            "registry_id": registry_id,
+            "device_id": device_id,
+            "sub_folder": sub_folder,
+            "wait_for_ack": wait_for_ack,
+            "timeout_sec": timeout_sec,
+        }
+        if sub_set_key is not None:
+            params["sub_set_key"] = sub_set_key
+        if update_from is not None:
+            params["update_from"] = update_from
+        return self.call_rpc(
+            "delete_config",
+            params,
+            timeout=(timeout_sec + 5.0) if wait_for_ack else None,
+        )
+
+    def query_config(
+        self,
+        registry_id: str,
+        device_id: str,
+        sub_folder: str,
+        sub_set_key: Optional[str] = None,
+        timeout_sec: float = 15.0,
+    ) -> Dict[str, Any]:
+        """Query active device configuration on the UUFI bus and wait for correlated reply."""
+        params: Dict[str, Any] = {
+            "registry_id": registry_id,
+            "device_id": device_id,
+            "sub_folder": sub_folder,
+            "timeout_sec": timeout_sec,
+        }
+        if sub_set_key is not None:
+            params["sub_set_key"] = sub_set_key
+        return self.call_rpc(
+            "query_config",
+            params,
+            timeout=timeout_sec + 5.0,
+        )
+
     def query_state(
         self,
         registry_id: str,
         device_id: str,
-        sub_folder: str = "blobset",
+        sub_folder: str,
+        sub_set_key: Optional[str] = None,
         timeout_sec: float = 15.0,
-    ) -> Any:
-        """Query live device state on the UUFI bus and wait for correlated state response."""
+    ) -> Dict[str, Any]:
+        """Query cached device state (whole-block or scoped subSetKey) on the UUFI bus."""
+        params: Dict[str, Any] = {
+            "registry_id": registry_id,
+            "device_id": device_id,
+            "sub_folder": sub_folder,
+            "timeout_sec": timeout_sec,
+        }
+        if sub_set_key is not None:
+            params["sub_set_key"] = sub_set_key
         return self.call_rpc(
             "query_state",
-            {
-                "registry_id": registry_id,
-                "device_id": device_id,
-                "sub_folder": sub_folder,
-                "timeout_sec": timeout_sec,
-            },
+            params,
             timeout=timeout_sec + 5.0,
         )
 
@@ -148,7 +227,7 @@ class UUFIClient:
         registry_id: str,
         device_id: str,
         timeout_sec: float = 15.0,
-    ) -> Any:
+    ) -> Dict[str, Any]:
         """Query device system model on the UUFI bus and wait for correlated model response."""
         return self.call_rpc(
             "query_system_model",
@@ -160,20 +239,21 @@ class UUFIClient:
             timeout=timeout_sec + 5.0,
         )
 
-    def update_system_model(
+    def query_cloud_model(
         self,
         registry_id: str,
         device_id: str,
-        payload: Dict[str, Any],
+        timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
-        """Publish partial-merge model update for a device on the UUFI bus."""
+        """Query device cloud model on the UUFI bus and wait for correlated model response."""
         return self.call_rpc(
-            "update_system_model",
+            "query_cloud_model",
             {
                 "registry_id": registry_id,
                 "device_id": device_id,
-                "payload": payload,
+                "timeout_sec": timeout_sec,
             },
+            timeout=timeout_sec + 5.0,
         )
 
     def poll_events(
@@ -184,17 +264,21 @@ class UUFIClient:
         sub_folders: Optional[List[str]] = None,
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
+        sub_set_keys: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Poll inbound device messages delivered over the UUFI bus."""
+        """Poll uncorrelated inbound messages delivered over the UUFI bus."""
+        params: Dict[str, Any] = {
+            "cursor": cursor,
+            "timeout_sec": timeout_sec,
+            "sub_types": sub_types,
+            "sub_folders": sub_folders,
+            "registry_id": registry_id,
+            "device_id": device_id,
+        }
+        if sub_set_keys is not None:
+            params["sub_set_keys"] = sub_set_keys
         return self.call_rpc(
             "poll_events",
-            {
-                "cursor": cursor,
-                "timeout_sec": timeout_sec,
-                "sub_types": sub_types,
-                "sub_folders": sub_folders,
-                "registry_id": registry_id,
-                "device_id": device_id,
-            },
+            params,
             timeout=(timeout_sec + 5.0) if timeout_sec > 0 else None,
         )

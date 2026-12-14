@@ -4,14 +4,20 @@ Unit tests for the `JwtAuthProvider` class.
 This module verifies the functionality of the `JwtAuthProvider`.
 """
 
+import base64
 from unittest.mock import MagicMock
 
+import jwt
 import pytest
 from freezegun import freeze_time
 
 from udmi.core.auth import JwtAuthProvider
+from udmi.core.auth.credential_manager import CredentialManager
+from udmi.core.auth.crypto_algo import EcAlgorithm
+from udmi.core.auth.crypto_algo import RsaAlgorithm
 from udmi.core.auth.intf.signer import Signer
 from udmi.core.auth.jwt_auth_provider import JwtTokenConfig
+from udmi.core.auth.memory_key_store import MemoryKeyStore
 
 
 # pylint: disable=redefined-outer-name,protected-access
@@ -105,3 +111,48 @@ def test_default_token_lifetime_is_60_minutes(mock_signer):
 
         ft.move_to("2025-10-17 12:55:01")
         assert provider.needs_refresh() is True
+
+
+def test_es256_jwt_verifies_with_pyjwt():
+    """Verifies ES256 JWTs signed by CredentialManager pass standard verification."""
+    cred_manager = CredentialManager(MemoryKeyStore(), EcAlgorithm())
+    cred_manager.ensure_credentials()
+    provider = JwtAuthProvider(
+        project_id="test-project",
+        signer=cred_manager,
+        algorithm="ES256"
+    )
+
+    token = provider.get_password()
+    sig_segment = token.split(".")[2]
+    padded = sig_segment + "=" * (-len(sig_segment) % 4)
+    raw_sig = base64.urlsafe_b64decode(padded)
+    assert len(raw_sig) == 64
+
+    claims = jwt.decode(
+        token,
+        cred_manager.get_public_key_pem(),
+        algorithms=["ES256"],
+        audience="test-project",
+    )
+    assert claims["aud"] == "test-project"
+
+
+def test_rs256_jwt_verifies_with_pyjwt():
+    """Verifies RS256 JWTs signed by CredentialManager pass standard verification."""
+    cred_manager = CredentialManager(MemoryKeyStore(), RsaAlgorithm())
+    cred_manager.ensure_credentials()
+    provider = JwtAuthProvider(
+        project_id="test-project",
+        signer=cred_manager,
+        algorithm="RS256"
+    )
+
+    token = provider.get_password()
+    claims = jwt.decode(
+        token,
+        cred_manager.get_public_key_pem(),
+        algorithms=["RS256"],
+        audience="test-project",
+    )
+    assert claims["aud"] == "test-project"
