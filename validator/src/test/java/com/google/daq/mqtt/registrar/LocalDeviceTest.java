@@ -11,7 +11,7 @@ import static org.junit.Assert.assertTrue;
 import com.google.daq.mqtt.registrar.LocalDevice.DeviceKind;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.SiteModel;
-import com.networknt.schema.JsonSchema;
+import com.networknt.schema.Schema;
 import java.io.File;
 import java.util.Map;
 import org.junit.Test;
@@ -22,7 +22,7 @@ import udmi.schema.Metadata;
  */
 public class LocalDeviceTest {
 
-  private static final Map<String, JsonSchema> SCHEMAS = null;
+  private static final Map<String, Schema> SCHEMAS = null;
   private static final String EMPTY_DEFAULTS_SITE = "../tests/sites/discovery";
   private static final String POPULATED_DEFAULTS_SITE = "../tests/sites/missing";
   private static final String DEVICE_ID = "GAT-123";

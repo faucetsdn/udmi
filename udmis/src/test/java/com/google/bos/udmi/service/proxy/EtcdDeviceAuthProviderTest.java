@@ -3,6 +3,7 @@ package com.google.bos.udmi.service.proxy;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateEcKeyPair;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateRsaKeyPair;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.selfSignCert;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signJwt;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.toPem;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -12,10 +13,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.bos.udmi.service.pod.ContainerBase;
 import com.google.bos.udmi.service.proxy.DeviceAuthProvider.AuthLookupException;
 import com.google.bos.udmi.service.proxy.DeviceAuthProvider.DeviceAuthRecord;
+import com.google.bos.udmi.service.proxy.TopicRewriter.ClientIdentity;
 import com.google.bos.udmi.service.support.DataRef;
 import com.google.bos.udmi.service.support.IotDataProvider;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -24,7 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Unit tests for {@link EtcdDeviceAuthProvider} and {@link PemKeyParser}.
+ * Unit tests for {@link EtcdDeviceAuthProvider} and UDMI PEM credential validation.
  */
 class EtcdDeviceAuthProviderTest {
 
@@ -73,6 +77,29 @@ class EtcdDeviceAuthProviderTest {
 
     DeviceAuthRecord r4 = provider.loadDeviceAuth(REGISTRY, "EC-CERT");
     assertEquals(ecKp.getPublic(), r4.publicKeys().get(0));
+
+    // Verify keys parsed via CertManager work end-to-end with JDK JCA JWT signature verification
+    // (including ES256 SHA256withECDSAinP1363Format when BouncyCastleProvider is registered).
+    JwtAuthenticator authenticator =
+        new JwtAuthenticator(provider, "test-project", "us-central1", Clock.systemUTC());
+    Instant now = Instant.now();
+    Instant exp = now.plusSeconds(3600);
+    assertEquals("proxy-secret-1", authenticator.authenticate(
+        signJwt("RS256", rsaKp.getPrivate(), "test-project", now, exp),
+        new ClientIdentity("c1", "test-project", "us-central1", REGISTRY, "AHU-1"))
+        .brokerPassword());
+    assertEquals("proxy-secret-2", authenticator.authenticate(
+        signJwt("RS256", rsaKp.getPrivate(), "test-project", now, exp),
+        new ClientIdentity("c2", "test-project", "us-central1", REGISTRY, "AHU-CERT"))
+        .brokerPassword());
+    assertEquals("proxy-secret-3", authenticator.authenticate(
+        signJwt("ES256", ecKp.getPrivate(), "test-project", now, exp),
+        new ClientIdentity("c3", "test-project", "us-central1", REGISTRY, "GAT-123"))
+        .brokerPassword());
+    assertEquals("proxy-secret-4", authenticator.authenticate(
+        signJwt("ES256", ecKp.getPrivate(), "test-project", now, exp),
+        new ClientIdentity("c4", "test-project", "us-central1", REGISTRY, "EC-CERT"))
+        .brokerPassword());
   }
 
   @Test
@@ -122,6 +149,47 @@ class EtcdDeviceAuthProviderTest {
         () -> provider.loadDeviceAuth(REGISTRY, "NO-PASS"));
   }
 
+  @Test
+  void queriesOnlyTargetedAuthKeysAndMarksBackendFailuresTransient() throws Exception {
+    KeyPair rsaKp = generateRsaKeyPair();
+    putDevice("AHU-1", "RS256", toPem(rsaKp.getPublic()), "secret-1", "false");
+    store.ref().registry(REGISTRY).device("AHU-1").put("last_config", "HUGE_BLOB");
+    store.ref().registry(REGISTRY).device("AHU-1").put("last_state", "HUGE_BLOB");
+    store.ref().registry(REGISTRY).device("AHU-1").put("metadata_str", "HUGE_BLOB");
+
+    store.forbidFullEntriesScan = true;
+    DeviceAuthRecord record = provider.loadDeviceAuth(REGISTRY, "AHU-1");
+    assertEquals("secret-1", record.brokerPassword());
+    assertEquals(rsaKp.getPublic(), record.publicKeys().get(0));
+
+    // Unregistered device is a non-transient lookup failure.
+    AuthLookupException notFound = assertThrows(AuthLookupException.class,
+        () -> provider.loadDeviceAuth(REGISTRY, "MISSING-1"));
+    assertFalse(notFound.isTransientError());
+
+    // Backend etcd runtime exception is marked transient (maps to SERVER_UNAVAILABLE).
+    store.failReads = true;
+    AuthLookupException backendErr = assertThrows(AuthLookupException.class,
+        () -> provider.loadDeviceAuth(REGISTRY, "AHU-1"));
+    assertTrue(backendErr.isTransientError());
+  }
+
+  @Test
+  void connectFailsFastWhenDisabledOrWritableAndAppendsReadOnlyOptions() {
+    assertThrows(IllegalArgumentException.class,
+        () -> EtcdDeviceAuthProvider.connect("http://127.0.0.1:2379", "enabled=false"));
+    assertThrows(IllegalArgumentException.class,
+        () -> EtcdDeviceAuthProvider.connect("http://127.0.0.1:2379", "read_only=false"));
+    assertEquals("query_timeout_sec=8,read_only=true",
+        EtcdDeviceAuthProvider.buildReadOnlyAuthOptions(null));
+    assertEquals("ca_file=/ca.crt,query_timeout_sec=8,read_only=true",
+        EtcdDeviceAuthProvider.buildReadOnlyAuthOptions("ca_file=/ca.crt"));
+    assertEquals("ca_file=/ca.crt,query_timeout_sec=5,read_only=true",
+        EtcdDeviceAuthProvider.buildReadOnlyAuthOptions("ca_file=/ca.crt,query_timeout_sec=5"));
+    assertEquals("ca_file=/ca.crt,read_only=true,query_timeout_sec=8",
+        EtcdDeviceAuthProvider.buildReadOnlyAuthOptions("ca_file=/ca.crt,read_only=true"));
+  }
+
   private void putDevice(
       String deviceId, String authType, String authKeyPem, String authPass, String blocked) {
     store.putDeviceProps(REGISTRY, deviceId, Map.of(
@@ -133,6 +201,8 @@ class EtcdDeviceAuthProviderTest {
 
   private static final class InMemoryDataProvider extends ContainerBase implements IotDataProvider {
     private final Map<String, Map<String, String>> data = new ConcurrentHashMap<>();
+    private boolean forbidFullEntriesScan;
+    private boolean failReads;
 
     void putDeviceProps(String registryId, String deviceId, Map<String, String> props) {
       data.put(registryId + "/" + deviceId, new HashMap<>(props));
@@ -143,6 +213,9 @@ class EtcdDeviceAuthProviderTest {
       return new DataRef() {
         @Override
         public String get(String key) {
+          if (failReads) {
+            throw new RuntimeException("Simulated etcd timeout");
+          }
           Map<String, String> map = data.get(registryId + "/" + deviceId);
           return map == null ? null : map.get(key);
         }
@@ -162,6 +235,9 @@ class EtcdDeviceAuthProviderTest {
 
         @Override
         public Map<String, String> entries() {
+          if (forbidFullEntriesScan) {
+            throw new AssertionError("Full prefix entries() scan must not be used for auth");
+          }
           Map<String, String> map = data.get(registryId + "/" + deviceId);
           return map == null ? Map.of() : Map.copyOf(map);
         }

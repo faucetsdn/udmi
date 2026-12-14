@@ -1,4 +1,5 @@
 #!/bin/bash
+rm -f /etc/mosquitto/mosquitto.ready
 UDMI_ROOT=/root/udmi
 
 fail() {
@@ -66,8 +67,6 @@ sync_certs_to_mosquitto() {
     fi
 }
 
-rm -f /etc/mosquitto/mosquitto.ready
-
 echo "persistence true
 persistence_file mosquitto.db
 persistence_location /mosquitto/data/ 
@@ -113,8 +112,11 @@ if $MOSQUITTO_CTRL listClients 2>/dev/null | grep -Fxq "$REFLECT_USER"; then
     echo "Preserving existing Mosquitto dynamic security clients and roles across restart"
 else
     echo "Starting initializing site $site_model" | tee -a $UDMIS_LOG
-    bin/mosquctl_site "$site_model"
+    bin/mosquctl_site --reflector-only "$site_model"
 fi
+for client in $($MOSQUITTO_CTRL listClients 2>/dev/null | grep -E '^/r/[^/]+/d/' | grep -v '^/r/UDMI-REFLECT/' || true); do
+    $MOSQUITTO_CTRL removeClientRole "$client" service 2>/dev/null || true
+done
 $MOSQUITTO_CTRL addClientRole $AUTH_USER service
 
 sleep infinity

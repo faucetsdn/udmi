@@ -1,5 +1,6 @@
 package com.google.bos.udmi.service.proxy;
 
+import com.google.udmi.util.Common;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -13,18 +14,23 @@ public final class TopicRewriter {
   static final int MAX_CLIENT_ID_LENGTH = 256;
   private static final int MAX_ID_LENGTH = 128;
 
+  // Aligned with Common.DEVICE_ID_ALLOWABLE (^[-._a-zA-Z0-9]+$) and schema/envelope.json
+  // deviceRegistryId while excluding MQTT topic wildcards ('+', '#') and path separators.
+  private static final String REGISTRY_ID_CHARS = "[-._~%a-zA-Z0-9]+";
+  private static final String DEVICE_ID_CHARS = "[-._a-zA-Z0-9]+";
+
   private static final Pattern CLIENT_ID_PATTERN = Pattern.compile(
       "^projects/([a-zA-Z0-9._:-]+)/locations/([a-zA-Z0-9_-]+)"
-          + "/registries/([a-zA-Z0-9_~-]+)/devices/([a-zA-Z0-9_-]+)$");
+          + "/registries/(" + REGISTRY_ID_CHARS + ")/devices/(" + DEVICE_ID_CHARS + ")$");
 
-  private static final Pattern VALID_REGISTRY_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_~-]+$");
-  private static final Pattern VALID_DEVICE_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]+$");
+  private static final Pattern VALID_REGISTRY_ID_PATTERN =
+      Pattern.compile("^" + REGISTRY_ID_CHARS + "$");
 
   private static final Pattern LEGACY_TOPIC_PATTERN =
-      Pattern.compile("^/devices/([a-zA-Z0-9_-]+)(/.+)$");
+      Pattern.compile("^/devices/(" + DEVICE_ID_CHARS + ")(/.+)$");
 
   private static final Pattern MODERN_TOPIC_PATTERN =
-      Pattern.compile("^/r/([a-zA-Z0-9_~-]+)/d/([a-zA-Z0-9_-]+)(/.+)$");
+      Pattern.compile("^/r/(" + REGISTRY_ID_CHARS + ")/d/(" + DEVICE_ID_CHARS + ")(/.+)$");
 
   private TopicRewriter() {}
 
@@ -55,8 +61,8 @@ public final class TopicRewriter {
     }
     String registryId = matcher.group(3);
     String deviceId = matcher.group(4);
-    if (registryId.length() > MAX_ID_LENGTH || deviceId.length() > MAX_ID_LENGTH) {
-      throw new IllegalArgumentException("Registry or device ID exceeds max length");
+    if (!isValidRegistryId(registryId) || !isValidDeviceId(deviceId)) {
+      throw new IllegalArgumentException("Invalid registry or device ID");
     }
     return new ClientIdentity(
         clientId, matcher.group(1), matcher.group(2), registryId, deviceId);
@@ -64,23 +70,29 @@ public final class TopicRewriter {
 
   /**
    * Returns true if {@code registryId} is a safe non-empty UDMI registry identifier (including
-   * optional {@code namespace~} prefix).
+   * optional {@code namespace~} prefix and dotted names, excluding path traversal and MQTT
+   * wildcards).
    */
   public static boolean isValidRegistryId(String registryId) {
     return registryId != null
         && !registryId.isEmpty()
         && registryId.length() <= MAX_ID_LENGTH
+        && !".".equals(registryId)
+        && !"..".equals(registryId)
         && VALID_REGISTRY_ID_PATTERN.matcher(registryId).matches();
   }
 
   /**
-   * Returns true if {@code deviceId} is a safe non-empty UDMI device identifier.
+   * Returns true if {@code deviceId} is a safe non-empty UDMI device identifier matching
+   * {@link Common#DEVICE_ID_ALLOWABLE} (excluding {@code .} and {@code ..} segments).
    */
   public static boolean isValidDeviceId(String deviceId) {
     return deviceId != null
         && !deviceId.isEmpty()
         && deviceId.length() <= MAX_ID_LENGTH
-        && VALID_DEVICE_ID_PATTERN.matcher(deviceId).matches();
+        && !".".equals(deviceId)
+        && !"..".equals(deviceId)
+        && Common.DEVICE_ID_ALLOWABLE.matcher(deviceId).matches();
   }
 
   /**
@@ -99,7 +111,8 @@ public final class TopicRewriter {
       return Optional.empty();
     }
     Matcher matcher = LEGACY_TOPIC_PATTERN.matcher(clientTopic);
-    if (!matcher.matches() || !isSafeSuffix(matcher.group(2))) {
+    if (!matcher.matches() || !isValidDeviceId(matcher.group(1))
+        || !isSafeSuffix(matcher.group(2))) {
       return Optional.empty();
     }
     return Optional.of(matcher.group(1));
@@ -123,7 +136,7 @@ public final class TopicRewriter {
     }
     String deviceId = matcher.group(1);
     String suffix = matcher.group(2);
-    if (!isSafeSuffix(suffix)) {
+    if (!isValidDeviceId(deviceId) || !isSafeSuffix(suffix)) {
       return Optional.empty();
     }
     return Optional.of("/r/" + registryId + "/d/" + deviceId + suffix);
@@ -148,7 +161,7 @@ public final class TopicRewriter {
     }
     String deviceId = matcher.group(2);
     String suffix = matcher.group(3);
-    if (!isSafeSuffix(suffix)) {
+    if (!isValidDeviceId(deviceId) || !isSafeSuffix(suffix)) {
       return Optional.empty();
     }
     return Optional.of("/devices/" + deviceId + suffix);

@@ -10,7 +10,7 @@
 # ./import_site_num_ids <project_spec> <site_model_1> <site_model_2> ...
 #
 # Example:
-# ./import_site_num_ids //gbos/bos-platform-prod US-SVL-BRGUP1 US-SVL-OTHER
+# ./import_site_num_ids //gref/bos-platform-prod US-SVL-BRGUP1 US-SVL-OTHER
 
 SITE_MODELS=()
 
@@ -21,7 +21,7 @@ cd $UDMI_ROOT
 
 if [ "$#" -lt 2 ]; then
     echo "Usage: $0 <project_spec> <site_model_1> <site_model_2> ..."
-    echo "Example: $0 //gbos/bos-platform-prod US-SVL-BRGUP1"
+    echo "Example: $0 //gref/bos-platform-prod US-SVL-BRGUP1"
     exit 1
 fi
 
@@ -41,18 +41,19 @@ fi
 echo "Using gcloud email: $GCLOUD_EMAIL"
 
 # Validate the project_spec format and extract the project ID.
-# The project ID is expected to be the component after "//gbos/".
-if [[ ! "$project_spec" =~ ^//gbos/ ]]; then
-    echo "Error: project_spec must start with //gbos/"
+# The project ID is expected to be the component after "//gref/".
+if [[ ! "$project_spec" =~ ^//gref/ ]]; then
+    echo "Error: project_spec must start with //gref/"
     exit 1
 fi
 
 # Extracts the part like 'bos-platform-prod' or 'bos-platform-dev'
 project_id=$(echo "$project_spec" | cut -d'/' -f4)
+project_id="${project_id%%+*}"
 
 if [ -z "$project_id" ]; then
     echo "Error: Could not extract project ID from project_spec '$project_spec'."
-    echo "Ensure it has at least one component after //gbos/ (e.g., //gbos/project-id)."
+    echo "Ensure it has at least one component after //gref/ (e.g., //gref/project-id)."
     exit 1
 fi
 

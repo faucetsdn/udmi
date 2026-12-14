@@ -577,6 +577,273 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
+  void transientAuthBackendErrorReturnsServerUnavailable() throws Exception {
+    DeviceAuthProvider failingProvider = (reg, dev) -> {
+      throw new AuthLookupException("Simulated etcd RPC timeout", new RuntimeException("boom"),
+          true);
+    };
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    ProxyConfig failConfig = new ProxyConfig(
+        "127.0.0.1", 0, certPath, keyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", "", PROJECT, REGION, null, 5, 1800, 4);
+    try (MqttJwtProxy transientProxy = new MqttJwtProxy(
+        failConfig, new JwtAuthenticator(failingProvider, PROJECT, REGION), Clock.systemUTC())) {
+      InetSocketAddress addr = transientProxy.start();
+      BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+      SslContext clientSsl = SslContextBuilder.forClient().trustManager(serverCert).build();
+      Bootstrap b = new Bootstrap()
+          .group(testGroup)
+          .channel(NioSocketChannel.class)
+          .handler(new ChannelInitializer<SocketChannel>() {
+            @Override
+            protected void initChannel(SocketChannel ch) {
+              ch.pipeline().addLast(clientSsl.newHandler(
+                  ch.alloc(), addr.getHostString(), addr.getPort()));
+              ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
+              ch.pipeline().addLast(MqttEncoder.INSTANCE);
+              ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
+                @Override
+                protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
+                  clientInbox.add(msg);
+                }
+              });
+            }
+          });
+      Channel client = b.connect(addr).sync().channel();
+      try {
+        String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+            Instant.now(), Instant.now().plusSeconds(3600));
+        client.writeAndFlush(buildConnect(
+            MqttVersion.MQTT_3_1_1,
+            "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                + REGISTRY + "/devices/AHU-1",
+            jwt,
+            true));
+        MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+        assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE,
+            connAck.variableHeader().connectReturnCode());
+      } finally {
+        client.close().sync();
+      }
+    }
+  }
+
+  @Test
+  void enforcesPreAuthPacketCapAndUpgradesDecoderAfterConnAck() throws Exception {
+    // 1. Oversized pre-auth CONNECT (>64 KB) must be rejected and close the socket.
+    BlockingQueue<MqttMessage> oversizedInbox = new LinkedBlockingQueue<>();
+    Channel oversizedClient = connectOneWayTlsClient(oversizedInbox);
+    try {
+      String halfPayload = "x".repeat(34 * 1024);
+      MqttConnectMessage oversizedConnect = new MqttConnectMessage(
+          new MqttFixedHeader(MqttMessageType.CONNECT, false, MqttQoS.AT_MOST_ONCE, false, 0),
+          new MqttConnectVariableHeader(
+              MqttVersion.MQTT_3_1_1.protocolName(), MqttVersion.MQTT_3_1_1.protocolLevel(),
+              true, true, false, 0, false, true, 60),
+          new MqttConnectPayload(
+              "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                  + REGISTRY + "/devices/AHU-1",
+              null, null, halfPayload, halfPayload.getBytes(StandardCharsets.UTF_8)));
+      oversizedClient.writeAndFlush(oversizedConnect);
+      assertTrue(oversizedClient.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to close connection on oversized pre-auth CONNECT");
+      assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      oversizedClient.close().sync();
+    }
+
+    // 2. Post-CONNACK publish larger than 64 KB must succeed after decoder upgrades to 10 MB.
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      client.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          connAck.variableHeader().connectReturnCode());
+      poll(brokerReceived); // consume broker CONNECT
+
+      String largePayload = "a".repeat(
+          MqttProxySessionHandler.PRE_AUTH_MAX_MQTT_PACKET_BYTES + 16_384);
+      client.writeAndFlush(buildPublish(
+          "/devices/AHU-1/events/pointset", MqttQoS.AT_LEAST_ONCE, 42, largePayload));
+
+      MqttPublishMessage brokerPub = (MqttPublishMessage) poll(brokerReceived);
+      try {
+        assertEquals("/r/" + REGISTRY + "/d/AHU-1/events/pointset",
+            brokerPub.variableHeader().topicName());
+        assertEquals(largePayload.length(), brokerPub.payload().readableBytes());
+      } finally {
+        brokerPub.release();
+      }
+      MqttPubAckMessage pubAck = (MqttPubAckMessage) poll(clientInbox);
+      assertEquals(42, pubAck.variableHeader().messageId());
+    } finally {
+      client.close().sync();
+    }
+  }
+
+  @Test
+  void closesSessionOnUnexpectedClientOrBrokerPacketTypes() throws Exception {
+    // 1. Whitelisted PINGREQ works, but unexpected client-sent SUBACK closes the session.
+    BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+    Channel client = connectOneWayTlsClient(clientInbox);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      client.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(clientInbox)).variableHeader().connectReturnCode());
+      poll(brokerReceived); // CONNECT
+
+      client.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+          MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0)));
+      assertEquals(MqttMessageType.PINGREQ, poll(brokerReceived).fixedHeader().messageType());
+      assertEquals(MqttMessageType.PINGRESP, poll(clientInbox).fixedHeader().messageType());
+
+      // Client sending SUBACK is disallowed client->broker; proxy must drop and close.
+      client.writeAndFlush(new MqttSubAckMessage(
+          new MqttFixedHeader(MqttMessageType.SUBACK, false, MqttQoS.AT_MOST_ONCE, false, 0),
+          MqttMessageIdVariableHeader.from(7),
+          new MqttSubAckPayload(0)));
+      assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to close session on unexpected client SUBACK");
+      assertNull(brokerReceived.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      client.close().sync();
+    }
+
+    // 2. Unexpected broker-sent PINGREQ closes the session without reaching the client.
+    BlockingQueue<MqttMessage> clientInbox2 = new LinkedBlockingQueue<>();
+    Channel client2 = connectOneWayTlsClient(clientInbox2);
+    try {
+      String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+          Instant.now(), Instant.now().plusSeconds(3600));
+      client2.writeAndFlush(buildConnect(
+          MqttVersion.MQTT_3_1_1,
+          "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+              + REGISTRY + "/devices/AHU-1",
+          jwt,
+          true));
+      assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+          ((MqttConnAckMessage) poll(clientInbox2)).variableHeader().connectReturnCode());
+      poll(brokerReceived); // CONNECT
+
+      Channel brokerSide = brokerActiveClient.get();
+      assertNotNull(brokerSide);
+      brokerSide.writeAndFlush(new MqttMessage(new MqttFixedHeader(
+          MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0)));
+      assertTrue(client2.closeFuture().await(5, TimeUnit.SECONDS),
+          "Expected proxy to close session on unexpected broker PINGREQ");
+      assertNull(clientInbox2.poll(200, TimeUnit.MILLISECONDS));
+    } finally {
+      client2.close().sync();
+    }
+  }
+
+  @Test
+  void reloadsServerSslContextWhenCertificateRotatesOnDisk() throws Exception {
+    KeyPair initialKp = generateRsaKeyPair();
+    X509Certificate initialCert = selfSignCert(initialKp, "SHA256withRSA", "CN=localhost");
+    Path frontendCertPath = tempDir.resolve("frontend.crt");
+    Path frontendKeyPath = tempDir.resolve("frontend.key");
+    Files.writeString(frontendCertPath, toPem(initialCert));
+    Files.writeString(frontendKeyPath, toPem(initialKp.getPrivate()));
+
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    DeviceAuthProvider authProvider = (reg, dev) -> {
+      DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+      if (record == null) {
+        throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+      }
+      return record;
+    };
+    ProxyConfig rotConfig = new ProxyConfig(
+        "127.0.0.1", 0, frontendCertPath, frontendKeyPath,
+        "127.0.0.1", brokerPort, true, certPath, certPath, keyPath,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 4);
+
+    try (MqttJwtProxy rotProxy = new MqttJwtProxy(
+        rotConfig,
+        new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC()),
+        Clock.systemUTC(),
+        50L)) {
+      InetSocketAddress rotAddr = rotProxy.start();
+
+      // 1. Rotate frontend cert/key on disk to a brand-new keypair without restarting proxy.
+      KeyPair rotatedKp = generateRsaKeyPair();
+      X509Certificate rotatedCert = selfSignCert(rotatedKp, "SHA256withRSA", "CN=localhost");
+      Files.writeString(frontendCertPath, toPem(rotatedCert));
+      Files.writeString(frontendKeyPath, toPem(rotatedKp.getPrivate()));
+
+      // 2. Poll briefly until a client trusting ONLY rotatedCert completes TLS + MQTT CONNACK.
+      SslContext rotatedClientSsl = SslContextBuilder.forClient()
+          .trustManager(rotatedCert)
+          .build();
+      boolean connectedWithRotatedCert = false;
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (System.nanoTime() < deadlineNanos && !connectedWithRotatedCert) {
+        BlockingQueue<MqttMessage> inbox = new LinkedBlockingQueue<>();
+        Bootstrap b = new Bootstrap()
+            .group(testGroup)
+            .channel(NioSocketChannel.class)
+            .handler(new ChannelInitializer<SocketChannel>() {
+              @Override
+              protected void initChannel(SocketChannel ch) {
+                ch.pipeline().addLast(rotatedClientSsl.newHandler(
+                    ch.alloc(), rotAddr.getHostString(), rotAddr.getPort()));
+                ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
+                ch.pipeline().addLast(MqttEncoder.INSTANCE);
+                ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
+                  @Override
+                  protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
+                    inbox.add(msg);
+                  }
+                });
+              }
+            });
+        Channel client = b.connect(rotAddr).sync().channel();
+        try {
+          String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+              Instant.now(), Instant.now().plusSeconds(3600));
+          client.writeAndFlush(buildConnect(
+              MqttVersion.MQTT_3_1_1,
+              "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                  + REGISTRY + "/devices/AHU-1",
+              jwt,
+              true));
+          MqttMessage resp = inbox.poll(300, TimeUnit.MILLISECONDS);
+          if (resp instanceof MqttConnAckMessage ack
+              && ack.variableHeader().connectReturnCode()
+                  == MqttConnectReturnCode.CONNECTION_ACCEPTED) {
+            connectedWithRotatedCert = true;
+            poll(brokerReceived); // consume broker CONNECT
+          }
+        } finally {
+          client.close().sync();
+        }
+        if (!connectedWithRotatedCert) {
+          Thread.sleep(100);
+        }
+      }
+      assertTrue(connectedWithRotatedCert,
+          "Expected proxy to hot-reload rotated server certificate without restart");
+    }
+  }
+
+  @Test
   void configParsingFailsFastOnUnknownOrMissingFlags() {
     assertThrows(IllegalArgumentException.class,
         () -> ProxyConfig.fromArgs(new String[] {"--unknown_flag=1"}));

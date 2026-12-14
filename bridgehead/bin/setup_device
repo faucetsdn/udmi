@@ -62,9 +62,13 @@ REGISTRY_ID=$(docker exec -i validator jq -r '.registry_id // empty' < "$SITE_CO
 CLOUD_REGION=$(docker exec -i validator jq -r '.cloud_region // empty' < "$SITE_CONFIG")
 [[ -n "$CLOUD_REGION" ]] || fail "cloud_region not defined in '$SITE_CONFIG'."
 
-PROJECT_ID=$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' proxy 2>/dev/null \
-    | sed -n 's/^--project_id=//p' | head -n 1 || true)
-[[ -n "$PROJECT_ID" ]] || fail "Active proxy container is missing --project_id configuration. Restart Bridgehead with 'bin/start_bridgehead'."
+SITE_PROJECT_ID=$(docker exec -i validator jq -r '.project_id // empty' < "$SITE_CONFIG")
+ENV_PROJECT_ID=""
+if [[ -f "$UDMI_ROOT/bridgehead/.env" ]]; then
+    ENV_PROJECT_ID=$(grep -E '^PROJECT_ID=' "$UDMI_ROOT/bridgehead/.env" | tail -n 1 | cut -d= -f2- || true)
+fi
+PROJECT_ID="${PROJECT_ID:-${SITE_PROJECT_ID:-${ENV_PROJECT_ID:-}}}"
+[[ -n "$PROJECT_ID" ]] || fail "PROJECT_ID is not defined in environment, '$SITE_CONFIG', or '$UDMI_ROOT/bridgehead/.env'. Restart Bridgehead with 'bin/start_bridgehead'."
 
 CA_FILE="$SITE_MODEL_PATH/reflector/ca.crt"
 [[ -f "$CA_FILE" ]] || fail "Broker CA certificate '$CA_FILE' not found."
@@ -80,7 +84,12 @@ TARGET_METADATA="$TARGET_DIR/metadata.json"
 generate_missing_keypair() {
     [[ -f "$TARGET_METADATA" ]] || fail "No device keys found and metadata file '$TARGET_METADATA' does not exist."
     local auth_type
-    auth_type=$(docker exec -i validator jq -r '.cloud.auth_type // empty' < "$TARGET_METADATA")
+    if [[ -f "$SITE_MODEL_PATH/site_defaults.json" ]]; then
+        auth_type=$(docker exec validator jq -r -s '.[0] * .[1] | .cloud.auth_type // empty' \
+            "site_model/site_defaults.json" "site_model/devices/$TARGET_ID/metadata.json")
+    else
+        auth_type=$(docker exec -i validator jq -r '.cloud.auth_type // empty' < "$TARGET_METADATA")
+    fi
     case "$auth_type" in
         RS256|RS256_X509|ES256|ES256_X509)
             echo "=== Generating $auth_type keypair for '$TARGET_ID' ==="

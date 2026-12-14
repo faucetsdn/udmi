@@ -81,4 +81,9 @@ for SITE in "${SITES[@]}"; do
     fi
 done
 
+if [ $# -eq 0 ]; then
+    echo "Running DBO merge unit tests..."
+    python3 -m unittest discover -s "$ROOT_DIR/tests" -p "test_dbo_merge*.py" || RET=1
+fi
+
 exit $RET

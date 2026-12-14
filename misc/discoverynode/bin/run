@@ -43,7 +43,7 @@ project=$(cut -d'/' -f4 <<< $target)
 namespace=$(cut -d'/' -f5 <<< $target)
 substitutions=
 
-if [[ $provider == gbos ]]; then
+if [[ $provider == gref ]]; then
   
   if [[ -n $namespace ]]; then
     actual_registry=$registry_id~$namespace

@@ -158,6 +158,9 @@ elif [[ $iot_provider == jwt ]]; then
         gateway_id=$(jq -r .gateway.gateway_id "$site_model/devices/$device_id/metadata.json") || true
         [[ -z $gateway_id || $gateway_id == null ]] || target_id=$gateway_id
     fi
+    if [[ ! -f $ENDPOINT_TMP ]]; then
+        client_id=\"projects/$project_target/locations/$cloud_region/registries/$registry_actual/devices/$target_id\"
+    fi
 elif [[ $iot_provider == mqtt ]]; then
     [[ -n $broker_hostname ]] || broker_hostname=$project_target
     gateway_id=$(jq -r .gateway.gateway_id $site_model/devices/$device_id/metadata.json) || true

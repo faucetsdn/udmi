@@ -5,8 +5,14 @@ UDMI_ROOT=$(dirname $0)/..
 
 source $UDMI_ROOT/etc/shell_common.sh
 
+reflector_only=false
+if [[ "${1:-}" == "--reflector-only" ]]; then
+    reflector_only=true
+    shift
+fi
+
 if [[ $# != 1 && $# != 2 ]]; then
-    echo Usage: $0 site_model [registry_id]
+    echo "Usage: $0 [--reflector-only] site_model [registry_id]"
     false
 fi
 
@@ -77,16 +83,18 @@ if [[ -n ${UDMI_ALT_REGISTRY:-} && "$has_explicit_registry" == false ]]; then
     configure_registry "$UDMI_ALT_REGISTRY"
 fi
 
-# Provision device clients with cloud auth configured
-for device_dir in "$site_path"/devices/*; do
-    if [[ -d "$device_dir" ]]; then
-        device_id=$(basename "$device_dir")
-        metadata_file="$device_dir/metadata.json"
-        if [[ -f "$metadata_file" ]] && jq -e '.cloud.auth_type != null' "$metadata_file" >/dev/null 2>&1; then
-            $UDMI_ROOT/bin/mosquctl_device "$site_path" "$device_id" 2>/dev/null || true
+if [[ "$reflector_only" != "true" ]]; then
+    # Provision device clients with cloud auth configured
+    for device_dir in "$site_path"/devices/*; do
+        if [[ -d "$device_dir" ]]; then
+            device_id=$(basename "$device_dir")
+            metadata_file="$device_dir/metadata.json"
+            if [[ -f "$metadata_file" ]] && jq -e '.cloud.auth_type != null' "$metadata_file" >/dev/null 2>&1; then
+                $UDMI_ROOT/bin/mosquctl_device "$site_path" "$device_id" 2>/dev/null || true
+            fi
         fi
-    fi
-done
+    done
+fi
 
 echo Registered sites:
 $MOSQUITTO_CTRL listClients | fgrep /r/UDMI-REFLECT/d/
