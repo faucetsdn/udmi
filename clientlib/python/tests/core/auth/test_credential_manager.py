@@ -5,11 +5,14 @@ This module tests the credential lifecycle management, including key generation,
 rotation, and certificate creation.
 """
 
-import ssl
-from unittest.mock import MagicMock, patch, ANY
+from unittest.mock import MagicMock, patch
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa, ec
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from src.udmi.core.auth.credential_manager import CredentialManager
 from src.udmi.core.auth.intf.crypto_algo import CryptoAlgorithm
@@ -145,26 +148,43 @@ def test_rotate_credentials_verification_failure(manager, mock_store):
 
 
 def test_sign_rsa(manager):
-    """Verifies RSA signing delegation."""
-    mock_rsa_key = MagicMock(spec=rsa.RSAPrivateKey)
-    mock_rsa_key.sign.return_value = b"signature"
-    manager._get_private_key_obj = MagicMock(return_value=mock_rsa_key)
+    """Verifies RSA signing produces a valid PKCS#1 v1.5 SHA-256 signature."""
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    manager._get_private_key_obj = MagicMock(return_value=rsa_key)
+    payload = b"test-rsa-payload"
 
-    sig = manager.sign(b"payload")
+    sig = manager.sign(payload)
 
-    assert sig == b"signature"
-    mock_rsa_key.sign.assert_called_once()
+    rsa_key.public_key().verify(sig, payload, padding.PKCS1v15(), hashes.SHA256())
 
 
-def test_sign_ec(manager):
-    """Verifies EC signing delegation."""
+def test_sign_ec_returns_raw_jws_r_s(manager):
+    """Verifies ES256 signing returns RFC 7515 64-byte raw R || S, not DER."""
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    manager._get_private_key_obj = MagicMock(return_value=ec_key)
+    payload = b"test-es256-payload"
+
+    sig = manager.sign(payload)
+
+    assert len(sig) == 64
+    r_val = int.from_bytes(sig[:32], "big")
+    s_val = int.from_bytes(sig[32:], "big")
+    der_sig = encode_dss_signature(r_val, s_val)
+    ec_key.public_key().verify(der_sig, payload, ec.ECDSA(hashes.SHA256()))
+
+
+def test_sign_ec_preserves_leading_zero_padding(manager):
+    """Verifies small r/s values are zero-padded to exact 32 bytes each."""
     mock_ec_key = MagicMock(spec=ec.EllipticCurvePrivateKey)
-    mock_ec_key.sign.return_value = b"signature"
+    mock_ec_key.curve = ec.SECP256R1()
+    mock_ec_key.sign.return_value = encode_dss_signature(1, 2)
     manager._get_private_key_obj = MagicMock(return_value=mock_ec_key)
 
     sig = manager.sign(b"payload")
 
-    assert sig == b"signature"
+    assert len(sig) == 64
+    assert sig[:32] == (1).to_bytes(32, "big")
+    assert sig[32:] == (2).to_bytes(32, "big")
     mock_ec_key.sign.assert_called_once()
 
 
