@@ -136,7 +136,11 @@ class CredentialManager(Signer):
         return self.algorithm.get_jwt_algorithm_name()
 
     def sign(self, payload: bytes) -> bytes:
-        """Cryptographically signs the payload using the managed key."""
+        """Cryptographically signs the payload using the managed key.
+
+        For ECDSA keys, returns JWS raw R || S (IEEE P1363) bytes rather than
+        ASN.1 DER.
+        """
         private_key = self._get_private_key_obj()
 
         if isinstance(private_key, rsa.RSAPrivateKey):
