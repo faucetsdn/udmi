@@ -1,0 +1,10 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2026-09-22T08:00:01Z",
+  "blobs": {
+    "tls_client_key": {
+      "phase": "fetch",
+      "generation": "2026-09-22T08:00:00Z"
+    }
+  }
+}
