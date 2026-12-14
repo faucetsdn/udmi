@@ -145,7 +145,7 @@ class SessionManager:
         os.makedirs(os.path.join(run_dir, "out"), exist_ok=True)
 
         project_spec = f"//mqtt/localhost:{mqtt_port}"
-        connection_url = f"mqtt://rocket:monkey@localhost:{mqtt_port}"
+        connection_url = f"mqtts://rocket:monkey@localhost:{mqtt_port}"
 
         # Build filter flags
         exclude_list: List[str] = []
