@@ -445,12 +445,12 @@ class UUFIProvider:
 
     def _configure_mqtt_tls(self, client: Any) -> None:
         """Configures strict TLS certificate verification against ca.crt or system CAs."""
+        needs_tls = self.use_tls or self.port == 8883
+        if not needs_tls:
+            return
         ca_cert = find_ca_file(self.site_model)
         cert_pair = find_cert_file(self.site_model)
         has_ca = bool(ca_cert and os.path.exists(ca_cert))
-        needs_tls = self.use_tls or self.port == 8883 or has_ca
-        if not needs_tls:
-            return
         if has_ca:
             if cert_pair:
                 client.tls_set(

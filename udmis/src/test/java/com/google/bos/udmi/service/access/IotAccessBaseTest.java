@@ -196,4 +196,82 @@ class IotAccessBaseTest {
     assertEquals(true, elapsedMs < 800,
         "Expected fast-fail without 1s retry sleep, elapsed=" + elapsedMs + "ms");
   }
+
+  @Test
+  public void localProviderUpdateConfigThrowsConcurrentModificationOnCasMismatchAndCreateRace() {
+    LocalIotAccessProvider provider = new LocalIotAccessProvider(new IotAccess());
+    Envelope env = new Envelope();
+    env.deviceRegistryId = "ZZ-TRI-FECTA";
+    env.deviceId = "LOCAL-CAS-CREATE-1";
+
+    // Initial write with null version creates version 1
+    ConfigUpdateResult first = provider.updateConfig(env, "{\"v\":1}", null);
+    assertEquals(1L, first.version());
+
+    // Stale explicit version must throw ConcurrentModificationException (not IllegalStateException)
+    assertThrows(ConcurrentModificationException.class,
+        () -> provider.updateConfig(env, "{\"v\":2}", 99L));
+
+    // Initial-create race (version == null when entry already exists) must also throw
+    assertThrows(ConcurrentModificationException.class,
+        () -> provider.updateConfig(env, "{\"stale_create\":true}", null));
+
+    // Existing entry must remain intact at version 1
+    assertEquals(1L, provider.fetchConfig(env.deviceRegistryId, env.deviceId).getKey());
+    assertEquals("{\"v\":1}", provider.fetchConfig(env.deviceRegistryId, env.deviceId).getValue());
+  }
+
+  @Test
+  public void localProviderModifyConfigWithVersionFailsFastOnMidFlightCasRace() {
+    LocalIotAccessProvider provider = new LocalIotAccessProvider(new IotAccess());
+    Envelope env = new Envelope();
+    env.deviceRegistryId = "ZZ-TRI-FECTA";
+    env.deviceId = "LOCAL-CAS-RACE-1";
+
+    provider.updateConfig(env, "{\"v\":1}", null);
+
+    AtomicInteger mungerCalls = new AtomicInteger();
+    long startMs = System.currentTimeMillis();
+    ConfigConflictException thrown = assertThrows(ConfigConflictException.class,
+        () -> provider.modifyConfigWithVersion(env, 1L, prev -> {
+          if (mungerCalls.incrementAndGet() == 1) {
+            // Simulate concurrent writer advancing version from 1 -> 2 before checkedUpdate runs
+            provider.updateConfig(env, "{\"concurrent\":true}", 1L);
+          }
+          return "{\"mine\":true}";
+        }));
+    long elapsedMs = System.currentTimeMillis() - startMs;
+
+    assertEquals(2L, thrown.getActualVersion());
+    assertEquals(1, mungerCalls.get(), "Expected zero retry iterations on CAS conflict");
+    assertEquals(true, elapsedMs < 800,
+        "Expected fast-fail without 1s retry sleep, elapsed=" + elapsedMs + "ms");
+  }
+
+  @Test
+  public void localProviderModifyConfigWithVersionFailsFastOnInitialCreateRace() {
+    LocalIotAccessProvider provider = new LocalIotAccessProvider(new IotAccess());
+    Envelope env = new Envelope();
+    env.deviceRegistryId = "ZZ-TRI-FECTA";
+    env.deviceId = "LOCAL-CREATE-RACE-1";
+
+    AtomicInteger mungerCalls = new AtomicInteger();
+    long startMs = System.currentTimeMillis();
+    ConfigConflictException thrown = assertThrows(ConfigConflictException.class,
+        () -> provider.modifyConfigWithVersion(env, 0L, prev -> {
+          if (mungerCalls.incrementAndGet() == 1) {
+            // Simulate concurrent initial create advancing null -> 1 before checkedUpdate runs
+            provider.updateConfig(env, "{\"first_writer\":true}", null);
+          }
+          return "{\"second_writer\":true}";
+        }));
+    long elapsedMs = System.currentTimeMillis() - startMs;
+
+    assertEquals(1L, thrown.getActualVersion());
+    assertEquals(1, mungerCalls.get(), "Expected zero retry iterations on initial-create conflict");
+    assertEquals(true, elapsedMs < 800,
+        "Expected fast-fail without 1s retry sleep, elapsed=" + elapsedMs + "ms");
+    assertEquals("{\"first_writer\":true}",
+        provider.fetchConfig(env.deviceRegistryId, env.deviceId).getValue());
+  }
 }

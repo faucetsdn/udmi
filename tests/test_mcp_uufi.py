@@ -98,6 +98,31 @@ class TestUUFIProvider(unittest.TestCase):
         )
         mock_client.tls_insecure_set.assert_not_called()
 
+    def test_plaintext_mqtt_does_not_force_tls_when_ca_exists(self):
+        """Verifies explicit mqtt:// stays plaintext even when ca.crt exists on disk."""
+        with tempfile.NamedTemporaryFile(suffix=".crt") as ca_file:
+            with patch("mcp.uufi.provider.find_ca_file", return_value=ca_file.name), patch(
+                "mcp.uufi.provider.find_cert_file", return_value=None
+            ):
+                plain_client = MagicMock()
+                p_plain = UUFIProvider(project_spec="mqtt://localhost:1883", auto_connect=False)
+                p_plain._configure_mqtt_tls(plain_client)
+                plain_client.tls_set.assert_not_called()
+
+                port8883_client = MagicMock()
+                p_8883 = UUFIProvider(project_spec="mqtt://localhost:8883", auto_connect=False)
+                p_8883._configure_mqtt_tls(port8883_client)
+                port8883_client.tls_set.assert_called_once_with(
+                    ca_certs=ca_file.name, cert_reqs=ssl.CERT_REQUIRED
+                )
+
+                mqtts_dyn_client = MagicMock()
+                p_mqtts = UUFIProvider(project_spec="mqtts://localhost:46432", auto_connect=False)
+                p_mqtts._configure_mqtt_tls(mqtts_dyn_client)
+                mqtts_dyn_client.tls_set.assert_called_once_with(
+                    ca_certs=ca_file.name, cert_reqs=ssl.CERT_REQUIRED
+                )
+
     def test_topic_formatting_and_subfolder_allowlist(self):
         """Verifies canonical topic formatting and rejection of nonexistent 'status' subFolder."""
         self.assertEqual(self.provider.get_topic("config", "udmi"), "/uufi/c/config/udmi")

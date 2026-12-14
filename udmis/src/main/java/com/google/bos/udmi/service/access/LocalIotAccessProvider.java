@@ -8,11 +8,12 @@ import com.google.bos.udmi.service.core.ComponentName;
 import com.google.common.collect.ImmutableSet;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Optional;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -118,10 +119,13 @@ public class LocalIotAccessProvider extends IotAccessBase {
   public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
     String deviceId = envelope.deviceId;
     Entry<Long, String> entry = DEVICE_CONFIGS.get(deviceId);
-    if (version != null && (entry == null || !entry.getKey().equals(version))) {
-      throw new IllegalStateException("Config version mismatch");
+    Long currentVersion = entry != null ? entry.getKey() : null;
+    if (!Objects.equals(version, currentVersion)) {
+      throw new ConcurrentModificationException(
+          format("Config version mismatch for %s (expected %s, actual %s)",
+              deviceId, version, currentVersion));
     }
-    long previous = Optional.ofNullable(entry).orElse(new SimpleEntry<>(0L, "")).getKey();
+    long previous = currentVersion != null ? currentVersion : 0L;
     long nextVersion = previous + 1L;
     DEVICE_CONFIGS.put(deviceId, new SimpleEntry<>(nextVersion, config));
     return new ConfigUpdateResult(config, nextVersion);
