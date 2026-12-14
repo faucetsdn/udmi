@@ -16,6 +16,5 @@ class IotAccess(DataModel):
     name: Optional[str] = None
     provider: Optional[IotProvider] = None
     project_id: Optional[str] = None
-    profile_sec: Optional[int] = None
     options: Optional[str] = None
     endpoint: Optional[EndpointConfiguration] = None

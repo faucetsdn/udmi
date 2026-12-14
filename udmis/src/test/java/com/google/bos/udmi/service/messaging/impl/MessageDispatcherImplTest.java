@@ -62,6 +62,7 @@ public class MessageDispatcherImplTest {
     dispatcher.activate();
     Assertions.assertTrue(dispatcher.isActive());
     assertThrows(Exception.class, dispatcher::activate);
+    dispatcher.shutdown();
   }
 
   @Test
@@ -84,6 +85,7 @@ public class MessageDispatcherImplTest {
     assertEquals(1, dispatcher.getHandlerCount(GatewayConfig.class), "processed GatewayConfig");
     assertEquals(0, dispatcher.getHandlerCount(DiscoveryConfig.class), "processed DiscoveryConfig");
     assertEquals(2, devNullCapture.size());
+    dispatcher.shutdown();
   }
 
   @Test
@@ -109,6 +111,7 @@ public class MessageDispatcherImplTest {
 
     DiscoveryConfig received = future.get(GET_TIMEOUT_SEC, TimeUnit.SECONDS);
     Envelope receivedEnv = envFuture.get(GET_TIMEOUT_SEC, TimeUnit.SECONDS);
+    dispatcher.shutdown();
     assertNotNull(received);
     assertEquals("model", receivedEnv.subSetKey);
     assertEquals(null, receivedEnv.deviceId);
@@ -138,6 +141,7 @@ public class MessageDispatcherImplTest {
     reversed.withEnvelope(env).publish(rawPayload);
 
     Object received = future.get(GET_TIMEOUT_SEC, TimeUnit.SECONDS);
+    dispatcher.shutdown();
     assertEquals(true, received instanceof Map, "Expected raw Map without POJO coercion");
     assertEquals("300", ((Map<?, ?>) received).get("min_loglevel"));
   }

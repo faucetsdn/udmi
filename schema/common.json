@@ -48,8 +48,7 @@
         "gbos",
         "gref",
         "etcd",
-        "jwt",
-        "clearblade"
+        "jwt"
       ],
       "$presentation": {
         "display": "show",

@@ -93,25 +93,33 @@ registry_prefix=
 project_id=${project_spec##*/}
 udmi_namespace=
 quoted_namespace=null
+broker_hostname=
 if [[ $project_spec =~ ^// ]]; then
     no_prefix=${project_spec#//}
     iot_provider=\"${no_prefix%%/*}\"
     no_provider=${no_prefix#*/}
     project_id=${no_provider%%/*}
     udmi_namespace=${no_provider#$project_id}
-    if [[ $project_id == *:* ]]; then
-        [[ -n ${broker_hostname:-} ]] || broker_hostname=$project_id
-        project_id=${project_id%:*}
-    fi
     [[ -n $udmi_namespace ]] && registry_prefix=${udmi_namespace#/}~
     [[ -n $udmi_namespace ]] && quoted_namespace=\"${udmi_namespace#/}\"
 elif [[ $project_spec =~ @ ]]; then
     iot_provider=\"jwt\"
     broker_hostname=${project_spec#*@}
     project_id=${project_spec%@*}
-    project_id=${project_id}
 else
     iot_provider=\"gcp\"
+fi
+
+if [[ $project_id == *@* ]]; then
+    broker_hostname=${project_id#*@}
+    project_id=${project_id%@*}
+fi
+if [[ $project_id == *:* ]]; then
+    [[ -n $broker_hostname ]] || broker_hostname=$project_id
+    project_id=${project_id%:*}
+fi
+if [[ $broker_hostname == *:* ]]; then
+    broker_hostname=${broker_hostname%:*}
 fi
 
 client_id=\"projects/$project_id/locations/$cloud_region/registries/$registry_prefix$registry_id$registry_suffix/devices/$device_id\"
@@ -119,23 +127,22 @@ topic_prefix=null
 auth_provider=null
 transport=null
 
-if [[ $iot_provider == \"clearblade\" ]]; then
-    broker_hostname=${cloud_region}-mqtt.clearblade.com
-elif [[ $iot_provider == \"gref\" ]]; then
-    broker_hostname=mqtt.bos.goog
+if [[ $iot_provider == \"gref\" ]]; then
+    [[ -n $broker_hostname ]] || broker_hostname=mqtt.bos.goog
 elif [[ $iot_provider == \"mqtt\" ]]; then
-    broker_hostname=$project_id
-    if [[ $broker_hostname == *:* ]]; then
-        broker_hostname=${broker_hostname%:*}
-    fi
+    [[ -n $broker_hostname ]] || broker_hostname=$project_id
     client_id=\"/r/$registry_prefix$registry_id$registry_suffix/d/$device_id\"
     hash_pass=$(sha256sum < $site_path/devices/$device_id/rsa_private.pkcs8)
     client_pass=${hash_pass:0:8}
     topic_prefix=$client_id
     auth_provider="{ \"basic\": { \"username\": $client_id, \"password\": \"$client_pass\" }}"
     transport=\"ssl\"
-elif [[ -z $broker_hostname ]]; then
-    broker_hostname=mqtt.googleapis.com
+elif [[ $iot_provider == \"jwt\" ]]; then
+    [[ -n $broker_hostname ]] || fail Missing broker hostname for jwt provider
+elif [[ $iot_provider == \"gcp\" ]]; then
+    [[ -n $broker_hostname ]] || broker_hostname=mqtt.googleapis.com
+else
+    fail Unsupported iot_provider $iot_provider
 fi
 
 port_line=""
