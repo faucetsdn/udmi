@@ -12,18 +12,26 @@ import java.io.FileReader;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.Security;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.function.Consumer;
 import javax.net.SocketFactory;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
+import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.openssl.PEMDecryptorProvider;
 import org.bouncycastle.openssl.PEMEncryptedKeyPair;
@@ -44,6 +52,7 @@ public class CertManager {
   private static final String X509_FACTORY = "X.509";
   private static final String X509_ALGORITHM = "X509";
   private static final JcaPEMKeyConverter converter;
+  private static final JcaPEMKeyConverter jcaKeyConverter = new JcaPEMKeyConverter();
 
   static {
     if (Security.getProvider(BOUNCY_CASTLE_PROVIDER) == null) {
@@ -132,44 +141,120 @@ public class CertManager {
   }
 
   /**
+   * Load an X.509 certificate from a PEM/DER file.
+   */
+  public static X509Certificate loadCertificate(File certFile) throws Exception {
+    try (InputStream stream = new FileInputStream(certFile)) {
+      return loadCertificate(stream);
+    }
+  }
+
+  /**
+   * Load an X.509 certificate from PEM text.
+   */
+  public static X509Certificate loadCertificate(String pemText) throws Exception {
+    if (pemText == null || pemText.isBlank()) {
+      throw new CertificateException("Certificate PEM content is empty");
+    }
+    try (InputStream stream = new ByteArrayInputStream(pemText.getBytes(StandardCharsets.UTF_8))) {
+      return loadCertificate(stream);
+    }
+  }
+
+  private static X509Certificate loadCertificate(InputStream certStream) throws Exception {
+    CertificateFactory certFactory = CertificateFactory.getInstance(X509_FACTORY);
+    try (BufferedInputStream bis = new BufferedInputStream(certStream)) {
+      X509Certificate cert = (X509Certificate) certFactory.generateCertificate(bis);
+      if (cert == null) {
+        throw new CertificateException("No X.509 certificate block found");
+      }
+      return cert;
+    }
+  }
+
+  /**
+   * Load an unencrypted PEM private key (PKCS#1 or PKCS#8) from a file.
+   */
+  public static PrivateKey loadPrivateKey(File keyFile) throws Exception {
+    return loadPrivateKey(keyFile, null);
+  }
+
+  /**
+   * Load a PEM private key (PKCS#1, PKCS#8, or encrypted PKCS#1) from a file.
+   */
+  public static PrivateKey loadPrivateKey(File keyFile, char[] password) throws Exception {
+    try (Reader keyReader = new FileReader(keyFile, StandardCharsets.UTF_8)) {
+      return loadPrivateKey(keyReader, password, keyFile.getAbsolutePath());
+    }
+  }
+
+  private static PrivateKey loadPrivateKey(Reader keyReader, char[] password, String sourceLabel)
+      throws Exception {
+    try (PEMParser pemParser = new PEMParser(keyReader)) {
+      Object pemObject = pemParser.readObject();
+      if (pemObject == null) {
+        throw new IllegalArgumentException("No PEM key block found in " + sourceLabel);
+      }
+      if (pemObject instanceof PEMEncryptedKeyPair keyPair) {
+        if (password == null) {
+          throw new IllegalArgumentException(
+              "Encrypted private key requires password: " + sourceLabel);
+        }
+        PEMDecryptorProvider decProv = new JcePEMDecryptorProviderBuilder().build(password);
+        return converter.getKeyPair(keyPair.decryptKeyPair(decProv)).getPrivate();
+      } else if (pemObject instanceof PEMKeyPair keyPair) {
+        return converter.getKeyPair(keyPair).getPrivate();
+      } else if (pemObject instanceof PrivateKeyInfo keyPair) {
+        return converter.getPrivateKey(keyPair);
+      }
+      throw new RuntimeException(format("Unknown pem file type %s from %s",
+          pemObject.getClass().getSimpleName(), sourceLabel));
+    }
+  }
+
+  /**
+   * Load a raw PEM public key ({@code PUBLIC KEY} / SubjectPublicKeyInfo block) as a JCA
+   * {@link PublicKey}.
+   */
+  public static PublicKey loadPublicKey(String pemText) throws Exception {
+    if (pemText == null || pemText.isBlank()) {
+      throw new IllegalArgumentException("Public key PEM content is empty");
+    }
+    try (PEMParser pemParser = new PEMParser(new StringReader(pemText))) {
+      Object pemObject = pemParser.readObject();
+      if (!(pemObject instanceof SubjectPublicKeyInfo spki)) {
+        String found = pemObject == null ? "none" : pemObject.getClass().getSimpleName();
+        throw new IllegalArgumentException(
+            "Expected PUBLIC KEY PEM block but found " + found);
+      }
+      X509EncodedKeySpec keySpec = new X509EncodedKeySpec(spki.getEncoded());
+      String oid = spki.getAlgorithm().getAlgorithm().getId();
+      if (X9ObjectIdentifiers.id_ecPublicKey.getId().equals(oid)) {
+        return KeyFactory.getInstance("EC").generatePublic(keySpec);
+      }
+      if (PKCSObjectIdentifiers.rsaEncryption.getId().equals(oid)) {
+        return KeyFactory.getInstance("RSA").generatePublic(keySpec);
+      }
+      return jcaKeyConverter.getPublicKey(spki);
+    }
+  }
+
+  /**
    * Get a certificate-backed socket factory.
    */
   public SSLSocketFactory getCertSocketFactory() throws Exception {
-    CertificateFactory certFactory = CertificateFactory.getInstance(X509_FACTORY);
-
-    InputStream caCertStream = caCrtFile != null
-        ? new FileInputStream(caCrtFile)
-        : new ByteArrayInputStream(caCertificate.getBytes());
-    final X509Certificate caCert;
-    try (BufferedInputStream bis = new BufferedInputStream(caCertStream)) {
-      caCert = (X509Certificate) certFactory.generateCertificate(bis);
-    }
-
-    InputStream clientCertStream = crtFile != null
-        ? new FileInputStream(crtFile)
-        : new ByteArrayInputStream(clientCertificate.getBytes());
-    final X509Certificate clientCert;
-    try (BufferedInputStream bis = new BufferedInputStream(clientCertStream)) {
-      clientCert = (X509Certificate) certFactory.generateCertificate(bis);
-    }
-
-    Reader keyReader = keyFile != null
-        ? new FileReader(keyFile)
-        : new StringReader(clientPrivateKey);
+    final X509Certificate caCert = caCrtFile != null
+        ? loadCertificate(caCrtFile)
+        : loadCertificate(caCertificate);
+    final X509Certificate clientCert = crtFile != null
+        ? loadCertificate(crtFile)
+        : loadCertificate(clientCertificate);
     final PrivateKey privateKey;
-    try (PEMParser pemParser = new PEMParser(keyReader)) {
-      Object pemObject = pemParser.readObject();
-      if (pemObject instanceof PEMEncryptedKeyPair keyPair) {
-        PEMDecryptorProvider decProv = new JcePEMDecryptorProviderBuilder().build(password);
-        privateKey = converter.getKeyPair(keyPair.decryptKeyPair(decProv)).getPrivate();
-      } else if (pemObject instanceof PEMKeyPair keyPair) {
-        privateKey = converter.getKeyPair(keyPair).getPrivate();
-      } else if (pemObject instanceof PrivateKeyInfo keyPair) {
-        privateKey = converter.getPrivateKey(keyPair);
-      } else {
-        throw new RuntimeException(format("Unknown pem file type %s from %s",
-            pemObject.getClass().getSimpleName(),
-            keyFile == null ? "" : keyFile.getAbsolutePath()));
+    if (keyFile != null) {
+      privateKey = loadPrivateKey(keyFile, password);
+    } else {
+      try (Reader keyReader = new StringReader(clientPrivateKey)) {
+        privateKey = loadPrivateKey(keyReader, password, "");
       }
     }
 
