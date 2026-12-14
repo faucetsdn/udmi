@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.x509.oid import NameOID
 
 from udmi.core.auth.intf.crypto_algo import CryptoAlgorithm
@@ -147,9 +148,15 @@ class CredentialManager(Signer):
                 hashes.SHA256()
             )
         if isinstance(private_key, ec.EllipticCurvePrivateKey):
-            return private_key.sign(
+            der_signature = private_key.sign(
                 payload,
                 ec.ECDSA(hashes.SHA256())
+            )
+            r_val, s_val = decode_dss_signature(der_signature)
+            num_bytes = (private_key.curve.key_size + 7) // 8
+            return (
+                r_val.to_bytes(num_bytes, "big")
+                + s_val.to_bytes(num_bytes, "big")
             )
         raise ValueError(f"Unsupported key type: {type(private_key)}")
 
