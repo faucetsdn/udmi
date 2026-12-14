@@ -372,7 +372,7 @@ class ModelDiscoveryHandlerTest implements MessageContinuation {
 
   @Test
   void usesProviderIdFromIotAccess() {
-    doReturn("clearblade").when(iotAccess).getProviderId(eq(TEST_REGISTRY));
+    doReturn("pubsub").when(iotAccess).getProviderId(eq(TEST_REGISTRY));
     CloudModel listResult = new CloudModel();
     listResult.device_ids = new HashMap<>();
     doReturn(listResult).when(iotAccess).listDevices(eq(TEST_REGISTRY), eq(null));
@@ -382,7 +382,7 @@ class ModelDiscoveryHandlerTest implements MessageContinuation {
     List<Envelope> outEnvelopes = publishEnvelopeCapture.getAllValues();
     assertEquals(4, outEnvelopes.size());
     for (Envelope out : outEnvelopes) {
-      assertEquals("clearblade", out.providerId);
+      assertEquals("pubsub", out.providerId);
     }
   }
 

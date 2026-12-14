@@ -24,7 +24,6 @@ gcloud container clusters get-credentials XXXXXXX --region us-central1 --project
 kubectl config get-contexts
 kubectl config use-context XXX_bos-test-dev_XXX
 kubectl config set-context --current --namespace=udmis
-kubectl create secret generic clearblade.json --from-file=clearblade.json=$HOME/creds/udmi-external-credentials.json
 kubectl create secret generic k8s-info --from-literal=context=$(kubectl config current-context)
 kubectl apply -f tmp/k8s_config.yaml
 kubectl apply -f etc/k8s_broker.yaml

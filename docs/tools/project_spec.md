@@ -26,7 +26,7 @@ The provider designates the primary IoT backend or protocol used by the tool.
   * `gref`: Uses reflector client through GCP PubSub.
   * `mqtt`: Uses reflector client through an MQTT broker.
   * `pubsub`: Uses direct access through PubSub (primarily for `validator`).
-  * *Other valid schema values*: `local`, `dynamic`, `implicit`, `zanzara`, `etcd`, `jwt`, `clearblade`.
+  * *Other valid schema values*: `local`, `dynamic`, `implicit`, `zanzara`, `etcd`, `jwt`.
 
 #### `project` (Group 3/4, Required)
 The project identifier is the core mandatory component of the spec. Its specific meaning depends heavily on the chosen `provider`.

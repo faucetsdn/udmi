@@ -37,7 +37,7 @@ def test_publish_mqtt_message_local(monkeypatch):
     )
 
 
-def test_publish_mqtt_message_cloud_clearblade(monkeypatch):
+def test_publish_mqtt_message_cloud_jwt(monkeypatch):
     mgr = SessionManager()
     mgr.get_session_info = MagicMock(return_value={})
 
@@ -53,16 +53,16 @@ def test_publish_mqtt_message_cloud_clearblade(monkeypatch):
         test_id="test_cloud",
         topic="events/pointset",
         payload='{"points": {}}',
-        target_spec="//clearblade/bos-platform-dev/faucetsdn",
+        target_spec="//jwt/bos-platform-dev@mqtt.bos.goog/faucetsdn",
         site_model="sites/udmi_site_model",
         device_id="AHU-1",
     )
 
     assert res["status"] == "PUBLISHED"
     assert res["is_cloud"] is True
-    assert res["provider"] == "clearblade"
+    assert res["provider"] == "jwt"
     mock_msg_conn_cls.assert_called_once_with(
-        conn_spec="//clearblade/bos-platform-dev/faucetsdn",
+        conn_spec="//jwt/bos-platform-dev@mqtt.bos.goog/faucetsdn",
         site_model="sites/udmi_site_model",
         device_id="AHU-1",
     )
