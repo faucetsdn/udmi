@@ -2,17 +2,18 @@
 
 Extends standard DiscoveryManager to natively handle both active protocol sweeps
 (BACnet, Ether, Passive) and TRACE-level packet streaming (PCAP) over
-events/streams.
+uploads/discovery.
 """
 
 import base64
 import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from udmi.constants import UDMI_VERSION
 from udmi.core.managers import DiscoveryManager
@@ -21,21 +22,37 @@ from udmi.schema import (
     Config,
     DiscoveryEvents,
     DiscoveryState,
+    DiscoveryUploads,
     Entry,
     FamilyDiscoveryConfig,
     FamilyDiscoveryState,
     State,
-    StreamsEvents,
 )
 from udmi.schema.common import Depth
 from udmi.schema.state_discovery_family import Phase as DiscoveryPhase
 
 try:
   from host_telemetry import check_safety_circuit_breaker
-  from pcap import capture_packets
+  from pcap import (
+      build_trace_bpf_filter,
+      capture_packets,
+      check_raw_socket_permission,
+      extract_bacnet_trace_observations,
+      resolve_gateway_ip,
+      run_bacnet_trace_whois_rounds,
+      validate_trace_interface,
+  )
 except ImportError:
   from edge.spotter.src.host_telemetry import check_safety_circuit_breaker
-  from edge.spotter.src.pcap import capture_packets
+  from edge.spotter.src.pcap import (
+      build_trace_bpf_filter,
+      capture_packets,
+      check_raw_socket_permission,
+      extract_bacnet_trace_observations,
+      resolve_gateway_ip,
+      run_bacnet_trace_whois_rounds,
+      validate_trace_interface,
+  )
 
 LOGGER = logging.getLogger("spotter_agent")
 
@@ -81,7 +98,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
   """Unified Discovery Manager for Spotter.
 
   Extends standard DiscoveryManager to handle active protocol sweeps and
-  TRACE packet streaming over events/streams with safety circuit breaker checks
+  TRACE packet streaming over uploads/discovery with circuit breaker checks
   and UDMI discovery phase lifecycle tracking (pending/active/stopped).
   """
 
@@ -89,9 +106,11 @@ class SpotterDiscoveryManager(DiscoveryManager):
       self,
       max_mem_pct: float = 85.0,
       provider_factories: Optional[Dict[str, Callable[[], Any]]] = None,
+      trace_flush_interval_sec: float = 5.0,
   ) -> None:
     super().__init__()
     self.max_mem_pct = max_mem_pct
+    self.trace_flush_interval_sec = float(trace_flush_interval_sec)
     self._provider_factories: Dict[str, Callable[[], Any]] = dict(
         provider_factories or {}
     )
@@ -100,6 +119,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
     self._active_runs: Dict[ScanKey, Tuple[object, Any]] = {}
     self._configured_scan_families: Dict[str, Optional[str]] = {}
     self._exclusive_providers: Dict[str, Any] = {}
+    self._trace_stop_events: Dict[ScanKey, threading.Event] = {}
     self._last_scan_times_by_key: Dict[ScanKey, float] = {}
     self._family_locks: Dict[str, threading.Lock] = {}
     self._family_locks_guard = threading.Lock()
@@ -135,6 +155,10 @@ class SpotterDiscoveryManager(DiscoveryManager):
       self._active_runs.clear()
       exclusive_to_close = list(self._exclusive_providers.values())
       self._exclusive_providers.clear()
+      trace_stops = list(self._trace_stop_events.values())
+
+    for stop_evt in trace_stops:
+      stop_evt.set()
 
     for provider in providers_to_stop:
       try:
@@ -331,6 +355,12 @@ class SpotterDiscoveryManager(DiscoveryManager):
     f_state.status = None
     return True
 
+  def _signal_trace_stop(self, scan_key: ScanKey) -> None:
+    """Signals active trace stop_event (caller holds _state_lock)."""
+    stop_evt = self._trace_stop_events.get(scan_key)
+    if stop_evt is not None:
+      stop_evt.set()
+
   def handle_config(self, config: Config) -> None:
     """Handles discovery config for families and named scans."""
     if not config.discovery:
@@ -362,6 +392,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           self._last_scan_times_by_key.pop(stale_key, None)
           self._configured_scan_families.pop(stale, None)
           active_run = self._active_runs.pop(stale_key, None)
+          self._signal_trace_stop(stale_key)
           if active_run is not None:
             providers_to_stop.append(active_run[1])
           state_updated = True
@@ -384,6 +415,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
           if not new_family:
             active_run = self._active_runs.pop(scan_key, None)
+            self._signal_trace_stop(scan_key)
             if active_run is not None:
               providers_to_stop.append(active_run[1])
             self._active_event_counts.pop(scan_key, None)
@@ -402,6 +434,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
           if family_changed:
             active_run = self._active_runs.pop(scan_key, None)
+            self._signal_trace_stop(scan_key)
             if active_run is not None:
               providers_to_stop.append(active_run[1])
             self._active_event_counts.pop(scan_key, None)
@@ -429,6 +462,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           self._last_scan_times_by_key.pop(stale_key, None)
           self._configured_scan_families.pop(stale, None)
           active_run = self._active_runs.pop(stale_key, None)
+          self._signal_trace_stop(stale_key)
           if active_run is not None:
             providers_to_stop.append(active_run[1])
         self._discovery_state.scans = None
@@ -970,8 +1004,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
       run_token: Optional[object] = None,
       trigger_on_exit: bool = True,
   ) -> None:
-    """Executes PCAP capture and streams chunks over events/streams."""
+    """Executes PCAP capture, BACnet Who-Is rounds, and uploads/discovery."""
     section, name = scan_key
+    scan_name = name if _SCAN_NAME_RE.match(name) else family
     status_category = (
         "discovery.family.scan" if section == "scans" else "discovery.family"
     )
@@ -1006,14 +1041,25 @@ class SpotterDiscoveryManager(DiscoveryManager):
         return
       if target_gen:
         f_state.generation = target_gen
+      if not f_state.generation:
+        f_state.generation = _format_generation(datetime.now(timezone.utc))
+      generation = f_state.generation
       f_state.active = True
       f_state.phase = DiscoveryPhase.active
+      f_state.active_count = 0
       f_state.status = _make_status(
           status_category,
           200,
           f"Starting trace capture for family '{family}'...",
       )
-    self.trigger_state_update()
+      whois_stop_event = threading.Event()
+      self._trace_stop_events[scan_key] = whois_stop_event
+    self.trigger_state_update(immediate=True)
+
+    whois_thread: Optional[threading.Thread] = None
+    whois_errors: List[BaseException] = []
+    start_emitted = False
+    chunk_count = 0
 
     try:
       trace_cfg = getattr(fam_config, "trace", None)
@@ -1021,147 +1067,348 @@ class SpotterDiscoveryManager(DiscoveryManager):
         trace_cfg = fam_config.get("trace")
 
       if isinstance(trace_cfg, dict):
-        interface = trace_cfg.get("interface") or "any"
+        raw_interface = trace_cfg.get("interface")
         filter_str = trace_cfg.get("filter") or ""
-        max_bytes = int(trace_cfg.get("max_bytes") or (10 * 1024 * 1024))
+        raw_max_bytes = trace_cfg.get("max_bytes")
+        exclude_capture_host = bool(
+            trace_cfg.get("exclude_capture_host", False)
+        )
       elif trace_cfg:
-        interface = getattr(trace_cfg, "interface", None) or "any"
+        raw_interface = getattr(trace_cfg, "interface", None)
         filter_str = getattr(trace_cfg, "filter", None) or ""
-        max_bytes = int(
-            getattr(trace_cfg, "max_bytes", None) or (10 * 1024 * 1024)
+        raw_max_bytes = getattr(trace_cfg, "max_bytes", None)
+        exclude_capture_host = bool(
+            getattr(trace_cfg, "exclude_capture_host", False)
         )
       else:
-        interface = (
-            getattr(fam_config, "interface", None)
-            or (
-                fam_config.get("interface")
-                if isinstance(fam_config, dict)
-                else None
-            )
-            or "any"
-        )
-        filter_str = (
-            getattr(fam_config, "filter", None)
-            or (
-                fam_config.get("filter")
-                if isinstance(fam_config, dict)
-                else None
-            )
-            or ""
-        )
-        max_bytes = int(
-            getattr(fam_config, "max_bytes", None)
-            or (
-                fam_config.get("max_bytes")
-                if isinstance(fam_config, dict)
-                else None
-            )
-            or (10 * 1024 * 1024)
-        )
+        raw_interface = None
+        filter_str = ""
+        raw_max_bytes = None
+        exclude_capture_host = False
 
-      max_duration_sec = int(
-          getattr(fam_config, "scan_duration_sec", None)
-          or (
-              fam_config.get("scan_duration_sec")
-              if isinstance(fam_config, dict)
-              else None
+      interface = validate_trace_interface(raw_interface)
+
+      raw_duration = getattr(fam_config, "scan_duration_sec", None)
+      if isinstance(fam_config, dict):
+        raw_duration = fam_config.get("scan_duration_sec")
+      if raw_duration is None or int(raw_duration) <= 0:
+        raise ValueError(
+            "scan_duration_sec must be explicitly set and > 0 for trace capture"
+        )
+      max_duration_sec = int(raw_duration)
+
+      if raw_max_bytes is None or int(raw_max_bytes) <= 0:
+        raise ValueError(
+            "trace.max_bytes must be explicitly set and > 0 for trace capture"
+        )
+      max_bytes = int(raw_max_bytes)
+
+      if family == "bacnet":
+        with self._state_lock:
+          exclusive_prov = self._exclusive_providers.pop(family, None)
+        if exclusive_prov is not None and callable(
+            getattr(exclusive_prov, "close", None)
+        ):
+          exclusive_prov.close()
+
+        # pylint: disable=import-outside-toplevel
+        from udmi.core.managers.localnet_manager import LocalnetManager
+
+        localnet = (
+            self._device.get_manager(LocalnetManager)
+            if self._device and hasattr(self._device, "get_manager")
+            else None
+        )
+        if localnet is not None:
+          bacnet_prov = getattr(localnet, "get_provider", lambda *_: None)(
+              "bacnet"
           )
-          or 60
+          if bacnet_prov is not None and callable(
+              getattr(bacnet_prov, "close", None)
+          ):
+            bacnet_prov.close()
+        check_raw_socket_permission()
+
+      gateway_ip = resolve_gateway_ip(
+          interface, require_interface_ip=exclude_capture_host
+      )
+      if not filter_str and family == "bacnet":
+        filter_str = "udp port 47808"
+      effective_filter = build_trace_bpf_filter(
+          filter_str,
+          exclude_capture_host=exclude_capture_host,
+          gateway_ip=gateway_ip,
       )
 
       LOGGER.info(
           "Spawning TRACE capture worker on '%s' (filter: '%s', max_duration:"
           " %ds, max_bytes: %d)",
           interface,
-          filter_str,
+          effective_filter,
           max_duration_sec,
           max_bytes,
       )
 
-      data_generator = capture_packets(
-          interface=interface,
-          filter_str=filter_str,
-          max_duration_sec=max_duration_sec,
-          max_bytes=max_bytes,
-      )
+      start_emitted = True
 
-      captured_chunks = []
-      for chunk in data_generator:
-        if check_safety_circuit_breaker(self.max_mem_pct):
-          LOGGER.warning(
-              "Safety circuit breaker triggered during trace capture. Halting"
-              " capture loop."
-          )
-          break
-        captured_chunks.append(chunk)
-      full_data = b"".join(captured_chunks)
+      discovered_routed_networks: Set[int] = set()
+      scan_round_timestamps: List[str] = []
+      bvll_tail = b""
 
-      LOGGER.info(
-          "Capture complete (%d bytes). Emitting StreamsEvents...",
-          len(full_data),
-      )
-      chunk_size = 128 * 1024  # 128KB chunks
-      total_bytes = len(full_data)
-      total_chunks = (
-          (total_bytes + chunk_size - 1) // chunk_size if total_bytes > 0 else 1
-      )
-      session_id = (
-          f"trace-{family}-{name}-{int(time.time())}"
-          if section == "scans"
-          else f"trace-{family}-{int(time.time())}"
-      )
+      def _start_whois_rounds() -> None:
+        nonlocal whois_thread
+        if family != "bacnet" or whois_stop_event.is_set():
+          return
+        whois_thread = threading.Thread(
+            target=run_bacnet_trace_whois_rounds,
+            kwargs={
+                "discovered_routed_networks": discovered_routed_networks,
+                "scan_round_timestamps": scan_round_timestamps,
+                "stop_event": whois_stop_event,
+                "max_duration_sec": max_duration_sec,
+                "interface": interface,
+                "src_ip": gateway_ip,
+                "error_out": whois_errors,
+            },
+            name="BACnet-Trace-WhoIs",
+            daemon=True,
+        )
+        whois_thread.start()
 
-      for idx in range(total_chunks):
+      chunk_size = 128 * 1024
+      pending_buf = bytearray()
+      sha256_hasher = hashlib.sha256()
+      total_bytes = 0
+      circuit_breaker_tripped = False
+      last_flush_mono = time.monotonic()
+
+      def _emit_chunk(raw_bytes: bytes) -> None:
+        nonlocal chunk_count, last_flush_mono
         with self._state_lock:
           if not self._is_active_owner(scan_key, run_token):
             return
-        start = idx * chunk_size
-        end = min(start + chunk_size, total_bytes)
-        chunk_data = full_data[start:end]
-        b64_data = base64.b64encode(chunk_data).decode()
-
-        chunk_event = StreamsEvents(
+        sha256_hasher.update(raw_bytes)
+        b64_data = base64.b64encode(raw_bytes).decode("ascii")
+        chunk_count += 1
+        chunk_msg = DiscoveryUploads(
             timestamp=_format_generation(datetime.now(timezone.utc)),
             version=UDMI_VERSION,
-            session_id=session_id,
-            event_no=idx,
-            chunk_index=idx,
-            total_chunks=total_chunks,
+            generation=generation,
+            family=family,
+            event_no=chunk_count,
             data=b64_data,
         )
-        self.publish_event(chunk_event, "streams")
+        self.publish_upload(chunk_msg, "discovery", subset_key=scan_name)
+        with self._state_lock:
+          if self._is_active_owner(scan_key, run_token):
+            f_state.active_count = chunk_count
+        last_flush_mono = time.monotonic()
+        self.trigger_state_update()
         LOGGER.info(
-            "Published stream chunk %d/%d (event_no: %d, %d bytes)",
-            idx + 1,
-            total_chunks,
-            idx,
-            len(chunk_data),
+            "Published uploads/discovery/%s chunk %d (event_no: %d, %d raw"
+            " bytes)",
+            scan_name,
+            chunk_count,
+            chunk_count,
+            len(raw_bytes),
         )
+
+      heartbeat = (
+          min(1.0, self.trace_flush_interval_sec)
+          if self.trace_flush_interval_sec > 0
+          else None
+      )
+      data_generator = capture_packets(
+          interface=interface,
+          filter_str=effective_filter,
+          max_duration_sec=max_duration_sec,
+          max_bytes=max_bytes,
+          stop_event=whois_stop_event,
+          on_ready=_start_whois_rounds if family == "bacnet" else None,
+          heartbeat_sec=heartbeat,
+      )
+
+      try:
+        for chunk in data_generator:
+          with self._state_lock:
+            if not self._is_active_owner(scan_key, run_token):
+              whois_stop_event.set()
+              break
+          if check_safety_circuit_breaker(self.max_mem_pct):
+            LOGGER.warning(
+                "Safety circuit breaker triggered during trace capture. Halting"
+                " capture loop."
+            )
+            circuit_breaker_tripped = True
+            break
+          if chunk:
+            total_bytes += len(chunk)
+            if family == "bacnet":
+              routed, _, bvll_tail = extract_bacnet_trace_observations(
+                  chunk, tail=bvll_tail
+              )
+              if routed:
+                discovered_routed_networks.update(routed)
+            pending_buf.extend(chunk)
+            while len(pending_buf) >= chunk_size:
+              slice_bytes = bytes(pending_buf[:chunk_size])
+              del pending_buf[:chunk_size]
+              _emit_chunk(slice_bytes)
+          if (
+              pending_buf
+              and self.trace_flush_interval_sec > 0
+              and (time.monotonic() - last_flush_mono)
+              >= self.trace_flush_interval_sec
+          ):
+            _emit_chunk(bytes(pending_buf))
+            pending_buf.clear()
+      finally:
+        close_fn = getattr(data_generator, "close", None)
+        if callable(close_fn):
+          close_fn()
+
+      cancelled_externally = whois_stop_event.is_set() and not whois_errors
+      whois_stop_event.set()
+      if whois_thread and whois_thread.is_alive():
+        whois_thread.join(timeout=2.0)
+
+      if whois_errors:
+        raise whois_errors[0]
+
+      if pending_buf:
+        _emit_chunk(bytes(pending_buf))
+        pending_buf.clear()
+
+      with self._state_lock:
+        still_owner = self._is_active_owner(scan_key, run_token)
+      if not still_owner:
+        if start_emitted:
+          abort_status = _make_status(
+              status_category,
+              500,
+              "Trace capture cancelled or superseded before completion",
+          )
+          abort_msg = DiscoveryUploads(
+              timestamp=_format_generation(datetime.now(timezone.utc)),
+              version=UDMI_VERSION,
+              generation=generation,
+              family=family,
+              event_no=-(chunk_count + 1),
+              status=abort_status,
+          )
+          self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+        return
+
+      if circuit_breaker_tripped and chunk_count == 0:
+        abort_status = _make_status(
+            status_category,
+            500,
+            "Trace capture throttled by safety circuit breaker",
+        )
+        abort_msg = DiscoveryUploads(
+            timestamp=_format_generation(datetime.now(timezone.utc)),
+            version=UDMI_VERSION,
+            generation=generation,
+            family=family,
+            event_no=-1,
+            status=abort_status,
+        )
+        self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+        with self._state_lock:
+          if self._is_active_owner(scan_key, run_token):
+            f_state.phase = DiscoveryPhase.stopped
+            f_state.active_count = 0
+            f_state.status = abort_status
+        return
+
+      if cancelled_externally and total_bytes == 0:
+        abort_status = _make_status(
+            status_category,
+            500,
+            "Trace capture stopped before any packets were captured",
+        )
+        abort_msg = DiscoveryUploads(
+            timestamp=_format_generation(datetime.now(timezone.utc)),
+            version=UDMI_VERSION,
+            generation=generation,
+            family=family,
+            event_no=-1,
+            status=abort_status,
+        )
+        self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+        with self._state_lock:
+          if self._is_active_owner(scan_key, run_token):
+            f_state.phase = DiscoveryPhase.stopped
+            f_state.status = abort_status
+        return
+
+      if total_bytes == 0:
+        raise RuntimeError(
+            f"Packet capture on '{interface}' (filter: '{effective_filter}')"
+            " produced 0 bytes"
+        )
+
+      digest = sha256_hasher.hexdigest()
+      eof_msg = DiscoveryUploads(
+          timestamp=_format_generation(datetime.now(timezone.utc)),
+          version=UDMI_VERSION,
+          generation=generation,
+          family=family,
+          event_no=-(chunk_count + 1),
+          sha256=digest,
+      )
+      self.publish_upload(eof_msg, "discovery", subset_key=scan_name)
+      LOGGER.info(
+          "Capture complete (%d bytes, %d chunks, sha256=%s).",
+          total_bytes,
+          chunk_count,
+          digest,
+      )
 
       with self._state_lock:
         if self._is_active_owner(scan_key, run_token):
           f_state.phase = DiscoveryPhase.stopped
-          f_state.active_count = total_chunks
-          f_state.status = _make_status(
-              status_category,
-              200,
-              f"Trace capture complete. {total_chunks} stream chunks emitted.",
-          )
+          f_state.active_count = chunk_count
+          if circuit_breaker_tripped:
+            f_state.status = _make_status(
+                status_category,
+                400,
+                "Trace capture throttled by safety circuit breaker after"
+                f" {chunk_count} uploads/discovery chunks.",
+            )
+          else:
+            f_state.status = _make_status(
+                status_category,
+                200,
+                f"Trace capture complete. {chunk_count} upload chunks emitted.",
+            )
 
     except Exception as e:  # pylint: disable=broad-exception-caught
       LOGGER.error(
           "Trace capture failed for family '%s': %s", family, e, exc_info=True
       )
+      err_status = _make_status(status_category, 500, str(e))
+      if start_emitted:
+        try:
+          abort_msg = DiscoveryUploads(
+              timestamp=_format_generation(datetime.now(timezone.utc)),
+              version=UDMI_VERSION,
+              generation=generation,
+              family=family,
+              event_no=-(chunk_count + 1),
+              status=err_status,
+          )
+          self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+        except Exception as pub_err:  # pylint: disable=broad-exception-caught
+          LOGGER.warning("Failed to publish abort status marker: %s", pub_err)
       with self._state_lock:
         if self._is_active_owner(scan_key, run_token):
           f_state.phase = DiscoveryPhase.stopped
-          f_state.status = _make_status(
-              status_category,
-              500,
-              str(e),
-          )
+          f_state.status = err_status
     finally:
       with self._state_lock:
+        if self._trace_stop_events.get(scan_key) is whois_stop_event:
+          del self._trace_stop_events[scan_key]
         is_owner = self._is_active_owner(scan_key, run_token)
         if is_owner:
           f_state.active = False

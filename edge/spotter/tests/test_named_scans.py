@@ -423,11 +423,15 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.assertNotIn(prov, mgr._active_providers)
     self.assertIsNone(mgr._discovery_state.scans)
 
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="10.0.0.1",
+  )
   @patch("edge.spotter.src.manager.discovery.capture_packets")
   def test_named_trace_capture_uses_scan_category_and_unique_session(
-      self, mock_capture
+      self, mock_capture, unused_mock_gw
   ):
-    """Named trace uses discovery.family.scan category and scan session_id."""
+    """Named trace uses discovery.family.scan category and scan upload."""
     mock_capture.return_value = [b"PCAP_DATA"]
     mgr = self._make_manager()
     now_gen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -436,18 +440,22 @@ class TestSpotterNamedScans(unittest.TestCase):
         generation=now_gen,
         depth=Depth.trace,
         scan_duration_sec=2,
-        trace=TraceDiscoveryConfig(interface="eth0", filter=""),
+        trace=TraceDiscoveryConfig(
+            interface="eth0", filter="", max_bytes=100000
+        ),
     )
     mgr.handle_config(
         Config(discovery=DiscoveryConfig(scans={"pcap_a": trace_cfg}))
     )
     mgr._run_trace_capture_key(("scans", "pcap_a"), "ether", trace_cfg)
 
-    stream_events = [
-        msg for ch, msg in self.published_events if ch == "events/streams"
+    upload_events = [
+        msg
+        for ch, msg in self.published_events
+        if ch == "uploads/discovery/pcap_a"
     ]
-    self.assertEqual(len(stream_events), 1)
-    self.assertIn("trace-ether-pcap_a-", stream_events[0].session_id)
+    self.assertEqual(len(upload_events), 2)
+    self.assertTrue(all(ev.family == "ether" for ev in upload_events))
     f_state = mgr._discovery_state.scans["pcap_a"]
     self.assertEqual(f_state.status.category, "discovery.family.scan")
     self.assertEqual(f_state.status.level, 200)
@@ -878,7 +886,9 @@ class TestSpotterNamedScans(unittest.TestCase):
         generation=gen,
         depth=Depth.trace,
         scan_duration_sec=2,
-        trace=TraceDiscoveryConfig(interface="eth0", filter=""),
+        trace=TraceDiscoveryConfig(
+            interface="eth0", filter="", max_bytes=100000
+        ),
     )
     mgr.handle_config(
         Config(discovery=DiscoveryConfig(scans={"pcap_a": trace_cfg}))
@@ -906,17 +916,44 @@ class TestSpotterNamedScans(unittest.TestCase):
       yield b"LATE_PCAP_DATA"
 
     mock_capture.side_effect = _capture_and_replace
-    mgr._run_trace_capture_key(
-        ("scans", "pcap_a"), "ether", trace_cfg, run_token=token_1
-    )
+    with patch(
+        "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+        return_value="10.0.0.1",
+    ):
+      mgr._run_trace_capture_key(
+          ("scans", "pcap_a"), "ether", trace_cfg, run_token=token_1
+      )
 
-    stream_events = [
-        msg for ch, msg in self.published_events if ch == "events/streams"
+    data_uploads = [
+        msg
+        for ch, msg in self.published_events
+        if ch == "uploads/discovery/pcap_a" and msg.event_no > 0
     ]
-    self.assertEqual(stream_events, [])
+    self.assertEqual(data_uploads, [])
+    abort_eofs = [
+        msg
+        for ch, msg in self.published_events
+        if ch == "uploads/discovery/pcap_a" and msg.event_no < 0
+    ]
+    self.assertEqual(len(abort_eofs), 1)
+    self.assertEqual(abort_eofs[0].event_no, -1)
+    self.assertEqual(abort_eofs[0].status.level, 500)
+    self.assertIsNone(abort_eofs[0].sha256)
     f_state = mgr._discovery_state.scans["pcap_a"]
     self.assertEqual(f_state.phase, DiscoveryPhase.pending)
     self.assertIsNone(f_state.status)
+
+  def test_handle_config_signals_trace_stop_event_on_removal(self):
+    """Removing a trace scan signals its active _trace_stop_events."""
+    mgr = self._make_manager()
+    scan_key = ("scans", "pcap_live")
+    stop_evt = threading.Event()
+    mgr._active_runs[scan_key] = (object(), MagicMock())
+    mgr._trace_stop_events[scan_key] = stop_evt
+    mgr._discovery_state.scans = {"pcap_live": MagicMock()}
+
+    mgr.handle_config(Config(discovery=DiscoveryConfig(scans={})))
+    self.assertTrue(stop_evt.is_set())
 
   def test_redelivered_config_does_not_rewind_skipped_periodic_slot(self):
     """Re-delivering config within 10s grace window keeps skipped slot."""

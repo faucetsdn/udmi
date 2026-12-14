@@ -75,8 +75,11 @@ class TestResourceContention(unittest.TestCase):
           max_duration_sec=1,
           max_bytes=1024,
       )
-      # Drain generator chunks
-      _ = list(gen)
+      # Tolerates unprivileged tcpdump errors while verifying FD cleanup
+      try:
+        _ = list(gen)
+      except RuntimeError:
+        pass
 
     fd_after = get_current_fd_count()
     fd_diff = fd_after - fd_before

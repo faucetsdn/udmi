@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for Spotter Agent configuration, managers, and discovery."""
 
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -440,17 +441,23 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.manager._device = self.mock_device
     self.manager._dispatcher = self.mock_dispatcher
 
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="192.168.1.10",
+  )
   @patch("edge.spotter.src.manager.discovery.capture_packets")
-  def test_run_trace_worker_streaming(self, mock_capture):
-    """Verifies packet streaming chunk emission during trace capture."""
+  def test_run_trace_worker_streaming(self, mock_capture, unused_mock_gw):
+    """Verifies uploads/discovery chunk sequence, base64, and sha256 EOF."""
+    raw_bytes = b"MOCK_PACKET_HEADER" + b"MOCK_PACKET_BODY"
     mock_capture.return_value = [b"MOCK_PACKET_HEADER", b"MOCK_PACKET_BODY"]
 
     fam_config = FamilyDiscoveryConfig(
         generation="2026-07-08T14:35:00Z",
         depth=Depth.trace,
         trace=TraceDiscoveryConfig(
-            interface="any",
+            interface="eth0",
             filter="udp port 47808",
+            max_bytes=100000,
         ),
         scan_duration_sec=2,
     )
@@ -458,24 +465,39 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.manager._discovery_state.families["ether"] = MagicMock()
     self.manager._run_trace_capture("ether", fam_config)
 
-    self.assertTrue(self.mock_dispatcher.publish_event.called)
-    call_args = self.mock_dispatcher.publish_event.call_args[0]
-    channel = call_args[0]
-    event_model = call_args[1]
+    upload_calls = [
+        c[0]
+        for c in self.mock_dispatcher.publish_event.call_args_list
+        if c[0][0] == "uploads/discovery/ether"
+    ]
+    self.assertEqual(len(upload_calls), 2)
 
-    self.assertEqual(channel, "events/streams")
-    self.assertEqual(event_model.event_no, 0)
-    self.assertEqual(event_model.chunk_index, 0)
-    self.assertEqual(event_model.total_chunks, 1)
-    self.assertIn("trace-ether-", event_model.session_id)
+    chunk_msg = upload_calls[0][1]
+    self.assertEqual(chunk_msg.event_no, 1)
+    self.assertEqual(chunk_msg.family, "ether")
+    self.assertEqual(base64.b64decode(chunk_msg.data, validate=True), raw_bytes)
+
+    eof_msg = upload_calls[1][1]
+    self.assertEqual(eof_msg.event_no, -2)
+    self.assertEqual(eof_msg.family, "ether")
+    self.assertEqual(eof_msg.sha256, hashlib.sha256(raw_bytes).hexdigest())
+    self.assertIsNone(eof_msg.data)
+    self.assertIsNone(eof_msg.status)
 
     f_state = self.manager._discovery_state.families["ether"]
     self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+    self.assertEqual(f_state.active_count, 1)
     self.assertEqual(f_state.status.level, 200)
 
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="192.168.1.10",
+  )
   @patch("edge.spotter.src.manager.discovery.capture_packets")
-  def test_run_trace_worker_failure(self, mock_capture):
-    """Verifies state error propagation on trace capture failure."""
+  def test_run_trace_worker_failure_emits_abort_status(
+      self, mock_capture, unused_mock_gw
+  ):
+    """Verifies state error and terminal abort status on uploads/discovery."""
     mock_capture.side_effect = RuntimeError("Network interface down")
 
     fam_config = FamilyDiscoveryConfig(
@@ -484,6 +506,7 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
         trace=TraceDiscoveryConfig(
             interface="eth0",
             filter="udp port 47808",
+            max_bytes=100000,
         ),
         scan_duration_sec=2,
     )
@@ -491,13 +514,29 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.manager._discovery_state.families["ether"] = MagicMock()
     self.manager._run_trace_capture("ether", fam_config)
 
+    upload_calls = [
+        c[0]
+        for c in self.mock_dispatcher.publish_event.call_args_list
+        if c[0][0] == "uploads/discovery/ether"
+    ]
+    self.assertEqual(len(upload_calls), 1)
+    self.assertEqual(upload_calls[0][1].event_no, -1)
+    self.assertIsNone(upload_calls[0][1].sha256)
+    self.assertEqual(upload_calls[0][1].status.level, 500)
+
     f_state = self.manager._discovery_state.families["ether"]
     self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
     self.assertEqual(f_state.status.level, 500)
     self.assertIn("Network interface down", f_state.status.message)
 
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="192.168.1.10",
+  )
   @patch("edge.spotter.src.manager.discovery.capture_packets")
-  def test_run_scan_trace_cleans_up_active_providers(self, mock_capture):
+  def test_run_scan_trace_cleans_up_active_providers(
+      self, mock_capture, unused_mock_gw
+  ):
     """Verifies provider eviction and active state reset after trace scan."""
     mock_capture.return_value = [b"TRACE_DATA"]
     mock_provider = MagicMock()
@@ -510,7 +549,9 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     fam_config = FamilyDiscoveryConfig(
         generation="new-gen-2026",
         depth=Depth.trace,
-        trace=TraceDiscoveryConfig(interface="any", filter=""),
+        trace=TraceDiscoveryConfig(
+            interface="eth0", filter="", max_bytes=100000
+        ),
         scan_duration_sec=1,
     )
     self.manager._config = DiscoveryConfig(families={"ether": fam_config})
@@ -525,6 +566,58 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertFalse(f_state.active)
     self.assertEqual(f_state.generation, "new-gen-2026")
     self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_run_trace_named_scan_and_fail_fast_validation(self, mock_capture):
+    """Verifies named scan upload preserves scan name and rejects 'any'."""
+    bad_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T14:35:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="any", max_bytes=1000),
+        scan_duration_sec=2,
+    )
+    self.manager._config = DiscoveryConfig(scans={"bacnet_trace": bad_cfg})
+    self.manager._run_trace_capture_key(
+        ("scans", "bacnet_trace"), "bacnet", bad_cfg
+    )
+    mock_capture.assert_not_called()
+    scan_state = self.manager._discovery_state.scans["bacnet_trace"]
+    self.assertEqual(scan_state.status.level, 500)
+
+    mock_capture.return_value = [b"\xd4\xc3\xb2\xa1" + b"\x00" * 20]
+    good_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T14:36:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+        scan_duration_sec=2,
+    )
+    self.manager._config = DiscoveryConfig(scans={"bacnet_trace": good_cfg})
+    with (
+        patch(
+            "edge.spotter.src.manager.discovery.check_raw_socket_permission"
+        ),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      self.manager._run_trace_capture_key(
+          ("scans", "bacnet_trace"), "bacnet", good_cfg
+      )
+
+    upload_calls = [
+        c[0][1]
+        for c in self.mock_dispatcher.publish_event.call_args_list
+        if c[0][0] == "uploads/discovery/bacnet_trace"
+    ]
+    self.assertGreaterEqual(len(upload_calls), 2)
+    self.assertEqual(upload_calls[-1].family, "bacnet")
+    self.assertEqual(upload_calls[-1].event_no, -2)
+    self.assertEqual(
+        self.manager._discovery_state.scans["bacnet_trace"].active_count, 1
+    )
 
   @patch("edge.spotter.src.manager.discovery.check_safety_circuit_breaker")
   def test_run_scan_circuit_breaker_throttles_execution(self, mock_cb):

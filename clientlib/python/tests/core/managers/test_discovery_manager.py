@@ -18,6 +18,7 @@ from src.udmi.core.managers.providers.family_provider import FamilyProvider
 from udmi.schema import Config
 from udmi.schema import DiscoveryConfig
 from udmi.schema import DiscoveryEvents
+from udmi.schema import DiscoveryUploads
 from udmi.schema import Enumerations
 from udmi.schema import FamilyDiscoveryConfig
 from udmi.schema import State
@@ -136,7 +137,7 @@ def test_scan_execution_flow(manager, mock_provider, mock_dispatcher):
     """
     family = "bacnet"
 
-    def side_effect_start_scan(config, callback):
+    def side_effect_start_scan(_config, callback):
         event = DiscoveryEvents(addr="1234")
         callback("scan_id_1", event)
 
@@ -148,7 +149,7 @@ def test_scan_execution_flow(manager, mock_provider, mock_dispatcher):
 
     mock_dispatcher.publish_event.assert_called_once()
 
-    args, kwargs = mock_dispatcher.publish_event.call_args
+    args, _kwargs = mock_dispatcher.publish_event.call_args
     assert args[0] == "events/discovery"
 
     assert args[2] == "scan_id_1"
@@ -199,3 +200,19 @@ def test_stop_cancels_providers(manager, mock_provider):
 
     mock_provider.stop_scan.assert_called_once()
     assert len(manager._active_providers) == 0
+
+
+def test_publish_upload_routes_to_uploads_topic(manager, mock_dispatcher):
+    """Verifies publish_upload routes to uploads/<subfolder>/<subset_key>."""
+    upload = DiscoveryUploads(
+        generation="2026-08-21T00:00:00Z",
+        family="bacnet",
+        event_no=1,
+        data="AAAA",
+    )
+
+    manager.publish_upload(upload, "discovery", subset_key="bacnet_trace")
+
+    mock_dispatcher.publish_event.assert_called_once_with(
+        "uploads/discovery/bacnet_trace", upload, None
+    )

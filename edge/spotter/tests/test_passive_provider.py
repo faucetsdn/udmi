@@ -923,24 +923,34 @@ class TestPassiveCompliance(unittest.TestCase):
     self.assertEqual(ev.metrics.mem_total_mb, 4096.0)
     self.assertEqual(ev.metrics.mem_free_mb, 1024.0)
 
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="10.0.0.1",
+  )
   @patch("edge.spotter.src.manager.discovery.check_safety_circuit_breaker")
   @patch("edge.spotter.src.manager.discovery.capture_packets")
   def test_discovery_manager_events_emit_rfc3339_z_timestamps(
-      self, mock_capture, mock_cb
+      self, mock_capture, mock_cb, unused_mock_gw
   ):
-    """DiscoveryEvents and StreamsEvents timestamps emit RFC 3339 UTC Z."""
+    """DiscoveryEvents and DiscoveryUploads timestamps emit RFC 3339 UTC Z."""
+    from udmi.schema import TraceDiscoveryConfig  # pylint: disable=import-outside-toplevel
+
     mock_cb.return_value = False
     mock_capture.return_value = iter([b"pcap-bytes"])
 
     mgr = SpotterDiscoveryManager(max_mem_pct=90.0)
     published = []
     mgr.publish_event = lambda ev, cat: published.append((ev, cat))
+    mgr.publish_upload = lambda ev, sub, subset_key=None: published.append(
+        (ev, f"uploads/{sub}/{subset_key}" if subset_key else f"uploads/{sub}")
+    )
 
     scan_key = ("scans", "pasv_1")
     scan_cfg = FamilyDiscoveryConfig(
         family="ipv4",
         generation="2026-12-08T00:00:00Z",
         scan_duration_sec=5,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
     )
     mgr._config = DiscoveryConfig(scans={"pasv_1": scan_cfg})
     mgr._get_or_create_state(scan_key)
@@ -970,10 +980,10 @@ class TestPassiveCompliance(unittest.TestCase):
         run_token=run_token,
     )
 
-    stream_ev, stream_cat = published[1]
-    self.assertEqual(stream_cat, "streams")
-    self.assertTrue(stream_ev.timestamp.endswith("Z"))
-    self.assertNotIn("+00:00", stream_ev.timestamp)
+    upload_ev, upload_cat = published[1]
+    self.assertEqual(upload_cat, "uploads/discovery/pasv_1")
+    self.assertTrue(upload_ev.timestamp.endswith("Z"))
+    self.assertNotIn("+00:00", upload_ev.timestamp)
     state_entry = mgr._get_or_create_state(scan_key).status
     self.assertEqual(state_entry.category, "discovery.family.scan")
     self.assertTrue(state_entry.timestamp.endswith("Z"))
