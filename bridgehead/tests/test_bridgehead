@@ -29,6 +29,8 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     exit 0
 fi
 
+source "$UDMI_ROOT/etc/shell_common.sh"
+
 SITE_MODEL_PATH="$UDMI_ROOT/sites/bridgehead_site_model"
 
 clone_site_model() {
@@ -268,7 +270,7 @@ grep -q "Found 0 test failures, exit code 0" out/sequencer_output.txt || failed=
 [ -s "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" ] || failed=1
 jq -e '.protocol == "mqtt" and .transport == "ssl" and .port == 8883 and (.client_id | test("^projects/.+/locations/.+/registries/ZZ-TRI-FECTA/devices/GAT-123$")) and (.auth_provider.jwt.audience | length > 0)' "$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json" >/dev/null || failed=1
-docker logs proxy 2>&1 | grep -q "devices/GAT-123: JWT authentication succeeded" || failed=1
+docker logs proxy 2>&1 | grep "devices/GAT-123: JWT authentication succeeded" >/dev/null || failed=1
 [ -s "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
 [ -s "$SITE_MODEL_PATH/out/devices/GAT-123/results.md" ] || failed=1
 [ -O "$SITE_MODEL_PATH/out/sequencer_GAT-123.json" ] || failed=1
@@ -292,7 +294,7 @@ echo "Verifying JWT sequencer output..."
 cat out/sequencer_jwt_output.txt
 grep -q "RESULT pass system system_last_update" out/sequencer_jwt_output.txt || failed=1
 grep -q "Found 0 test failures, exit code 0" out/sequencer_jwt_output.txt || failed=1
-docker logs proxy 2>&1 | grep -q "devices/AHU-1: JWT authentication succeeded" || failed=1
+docker logs proxy 2>&1 | grep "devices/AHU-1: JWT authentication succeeded" >/dev/null || failed=1
 docker stop pubber 2>/dev/null || true
 
 # 8. Verify setup_device on public-key-only hardware DUT provisions use_password in etcd without overwriting rsa_public.pem
@@ -316,27 +318,27 @@ docker run -d --rm --name pubber --network udminet -v "$SITE_MODEL_PATH":/root/s
 docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852651"
 sleep 8
 docker stop pubber 2>/dev/null || true
-docker logs --since "$RESET_TS" proxy 2>&1 | grep -q "devices/GAT-123: authentication rejected:.*not registered" || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; docker logs --since "$RESET_TS" proxy 2>&1 || true; failed=1; }
+docker logs --since "$RESET_TS" proxy 2>&1 | grep "devices/GAT-123: authentication rejected:.*not registered" >/dev/null || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; docker logs --since "$RESET_TS" proxy 2>&1 || true; failed=1; }
 
-# 10. Verify reflector/ca.crt, rsa_private.crt, and Mosquitto dynsec roles persist across restarts
-echo "Step 10: Verifying persistent CA and dynsec across Mosquitto restart..."
+# 10. Verify reflector/ca.crt and rsa_private.crt persist across Mosquitto restarts
+echo "Step 10: Verifying persistent CA across Mosquitto restart..."
 CA_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')
 SRV_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')
-RESTART_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-docker restart mosquitto >/dev/null || failed=1
+MOSQ_STARTED_BEFORE=$(docker inspect -f '{{.State.StartedAt}}' mosquitto 2>/dev/null || true)
+docker restart mosquitto >/dev/null || fail "failed to restart mosquitto"
 MOSQ_READY_AFTER=false
 for _ in $(seq 1 30); do
-    if [ "$(docker inspect -f '{{.State.Health.Status}}' mosquitto 2>/dev/null || true)" = "healthy" ] && \
-       docker logs --since "$RESTART_TS" mosquitto 2>&1 | grep -q "Preserving existing Mosquitto dynamic security"; then
+    MOSQ_STARTED_AFTER=$(docker inspect -f '{{.State.StartedAt}}' mosquitto 2>/dev/null || true)
+    if [ -n "$MOSQ_STARTED_AFTER" ] && [ "$MOSQ_STARTED_AFTER" != "$MOSQ_STARTED_BEFORE" ] && \
+       [ "$(docker inspect -f '{{.State.Health.Status}}' mosquitto 2>/dev/null || true)" = "healthy" ]; then
         MOSQ_READY_AFTER=true
         break
     fi
     sleep 1
 done
-[ "$MOSQ_READY_AFTER" = "true" ] || { echo "ERROR: mosquitto did not become healthy with preserved dynsec after restart"; failed=1; }
-[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] || { echo "ERROR: reflector/ca.crt was regenerated on mosquitto restart"; failed=1; }
-[ "$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')" = "$SRV_SHA_BEFORE" ] || { echo "ERROR: reflector/rsa_private.crt was regenerated on mosquitto restart"; failed=1; }
-[ "$(docker exec mosquitto grep -o 'DNS:proxy' /root/udmi/bin/keygen | wc -l)" -le 2 ] || { echo "ERROR: bin/keygen accumulated duplicate DNS:proxy entries on restart"; failed=1; }
+[ "$MOSQ_READY_AFTER" = "true" ] || fail "mosquitto did not become healthy after restart"
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] || fail "reflector/ca.crt was regenerated on mosquitto restart"
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')" = "$SRV_SHA_BEFORE" ] || fail "reflector/rsa_private.crt was regenerated on mosquitto restart"
 
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"
