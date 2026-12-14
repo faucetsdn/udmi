@@ -43,6 +43,8 @@ class SubType(Enum):
     reply = 'reply'
     model = 'model'
     propose = 'propose'
+    uploads = 'uploads'
+    downloads = 'downloads'
 
 
 @dataclass

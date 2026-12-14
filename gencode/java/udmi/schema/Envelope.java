@@ -202,7 +202,9 @@ public class Envelope {
         QUERY("query"),
         REPLY("reply"),
         MODEL("model"),
-        PROPOSE("propose");
+        PROPOSE("propose"),
+        UPLOADS("uploads"),
+        DOWNLOADS("downloads");
         private final java.lang.String value;
         private final static Map<java.lang.String, Envelope.SubType> CONSTANTS = new HashMap<java.lang.String, Envelope.SubType>();
 
