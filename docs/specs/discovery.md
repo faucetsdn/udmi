@@ -55,6 +55,7 @@ Discovery `depth` controls the level of detail collected during a scan. Each dep
 * **`entries`**: Individual discovered devices and cross-family address associations.
 * **`system`**: Device identity and hardware information.
 * **`details`**: Enumerated device points, objects, or services.
+* **`trace`**: Bulk packet capture configured via a named scan under `config.discovery.scans.<scan>` with `trace` parameters (`config_discovery_trace.json`); captured binary chunks are published on `{topic_prefix}/uploads/discovery/<scan>` instead of `events/discovery` (see [Uploads and Downloads](uploads_downloads.md)).
 
 | `depth` | Description | `bacnet` ([Spec](discovery_bacnet.md)) | `iot` | `ipv4` |
 | :--- | :--- | :--- | :--- | :--- |

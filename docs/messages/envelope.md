@@ -46,3 +46,9 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
 * **`updateFrom`**: Optional string used as the base model timestamp for `propose` messages, or as
   an opaque optimistic-concurrency (compare-and-swap) version token exchanged bidirectionally on
   UUFI `config` messages.
+* **`uploads` and `downloads` `subType`s**: Out-of-band transfers framed by `config` and `state`
+  (see [Uploads and Downloads](../specs/uploads_downloads.md)). Transfer MQTT topics carry a third
+  segment mapped to `subSetKey` (`{topic_prefix}/uploads/<subFolder>/<subSetKey>` and
+  `{topic_prefix}/downloads/<subFolder>/<subSetKey>`): `uploads` carries chunked device-to-cloud
+  transfers (such as `uploads/discovery/<scan>`); `downloads` carries ephemeral cloud-to-device
+  payloads (such as `downloads/blobset/<blob>`) over non-retained QoS 0 MQTT.

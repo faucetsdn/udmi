@@ -1,0 +1,14 @@
+{
+  "timestamp": "2026-09-22T08:00:30Z",
+  "version": "1.5.7",
+  "generation": "2026-09-22T08:00:00Z",
+  "family": "bacnet",
+  "event_no": -2,
+  "sha256": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "status": {
+    "message": "Both sha256 and status on EOF",
+    "category": "discovery.family.scan",
+    "timestamp": "2026-09-22T08:00:30Z",
+    "level": 500
+  }
+}
