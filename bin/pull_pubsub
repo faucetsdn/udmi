@@ -4,10 +4,11 @@ UDMI_ROOT=$(dirname $0)/..
 
 source $UDMI_ROOT/etc/shell_common.sh
 
-[[ $# -le 2 ]] || usage project_spec
+[[ $# -ge 1 && $# -le 2 ]] || usage "project_spec [udmi_target|udmi_uufi]"
 
-project_spec=${1:-}
-shift || true
+project_spec=$1
+topic_base=${2:-udmi_target}
+[[ $topic_base == "udmi_target" || $topic_base == "udmi_uufi" ]] || fail "Unsupported PubSub topic base: $topic_base (expected udmi_target or udmi_uufi)"
 
 read schema project_id namespace <<< $(echo $project_spec | tr / ' ')
 echo "schema:$schema project_id:$project_id namespace:$namespace" >&2
@@ -27,7 +28,7 @@ namespace=${namespace%%+*}
 echo "Using project $project_id namespace $namespace, suffix ${suffix}" >&2
 
 [[ ! -n $namespace ]] || namespace=${namespace}~
-subscription=${namespace}udmi_target+${suffix}
+subscription=${namespace}${topic_base}+${suffix}
 echo "Pulling from subscription $subscription" >&2
 
 pull_limit=100
@@ -37,7 +38,7 @@ while true; do
     pubsub_json=$(gcloud --format=json --project=$project_id pubsub subscriptions pull $subscription --limit $pull_limit --auto-ack 2>&1 || true)
 
     if [[ $pubsub_json == *"ERROR"* ]]; then
-	echo $pubsub_json >&2
+        echo $pubsub_json >&2
         exit 1
     fi
 
@@ -56,10 +57,19 @@ while true; do
 
         subType=$(echo "$message_json" | jq -r .attributes.subType 2> /dev/null || true)
         subFolder=$(echo "$message_json" | jq -r .attributes.subFolder 2> /dev/null || true)
+        plane=$(echo "$message_json" | jq -r '.attributes.plane // empty' 2> /dev/null || true)
+        principal=$(echo "$message_json" | jq -r '.attributes.principal // empty' 2> /dev/null || true)
+        source_attr=$(echo "$message_json" | jq -r '.attributes.source // empty' 2> /dev/null || true)
+        transactionId=$(echo "$message_json" | jq -r '.attributes.transactionId // empty' 2> /dev/null || true)
+        updateFrom=$(echo "$message_json" | jq -r '.attributes.updateFrom // empty' 2> /dev/null || true)
+        subSetKey=$(echo "$message_json" | jq -r '.attributes.subSetKey // empty' 2> /dev/null || true)
+        providerId=$(echo "$message_json" | jq -r '.attributes.providerId // empty' 2> /dev/null || true)
+        deviceGuid=$(echo "$message_json" | jq -r '.attributes.deviceGuid // empty' 2> /dev/null || true)
         deviceId=$(echo "$message_json" | jq -r .attributes.deviceId 2> /dev/null || true)
         registryId=$(echo "$message_json" | jq -r .attributes.deviceRegistryId 2> /dev/null || true)
+        attr_ts=$(echo "$message_json" | jq -r '.attributes.publishTime // empty' 2> /dev/null || true)
         timestamp=$(echo "$message_json" | jq -r .publishTime 2> /dev/null || true)
-        raw_data=$(echo "$message_json" | jq -r .data 2>/dev/null || true)
+        raw_data=$(echo "$message_json" | jq -r .data 2> /dev/null || true)
 
         if [[ $raw_data == null || -z $raw_data ]]; then
             break
@@ -73,6 +83,48 @@ while true; do
             continue
         fi
 
+        if [[ -n $plane ]]; then
+            use_ts=${attr_ts:-$timestamp}
+            [[ $deviceId != "null" ]] || deviceId=""
+            [[ $registryId != "null" ]] || registryId=""
+            [[ $subType != "null" ]] || subType=""
+            [[ $subFolder != "null" ]] || subFolder=""
+            printf "%s" "$data" | jq -Rs \
+              --arg devId "$deviceId" \
+              --arg regId "$registryId" \
+              --arg subF "$subFolder" \
+              --arg subT "$subType" \
+              --arg plane "$plane" \
+              --arg principal "$principal" \
+              --arg source "$source_attr" \
+              --arg txnId "$transactionId" \
+              --arg updateFrom "$updateFrom" \
+              --arg subK "$subSetKey" \
+              --arg provId "$providerId" \
+              --arg devGuid "$deviceGuid" \
+              --arg ts "$use_ts" \
+              --arg projId "$project_id" \
+              '. as $rawPayload | {
+                envelope: ({
+                  plane: $plane,
+                  publishTime: $ts,
+                  projectId: $projId
+                } + (if $devId != "" then {deviceId: $devId} else {} end)
+                  + (if $regId != "" then {deviceRegistryId: $regId} else {} end)
+                  + (if $subF != "" then {subFolder: $subF} else {} end)
+                  + (if $subT != "" then {subType: $subT} else {} end)
+                  + (if $principal != "" then {principal: $principal} else {} end)
+                  + (if $source != "" then {source: $source} else {} end)
+                  + (if $txnId != "" then {transactionId: $txnId} else {} end)
+                  + (if $updateFrom != "" then {updateFrom: $updateFrom} else {} end)
+                  + (if $subK != "" then {subSetKey: $subK} else {} end)
+                  + (if $provId != "" then {providerId: $provId} else {} end)
+                  + (if $devGuid != "" then {deviceGuid: $devGuid} else {} end)),
+                payload: (try ($rawPayload | fromjson) catch $rawPayload)
+              }' -c
+            continue
+        fi
+
         if [[ $deviceId == "" ]]; then
             deviceId=empty
         fi
@@ -81,25 +133,26 @@ while true; do
             subType=events
         fi
 
-        attributes_json=$(echo "$message_json" | jq -c .attributes 2>/dev/null || echo "{}")
-
         # Output single-line JSON to STDOUT
         printf "%s" "$data" | jq -Rs \
           --arg devId "$deviceId" \
           --arg regId "$registryId" \
           --arg subF "$subFolder" \
           --arg subT "$subType" \
+          --arg subK "$subSetKey" \
+          --arg updateFrom "$updateFrom" \
           --arg ts "$timestamp" \
           --arg projId "$project_id" \
           '. as $rawPayload | {
-            envelope: {
+            envelope: ({
               deviceId: $devId,
               deviceRegistryId: $regId,
               subFolder: $subF,
               subType: $subT,
               publishTime: $ts,
               projectId: $projId
-            },
+            } + (if $subK != "" then {subSetKey: $subK} else {} end)
+              + (if $updateFrom != "" then {updateFrom: $updateFrom} else {} end)),
             payload: (try ($rawPayload | fromjson) catch $rawPayload)
           }' -c
     done

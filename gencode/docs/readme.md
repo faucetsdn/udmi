@@ -7,7 +7,7 @@
 
 ## Messages
 * [**config**](config.html) - The config block controls a device's intended behavior. [Config Documentation](../../docs/messages/config.md)
-* [**control_uufi**](control_uufi.html) - Control-plane payload for UUFI status, progress, and error replies
+* [**control_uufi**](control_uufi.html) - Control-plane payload for UUFI actions, terminal results, progress, and error status
 * [**events_discovery**](events_discovery.html) - [Discovery result](../../docs/specs/discovery.md) with implicit discovery
 * [**events_notifs**](events_notifs.html) - A set of notification events reporting state transitions. [Notifs Events Documentation](../../docs/messages/notifs.md#telemetry)
 * [**events_pointset**](events_pointset.html) - A set of points reporting telemetry data. [Pointset Events Documentation](../../docs/messages/pointset.md#telemetry)

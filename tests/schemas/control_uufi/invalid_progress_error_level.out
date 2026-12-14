@@ -1,0 +1,2 @@
+1 schema violations found
+  $.control.status.level: must have a maximum value of 499
