@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -753,6 +754,185 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertEqual(eofs[0].generation, "2026-07-08T14:00:00Z")
     self.assertEqual(eofs[1].generation, "2026-07-08T14:05:00Z")
     self.assertEqual(f_state.generation, "2026-07-08T14:05:00Z")
+
+  def test_load_config_reads_mqtt_configs_dir_fallback(self):
+    """Verifies load_config merges overlays from mqtt.configs_dir."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      extra_dir = os.path.join(tmpdir, "extra.d")
+      os.makedirs(extra_dir, exist_ok=True)
+      with open(os.path.join(extra_dir, "01_overlay.json"), "w", encoding="utf-8") as f:
+        json.dump({"udmi": {"discovery": {"mode": "capture_only"}}}, f)
+      cfg_path = os.path.join(tmpdir, "config.json")
+      with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump({"mqtt": {"configs_dir": extra_dir, "device_id": "DEV-1"}}, f)
+
+      merged = load_config(cfg_path)
+      self.assertEqual(merged["udmi"]["discovery"]["mode"], "capture_only")
+      self.assertEqual(merged["mqtt"]["device_id"], "DEV-1")
+
+      # Truthy non-dict mqtt value must not raise AttributeError
+      bad_mqtt_path = os.path.join(tmpdir, "bad_mqtt.json")
+      with open(bad_mqtt_path, "w", encoding="utf-8") as f:
+        json.dump({"mqtt": "not-a-dict"}, f)
+      self.assertEqual(load_config(bad_mqtt_path), {"mqtt": "not-a-dict"})
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_trace_allowed_without_registered_provider_and_capture_only_mode(
+      self, mock_capture
+  ):
+    """Verifies trace runs when bacnet provider is absent and capture_only blocks non-trace."""
+    mock_capture.return_value = [b"\xd4\xc3\xb2\xa1" + b"\x00" * 20]
+    self.assertEqual(
+        SpotterDiscoveryManager(discovery_mode=None).discovery_mode, "full"
+    )
+    for bad_mode in ("bogus", "", "   ", 123):
+      with self.assertRaises(ValueError):
+        SpotterDiscoveryManager(discovery_mode=bad_mode)
+
+    mgr = SpotterDiscoveryManager(discovery_mode="capture_only")
+    mgr.set_device_context(self.mock_device, self.mock_dispatcher)
+    # LocalnetManager with NO bacnet provider registered (bacnet: false)
+    empty_localnet = MagicMock()
+    empty_localnet.get_provider.return_value = None
+    self.mock_device.get_manager.return_value = empty_localnet
+
+    # 1. Non-trace scan is rejected with status 500 in capture_only mode
+    non_trace_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:00:00Z",
+        family="bacnet",
+        depth=Depth.entries,
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"active_scan": non_trace_cfg}))
+    )
+    mgr._trigger_scan_key(("scans", "active_scan"), "bacnet", non_trace_cfg)
+    self.assertEqual(mgr._discovery_state.scans["active_scan"].status.level, 500)
+    self.assertIn(
+        "capture_only",
+        mgr._discovery_state.scans["active_scan"].status.message,
+    )
+
+    # 2. depth: "trace" via _trigger_scan_key respects _EXCLUSIVE_FAMILIES lock
+    # and runs cleanly even with NO bacnet provider registered
+    trace_done = threading.Event()
+
+    def _capture_and_signal(**_kwargs):
+      trace_done.set()
+      return iter([b"\xd4\xc3\xb2\xa1" + b"\x00" * 20])
+
+    mock_capture.side_effect = _capture_and_signal
+    trace_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:01:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+    )
+    mgr.handle_config(
+        Config(discovery=DiscoveryConfig(scans={"trace_only": trace_cfg}))
+    )
+    # While bacnet family lock is held, _trigger_scan_key defers (does not run)
+    fam_lock = mgr._get_family_lock("bacnet")
+    with fam_lock:
+      mgr._trigger_scan_key(("scans", "trace_only"), "bacnet", trace_cfg)
+    mock_capture.assert_not_called()
+
+    # Once lock is released, _trigger_scan_key launches trace without provider
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      mgr._trigger_scan_key(("scans", "trace_only"), "bacnet", trace_cfg)
+      self.assertTrue(trace_done.wait(timeout=2.0))
+      deadline = time.time() + 2.0
+      while (
+          mgr._discovery_state.scans["trace_only"].status.level != 200
+          or mgr._discovery_state.scans["trace_only"].phase
+          != DiscoveryPhase.stopped
+      ) and time.time() < deadline:
+        time.sleep(0.01)
+    mock_capture.assert_called_once()
+    self.assertEqual(mgr._discovery_state.scans["trace_only"].status.level, 200)
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_removing_family_in_handle_config_stops_active_family_trace(
+      self, mock_capture
+  ):
+    """Verifies removing config.discovery.families.<fam> stops active trace."""
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def _blocking_capture(**kwargs):
+      started.set()
+      kwargs["stop_event"].wait(timeout=5.0)
+      stopped.set()
+      return iter([b"\xd4\xc3\xb2\xa1" + b"\x00" * 20])
+
+    mock_capture.side_effect = _blocking_capture
+    trace_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:05:00Z",
+        depth=Depth.trace,
+        scan_duration_sec=10,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+    )
+    self.manager.handle_config(
+        Config(discovery=DiscoveryConfig(families={"bacnet": trace_cfg}))
+    )
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      t = threading.Thread(
+          target=self.manager._run_trace_capture_key,
+          args=(("families", "bacnet"), "bacnet", trace_cfg),
+      )
+      t.start()
+      self.assertTrue(started.wait(timeout=2.0))
+      # Remove families.bacnet from config: stops trace and clears state
+      self.manager.handle_config(Config(discovery=DiscoveryConfig(families={})))
+      self.assertTrue(stopped.wait(timeout=2.0))
+      t.join(timeout=2.0)
+      self.assertNotIn("bacnet", self.manager._discovery_state.families or {})
+      # Re-adding families.bacnet must schedule cleanly (not wedged active)
+      self.manager.handle_config(
+          Config(discovery=DiscoveryConfig(families={"bacnet": trace_cfg}))
+      )
+      readded = self.manager._discovery_state.families["bacnet"]
+      self.assertFalse(getattr(readded, "active", False))
+      self.assertEqual(readded.phase, DiscoveryPhase.pending)
+      self.assertTrue(
+          self.manager._should_scan_key(("families", "bacnet"), trace_cfg)
+      )
+
+  def test_preflight_trace_validation_rejects_bool_and_avoids_active_flap(self):
+    """Verifies invalid trace config fails to stopped(500) without active flap."""
+    phases_seen = []
+    self.mock_device.trigger_state_update.side_effect = (
+        lambda immediate=False: phases_seen.append(
+            self.manager._discovery_state.scans["bad_bool"].phase
+        )
+    )
+    bad_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:10:00Z",
+        family="ether",
+        depth=Depth.trace,
+        scan_duration_sec=True,  # bool must be rejected
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=1000),
+    )
+    self.manager._config = DiscoveryConfig(scans={"bad_bool": bad_cfg})
+    self.manager._run_trace_capture_key(
+        ("scans", "bad_bool"), "ether", bad_cfg
+    )
+    self.assertNotIn(DiscoveryPhase.active, phases_seen)
+    self.assertEqual(
+        self.manager._discovery_state.scans["bad_bool"].status.level, 500
+    )
 
   @patch("edge.spotter.src.manager.discovery.check_safety_circuit_breaker")
   def test_run_scan_circuit_breaker_throttles_execution(self, mock_cb):

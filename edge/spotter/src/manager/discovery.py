@@ -59,6 +59,7 @@ LOGGER = logging.getLogger("spotter_agent")
 ScanKey = Tuple[str, str]
 _SCAN_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 _EXCLUSIVE_FAMILIES = frozenset({"bacnet"})
+_VALID_DISCOVERY_MODES = frozenset({"full", "capture_only"})
 
 
 def _parse_generation(gen_str: Optional[str]) -> Optional[datetime]:
@@ -107,8 +108,21 @@ class SpotterDiscoveryManager(DiscoveryManager):
       max_mem_pct: float = 85.0,
       provider_factories: Optional[Dict[str, Callable[[], Any]]] = None,
       trace_flush_interval_sec: float = 5.0,
+      discovery_mode: Optional[str] = "full",
   ) -> None:
     super().__init__()
+    if discovery_mode is None:
+      normalized_mode = "full"
+    elif isinstance(discovery_mode, str):
+      normalized_mode = discovery_mode.strip().lower()
+    else:
+      normalized_mode = ""
+    if normalized_mode not in _VALID_DISCOVERY_MODES:
+      raise ValueError(
+          f"Unsupported udmi.discovery.mode {discovery_mode!r}; expected one"
+          f" of {sorted(_VALID_DISCOVERY_MODES)}"
+      )
+    self.discovery_mode = normalized_mode
     self.max_mem_pct = max_mem_pct
     self.trace_flush_interval_sec = float(trace_flush_interval_sec)
     self._provider_factories: Dict[str, Callable[[], Any]] = dict(
@@ -180,11 +194,13 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
   def _is_scan_configured(self, scan_key: ScanKey) -> bool:
     section, name = scan_key
-    if section != "scans":
+    if section == "scans":
+      return bool(
+          self._config and self._config.scans and name in self._config.scans
+      )
+    if self._config is None:
       return True
-    return bool(
-        self._config and self._config.scans and name in self._config.scans
-    )
+    return bool(self._config.families and name in self._config.families)
 
   def _is_active_owner(
       self, scan_key: ScanKey, run_token: Optional[object]
@@ -375,6 +391,32 @@ class SpotterDiscoveryManager(DiscoveryManager):
       should_enumerate = bool(self._config.enumerations)
       wake_event = self._scan_wake_event
 
+      families_state = self._get_state_map("families")
+      configured_families = (
+          set(self._config.families.keys()) if self._config.families else set()
+      )
+      stale_families = set(families_state.keys()) - configured_families
+      for stale in stale_families:
+        del families_state[stale]
+        stale_key = ("families", stale)
+        self._active_event_counts.pop(stale_key, None)
+        self._last_scan_times_by_key.pop(stale_key, None)
+        active_run = self._active_runs.pop(stale_key, None)
+        self._signal_trace_stop(stale_key)
+        if active_run is not None and active_run[1] is not None:
+          providers_to_stop.append(active_run[1])
+        state_updated = True
+      for stale_key in list(self._trace_stop_events.keys()):
+        if (
+            stale_key[0] == "families"
+            and stale_key[1] not in configured_families
+        ):
+          self._signal_trace_stop(stale_key)
+          active_run = self._active_runs.pop(stale_key, None)
+          if active_run is not None and active_run[1] is not None:
+            providers_to_stop.append(active_run[1])
+          state_updated = True
+
       if self._config.families:
         for family, fam_config in self._config.families.items():
           if self._reconcile_scan_entry(
@@ -398,7 +440,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           state_updated = True
 
         for scan_name, scan_cfg in self._config.scans.items():
-          if not _SCAN_NAME_RE.match(scan_name):
+          if not _SCAN_NAME_RE.fullmatch(scan_name):
             LOGGER.error(
                 "Ignoring invalid named scan identifier '%s' (must match %s)",
                 scan_name,
@@ -526,7 +568,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
     """Checks both family and named scans for due executions."""
     for scan_key, scan_cfg in self._iter_configured_scans():
       section, name = scan_key
-      if section == "scans" and not _SCAN_NAME_RE.match(name):
+      if section == "scans" and not _SCAN_NAME_RE.fullmatch(name):
         continue
       family = self._resolve_family(scan_key, scan_cfg)
       if not family:
@@ -759,8 +801,35 @@ class SpotterDiscoveryManager(DiscoveryManager):
         LOGGER.debug("%s Scan is already active or removed; skipping.", label)
         return
 
-    provider = self._create_provider(family)
-    if not provider:
+    depth_val = getattr(scan_cfg, "depth", None) if scan_cfg else None
+    is_trace = depth_val in (Depth.trace, Depth.trace.value)
+
+    if self.discovery_mode == "capture_only" and not is_trace:
+      LOGGER.warning(
+          "%s Rejecting non-trace discovery scan for family '%s' in"
+          " capture_only mode.",
+          label,
+          family,
+      )
+      with self._state_lock:
+        if self._is_scan_configured(scan_key):
+          f_state = self._get_or_create_state(scan_key)
+          f_state.active = False
+          f_state.phase = DiscoveryPhase.stopped
+          f_state.active_count = None
+          if scan_cfg and scan_cfg.generation and not f_state.generation:
+            f_state.generation = scan_cfg.generation
+          f_state.status = _make_status(
+              status_category,
+              500,
+              "Non-trace discovery scans are disabled in capture_only mode",
+          )
+          self._set_last_scan_time(scan_key, time.time())
+      self.trigger_state_update()
+      return
+
+    provider = None if is_trace else self._create_provider(family)
+    if not is_trace and not provider:
       LOGGER.warning(
           "%s No provider registered for family '%s'.",
           label,
@@ -806,11 +875,14 @@ class SpotterDiscoveryManager(DiscoveryManager):
         if fam_lock is not None:
           fam_lock.release()
         return
-      self._active_providers.append(provider)
+      if provider is not None:
+        self._active_providers.append(provider)
       self._active_runs[scan_key] = (run_token, provider)
-      self._update_scan_state(scan_key, True)
+      if not is_trace:
+        self._update_scan_state(scan_key, True)
       self._set_last_scan_time(scan_key, time.time())
-    self.trigger_state_update()
+    if not is_trace:
+      self.trigger_state_update()
 
     thread = threading.Thread(
         target=self._run_scan_key,
@@ -924,7 +996,20 @@ class SpotterDiscoveryManager(DiscoveryManager):
         fam_lock = candidate_lock
 
       depth_val = getattr(scan_cfg, "depth", None) if scan_cfg else None
-      if depth_val in (Depth.trace, Depth.trace.value):
+      is_trace = depth_val in (Depth.trace, Depth.trace.value)
+      if self.discovery_mode == "capture_only" and not is_trace:
+        with self._state_lock:
+          if self._is_active_owner(scan_key, active_token):
+            f_state = self._get_or_create_state(scan_key)
+            f_state.active = False
+            f_state.phase = DiscoveryPhase.stopped
+            f_state.status = _make_status(
+                status_category,
+                500,
+                "Non-trace discovery scans are disabled in capture_only mode",
+            )
+        return
+      if is_trace:
         self._run_trace_capture_key(
             scan_key,
             family,
@@ -1006,7 +1091,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
   ) -> None:
     """Executes PCAP capture, BACnet Who-Is rounds, and uploads/discovery."""
     section, name = scan_key
-    scan_name = name if _SCAN_NAME_RE.match(name) else family
+    scan_name = name if _SCAN_NAME_RE.fullmatch(name) else family
     status_category = (
         "discovery.family.scan" if section == "scans" else "discovery.family"
     )
@@ -1043,32 +1128,24 @@ class SpotterDiscoveryManager(DiscoveryManager):
           else None
       )
       is_periodic = bool(interval_val)
-    with self._state_lock:
-      if not self._is_active_owner(scan_key, run_token):
-        return
-      if target_gen and (not f_state.generation or not is_periodic):
-        f_state.generation = target_gen
-      if not f_state.generation:
-        f_state.generation = _format_generation(datetime.now(timezone.utc))
-      generation = f_state.generation
-      f_state.active = True
-      f_state.phase = DiscoveryPhase.active
-      f_state.active_count = 0
-      f_state.status = _make_status(
-          status_category,
-          200,
-          f"Starting trace capture for family '{family}'...",
-      )
-      whois_stop_event = threading.Event()
-      self._trace_stop_events[scan_key] = whois_stop_event
-    self.trigger_state_update(immediate=True)
 
+    whois_stop_event = threading.Event()
     whois_thread: Optional[threading.Thread] = None
     whois_errors: List[BaseException] = []
     start_emitted = False
     chunk_count = 0
+    generation = ""
 
     try:
+      with self._state_lock:
+        if not self._is_active_owner(scan_key, run_token):
+          return
+        if target_gen and (not f_state.generation or not is_periodic):
+          f_state.generation = target_gen
+        if not f_state.generation:
+          f_state.generation = _format_generation(datetime.now(timezone.utc))
+        generation = f_state.generation
+
       trace_cfg = getattr(fam_config, "trace", None)
       if isinstance(fam_config, dict):
         trace_cfg = fam_config.get("trace")
@@ -1098,13 +1175,21 @@ class SpotterDiscoveryManager(DiscoveryManager):
       raw_duration = getattr(fam_config, "scan_duration_sec", None)
       if isinstance(fam_config, dict):
         raw_duration = fam_config.get("scan_duration_sec")
-      if raw_duration is None or int(raw_duration) <= 0:
+      if (
+          raw_duration is None
+          or isinstance(raw_duration, bool)
+          or int(raw_duration) <= 0
+      ):
         raise ValueError(
             "scan_duration_sec must be explicitly set and > 0 for trace capture"
         )
       max_duration_sec = int(raw_duration)
 
-      if raw_max_bytes is None or int(raw_max_bytes) <= 0:
+      if (
+          raw_max_bytes is None
+          or isinstance(raw_max_bytes, bool)
+          or int(raw_max_bytes) <= 0
+      ):
         raise ValueError(
             "trace.max_bytes must be explicitly set and > 0 for trace capture"
         )
@@ -1147,6 +1232,20 @@ class SpotterDiscoveryManager(DiscoveryManager):
           gateway_ip=gateway_ip,
       )
 
+      with self._state_lock:
+        if not self._is_active_owner(scan_key, run_token):
+          return
+        f_state.active = True
+        f_state.phase = DiscoveryPhase.active
+        f_state.active_count = 0
+        f_state.status = _make_status(
+            status_category,
+            200,
+            f"Starting trace capture for family '{family}'...",
+        )
+        self._trace_stop_events[scan_key] = whois_stop_event
+      self.trigger_state_update(immediate=True)
+
       LOGGER.info(
           "Spawning TRACE capture worker on '%s' (filter: '%s', max_duration:"
           " %ds, max_bytes: %d)",
@@ -1160,7 +1259,6 @@ class SpotterDiscoveryManager(DiscoveryManager):
 
       discovered_routed_networks: Set[int] = set()
       routed_networks_lock = threading.Lock()
-      scan_round_timestamps: List[str] = []
       bvll_tail = b""
 
       def _start_whois_rounds() -> None:
@@ -1171,7 +1269,6 @@ class SpotterDiscoveryManager(DiscoveryManager):
             target=run_bacnet_trace_whois_rounds,
             kwargs={
                 "discovered_routed_networks": discovered_routed_networks,
-                "scan_round_timestamps": scan_round_timestamps,
                 "stop_event": whois_stop_event,
                 "max_duration_sec": max_duration_sec,
                 "interface": interface,

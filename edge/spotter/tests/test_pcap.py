@@ -414,6 +414,41 @@ class TestPcapCapture(unittest.TestCase):
       self.assertEqual(mosq_res["scan"], "custom_scan")
       self.assertEqual(mosq_res["sha256"], digest)
 
+      # Conflicting terminal markers (abort + EOF) on same stream fail
+      conflict_term_path = os.path.join(tmpdir, "conflict_term.json")
+      abort_same_gen = {
+          "generation": "2026-08-21T00:00:00Z",
+          "family": "bacnet",
+          "event_no": -1,
+          "status": {
+              "category": "discovery.family",
+              "level": 500,
+              "message": "boom",
+          },
+      }
+      with open(conflict_term_path, "w", encoding="utf-8") as f:
+        json.dump([events[0], events[1], abort_same_gen, events[2]], f)
+      with self.assertRaises(SystemExit) as ct_ctx:
+        mod.reassemble_pcap(conflict_term_path, out_path)
+      self.assertIn("Conflicting terminal markers", str(ct_ctx.exception))
+
+      # Multi-device wildcard mosquitto_sub isolates chunks by full device topic
+      wild_path = os.path.join(tmpdir, "wild.out")
+      other_dev_chunk = dict(events[0])
+      other_dev_chunk["data"] = base64.b64encode(b"OTHER_DEV").decode("ascii")
+      with open(wild_path, "w", encoding="utf-8") as f:
+        f.write(
+            "/r/REG/d/DEV-1/uploads/discovery/bacnet "
+            f"{json.dumps(other_dev_chunk)}\n"
+        )
+        for ev in events:
+          f.write(
+              f"/r/REG/d/DEV-2/uploads/discovery/bacnet {json.dumps(ev)}\n"
+          )
+      wild_res = mod.reassemble_pcap(wild_path, out_path)
+      self.assertEqual(wild_res["scan"], "bacnet")
+      self.assertEqual(wild_res["sha256"], digest)
+
   def test_resolve_gateway_ip_requires_interface_ip_when_requested(self):
     """Verifies require_interface_ip raises ValueError instead of fallback."""
     with self.assertRaises(ValueError):
@@ -464,6 +499,35 @@ class TestPcapCapture(unittest.TestCase):
     self.assertEqual(chunks, [])
     self.assertEqual(cb_flag, [True])
     mock_cb.assert_called_once_with(72.5)
+
+  @patch("edge.spotter.src.pcap.send_raw_bvll")
+  def test_whois_rounds_complete_on_short_and_medium_captures(self, mock_send):
+    """Verifies 30s and 4s captures execute all 3 rounds without 15s trailing sleep."""
+    for duration in (30, 4):
+      mock_send.reset_mock()
+      fake_now = [0.0]
+      stop_evt = MagicMock(spec=threading.Event)
+      stop_evt.is_set.return_value = False
+
+      def _advance(timeout=None, clock=fake_now):
+        if timeout:
+          clock[0] += timeout
+        return False
+
+      stop_evt.wait.side_effect = _advance
+      timestamps = []
+      run_bacnet_trace_whois_rounds(
+          discovered_routed_networks=set(),
+          scan_round_timestamps=timestamps,
+          stop_event=stop_evt,
+          max_duration_sec=duration,
+          interface="eth0",
+          rounds=3,
+          router_wait_sec=2.0,
+          monotonic_fn=lambda clock=fake_now: clock[0],
+      )
+      self.assertEqual(len(timestamps), 3)
+      self.assertLessEqual(fake_now[0], duration)
 
 
 if __name__ == "__main__":

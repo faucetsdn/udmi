@@ -998,9 +998,10 @@ class TestSpotterNamedScans(unittest.TestCase):
 
     release_a.set()
 
+  @patch("edge.spotter.src.manager.discovery.resolve_gateway_ip", return_value="10.0.0.1")
   @patch("edge.spotter.src.manager.discovery.capture_packets")
   def test_run_scan_key_trace_triggers_state_update_once_on_completion(
-      self, mock_capture
+      self, mock_capture, _mock_gw_ip
   ):
     """Running a trace scan via _run_scan_key does not double-trigger state."""
     mock_capture.return_value = [b"PCAP_DATA"]
@@ -1011,7 +1012,9 @@ class TestSpotterNamedScans(unittest.TestCase):
         generation=now_gen,
         depth=Depth.trace,
         scan_duration_sec=2,
-        trace=TraceDiscoveryConfig(interface="eth0", filter=""),
+        trace=TraceDiscoveryConfig(
+            interface="eth0", filter="", max_bytes=100000
+        ),
     )
     mgr.handle_config(
         Config(discovery=DiscoveryConfig(scans={"pcap_once": trace_cfg}))
@@ -1019,8 +1022,11 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.mock_device.trigger_state_update.reset_mock()
 
     mgr._run_scan_key(("scans", "pcap_once"), "ether", MagicMock(), trace_cfg)
-    # Exactly 2 state updates: start (active) + completion (stopped)
-    self.assertEqual(self.mock_device.trigger_state_update.call_count, 2)
+    mock_capture.assert_called_once()
+    scan_state = mgr._discovery_state.scans["pcap_once"]
+    self.assertEqual(scan_state.status.level, 200)
+    # 3 state updates: start (active), chunk publish, and single completion (stopped)
+    self.assertEqual(self.mock_device.trigger_state_update.call_count, 3)
 
 
 if __name__ == "__main__":

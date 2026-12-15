@@ -306,8 +306,8 @@ def extract_bacnet_trace_observations(
 
 def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     discovered_routed_networks: Set[int],
-    scan_round_timestamps: List[str],
-    stop_event: threading.Event,
+    scan_round_timestamps: Optional[List[str]] = None,
+    stop_event: Optional[threading.Event] = None,
     max_duration_sec: int = 7200,
     interface: Optional[str] = None,
     dst_ip: str = "255.255.255.255",
@@ -315,17 +315,23 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
     rounds: int = 3,
     router_wait_sec: float = 2.0,
     dnet_pace_sec: float = 1.0,
-    global_wait_sec: float = 15.0,
+    global_wait_sec: float = 0.0,
     monotonic_fn: Callable[[], float] = time.monotonic,
     error_out: Optional[List[BaseException]] = None,
     routed_networks_lock: Optional[threading.Lock] = None,
 ) -> None:
   """Executes broadcast Who-Is rounds spaced at t = 0, T/3, 2T/3."""
+  del global_wait_sec
   if rounds <= 0:
     return
+  if stop_event is None:
+    stop_event = threading.Event()
 
   window_start = monotonic_fn()
   round_spacing_sec = float(max_duration_sec) / float(rounds)
+  effective_router_wait = min(
+      max(0.0, router_wait_sec), max(0.0, round_spacing_sec * 0.25)
+  )
 
   try:
     for round_idx in range(rounds):
@@ -348,9 +354,18 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
           interface=interface,
       )
       round_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-      scan_round_timestamps.append(round_ts)
+      if scan_round_timestamps is not None:
+        scan_round_timestamps.append(round_ts)
+      LOGGER.debug(
+          "Executing BACnet trace Who-Is round %d/%d at %s",
+          round_idx + 1,
+          rounds,
+          round_ts,
+      )
 
-      if router_wait_sec > 0 and stop_event.wait(timeout=router_wait_sec):
+      if effective_router_wait > 0 and stop_event.wait(
+          timeout=effective_router_wait
+      ):
         break
 
       send_raw_bvll(
@@ -390,8 +405,6 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
           src_port=BACNET_UDP_PORT,
           interface=interface,
       )
-      if global_wait_sec > 0 and stop_event.wait(timeout=global_wait_sec):
-        break
   except BaseException as err:  # pylint: disable=broad-exception-caught
     if error_out is not None:
       error_out.append(err)

@@ -5,6 +5,7 @@ This module tests the `DiscoveryManager` in isolation by mocking the
 Device, Dispatcher, and LocalnetManager/Providers.
 """
 
+import json
 import logging
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -15,10 +16,12 @@ from src.udmi.core.managers.base_manager import BaseManager
 from src.udmi.core.managers.discovery_manager import DiscoveryManager
 from src.udmi.core.managers.localnet_manager import LocalnetManager
 from src.udmi.core.managers.providers.family_provider import FamilyProvider
+from src.udmi.core.messaging.message_dispatcher import MessageDispatcher
 from udmi.schema import Config
 from udmi.schema import DiscoveryConfig
 from udmi.schema import DiscoveryEvents
 from udmi.schema import DiscoveryUploads
+from udmi.schema import Entry
 from udmi.schema import Enumerations
 from udmi.schema import FamilyDiscoveryConfig
 from udmi.schema import State
@@ -240,3 +243,49 @@ def test_publish_upload_rejects_invalid_subset_key(
         manager.publish_upload(upload, "discovery", subset_key=bad_key)
 
     mock_dispatcher.publish_event.assert_not_called()
+
+
+def test_publish_upload_strips_null_fields_through_real_dispatcher():
+    """Verifies real MessageDispatcher serialization omits JSON null fields."""
+    mock_mqtt = MagicMock()
+    dispatcher = MessageDispatcher(mock_mqtt, lambda: None, lambda _rc: None)
+    mgr = DiscoveryManager()
+    mgr.set_device_context(MagicMock(), dispatcher)
+
+    chunk = DiscoveryUploads(
+        generation="2026-08-21T00:00:00Z",
+        family="bacnet",
+        event_no=1,
+        data="AAAA",
+    )
+    eof = DiscoveryUploads(
+        generation="2026-08-21T00:00:00Z",
+        family="bacnet",
+        event_no=-2,
+        sha256="a" * 64,
+    )
+    abort = DiscoveryUploads(
+        generation="2026-08-21T00:00:00Z",
+        family="bacnet",
+        event_no=-1,
+        status=Entry(
+            category="discovery.family",
+            level=500,
+            message="boom",
+            timestamp="2026-08-21T00:00:00Z",
+        ),
+    )
+
+    mgr.publish_upload(chunk, "discovery", subset_key="bacnet")
+    mgr.publish_upload(eof, "discovery", subset_key="bacnet")
+    mgr.publish_upload(abort, "discovery", subset_key="bacnet")
+
+    published = [
+        json.loads(call.args[1]) for call in mock_mqtt.publish.call_args_list
+    ]
+    assert "sha256" not in published[0] and "status" not in published[0]
+    assert published[0]["data"] == "AAAA"
+    assert "data" not in published[1] and "status" not in published[1]
+    assert published[1]["sha256"] == "a" * 64
+    assert "data" not in published[2] and "sha256" not in published[2]
+    assert published[2]["status"]["level"] == 500

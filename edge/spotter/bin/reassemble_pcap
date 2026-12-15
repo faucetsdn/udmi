@@ -87,10 +87,13 @@ def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
     line = line.strip()
     if not line:
       continue
+    topic_full: Optional[str] = None
     topic_scan: Optional[str] = None
     if " " in line and not line.startswith("{"):
       topic, _, payload = line.partition(" ")
       topic_scan = _extract_topic_subset_key(topic)
+      if topic_scan:
+        topic_full = topic.strip()
     else:
       payload = line
 
@@ -106,6 +109,7 @@ def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
           if topic_scan:
             inner = dict(inner)
             inner["_topic_scan"] = topic_scan
+            inner["_topic_full"] = topic_full
           messages.append(inner)
     except json.JSONDecodeError:
       continue
@@ -146,6 +150,32 @@ def reassemble_pcap(
     )
 
   terminal_evt_no, terminal = eof_events[-1]
+  terminal_gen = terminal.get("generation")
+  terminal_topic_full = terminal.get("_topic_full")
+  terminal_topic_scan = terminal.get("_topic_scan")
+
+  # Validate all terminal markers for the selected stream are identical
+  # (allowing QoS 1 duplicates while rejecting conflicting EOF/abort markers).
+  for other_evt_no, other in eof_events:
+    if terminal_gen and other.get("generation") and (
+        other.get("generation") != terminal_gen
+    ):
+      continue
+    if terminal_topic_full and other.get("_topic_full") and (
+        other.get("_topic_full") != terminal_topic_full
+    ):
+      continue
+    if (
+        other_evt_no != terminal_evt_no
+        or other.get("sha256") != terminal.get("sha256")
+        or other.get("status") != terminal.get("status")
+    ):
+      stream_label = terminal_topic_full or terminal_topic_scan or "default"
+      sys.exit(
+          "Error: Conflicting terminal markers found for stream"
+          f" ({stream_label}, generation={terminal_gen})."
+      )
+
   if terminal.get("status") is not None:
     status_msg = (
         terminal["status"].get("message")
@@ -160,8 +190,6 @@ def reassemble_pcap(
         " 'sha256' digest."
     )
   expected_chunks = (-terminal_evt_no) - 1
-  terminal_gen = terminal.get("generation")
-  terminal_topic_scan = terminal.get("_topic_scan")
 
   deduped_events: Dict[int, Dict[str, Any]] = {}
   for evt_no, msg in validated:
@@ -171,8 +199,8 @@ def reassemble_pcap(
         msg.get("generation") != terminal_gen
     ):
       continue
-    if terminal_topic_scan and msg.get("_topic_scan") and (
-        msg.get("_topic_scan") != terminal_topic_scan
+    if terminal_topic_full and msg.get("_topic_full") and (
+        msg.get("_topic_full") != terminal_topic_full
     ):
       continue
     if msg.get("data"):
