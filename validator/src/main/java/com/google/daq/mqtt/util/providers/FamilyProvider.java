@@ -8,6 +8,7 @@ import com.google.common.collect.ImmutableSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import udmi.lib.ProtocolFamily;
 
 /**
  * Abstract collection of stuff for managing vendor families.
@@ -85,6 +86,13 @@ public interface FamilyProvider {
    * Return the family name represented by this class.
    */
   String familyKey();
+
+  /**
+   * Check whether active discovery scans for this family exclude the scanning device itself.
+   */
+  default boolean excludesSelfFromScan() {
+    return ProtocolFamily.excludesSelfFromScan(familyKey());
+  }
 
   /**
    * Validate a family network identifier.

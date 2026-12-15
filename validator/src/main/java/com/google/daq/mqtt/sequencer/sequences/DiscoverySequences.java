@@ -508,9 +508,10 @@ public class DiscoverySequences extends SequenceBase {
     return expectedTargetDevices(networks, null);
   }
 
-  private SortedSet<String> expectedTargetDevices(Set<String> networks, Set<String> targets) {
+  SortedSet<String> expectedTargetDevices(Set<String> networks, Set<String> targets) {
     initializeFamilies();
     return siteModel.metadataStream()
+        .filter(this::isExpectedScanTarget)
         .filter(entry -> onExpectedNetwork(entry, networks))
         .map(this::scanFamilyAddr)
         .filter(Objects::nonNull)
@@ -549,16 +550,17 @@ public class DiscoverySequences extends SequenceBase {
         entry.getValue().localnet.families.get(scanFamily).network));
   }
 
-  private SortedSet<String> expectedTargetNetworks(Set<String> targets) {
+  SortedSet<String> expectedTargetNetworks(Set<String> targets) {
     initializeFamilies();
     return siteModel.metadataStream()
-        .filter(entry -> matchesTarget(targets, getLocalnetAddr(entry)))
+        .filter(this::isExpectedScanTarget)
+        .filter(entry -> matchesTarget(targets, scanFamilyAddr(entry)))
         .map(this::scanFamilyNetwork)
         .filter(Objects::nonNull).collect(Collectors.toCollection(TreeSet::new));
   }
 
-  private String getLocalnetAddr(Entry<String, Metadata> entry) {
-    return catchToNull(() -> entry.getValue().localnet.families.get(scanFamily).addr);
+  private boolean isExpectedScanTarget(Entry<String, Metadata> entry) {
+    return !providerFamily.excludesSelfFromScan() || !getDeviceId().equals(entry.getKey());
   }
 
   private String detailScanPending() {
@@ -705,8 +707,9 @@ public class DiscoverySequences extends SequenceBase {
             deviceEntry.getKey(), extraMetadata, extraDiscovered);
   }
 
-  private Entry<String, Metadata> targetMetadata(String scanAddr) {
+  Entry<String, Metadata> targetMetadata(String scanAddr) {
     return siteModel.allMetadata().entrySet().stream()
+        .filter(this::isExpectedScanTarget)
         .filter(entry -> scanAddr.equals(scanFamilyAddr(entry)))
         .findFirst()
         .orElseThrow(() -> new IllegalStateException(

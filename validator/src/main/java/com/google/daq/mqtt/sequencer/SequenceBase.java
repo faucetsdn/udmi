@@ -507,6 +507,10 @@ public class SequenceBase {
     }
   }
 
+  protected static void setActiveFacet(SubFolder facetKey, String value) {
+    activeFacet = facetKey == null ? null : new SimpleEntry<>(facetKey, value);
+  }
+
   private static boolean isDebugLogLevel() {
     checkState(logLevel >= 0, "logLevel not initialized");
     return logLevel <= Level.DEBUG.value();
