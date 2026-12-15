@@ -245,9 +245,11 @@ public class BlobsetSequences extends SequenceBase {
     });
   }
 
-  private boolean hasBackupStateUpdate(HashMap<String, CaptureMap> captureMaps) {
-    List<Map<String, Object>> stateUpdates = captureMaps.get(getDeviceId())
-        .get(STATE_UPDATE_MESSAGE_TYPE);
+  boolean hasBackupStateUpdate(
+      Map<String, ? extends Map<String, List<Map<String, Object>>>> captureMaps) {
+    List<Map<String, Object>> stateUpdates = ifNotNullGet(
+        ifNotNullGet(captureMaps, maps -> maps.get(getDeviceId())),
+        map -> map.get(STATE_UPDATE_MESSAGE_TYPE));
     return ifNotNullGet(stateUpdates, updates -> updates.stream().anyMatch(this::isBackupSource),
         false);
   }
@@ -303,8 +305,7 @@ public class BlobsetSequences extends SequenceBase {
       untilCompletedRedirect(BlobPhase.FINAL, useInvalidRegistry);
 
       if (useInvalidRegistry) {
-        // This will never be valid, so wait a bit to ensure it's had time to process the error.
-        waitDuration("alternate client connect delay", Duration.ofSeconds(10));
+        probeFailedAlternateRedirect();
         return;
       }
 
@@ -335,6 +336,14 @@ public class BlobsetSequences extends SequenceBase {
     });
 
     return messages;
+  }
+
+  void probeFailedAlternateRedirect() {
+    // Refresh the primary (backup) config non-destructively so a device that stayed on the
+    // primary registry emits a valid backup state_update without dropping existing state blocks.
+    mirrorToOtherConfig();
+    // This will never be valid, so wait a bit to ensure it's had time to process the error.
+    waitDuration("alternate client connect delay", Duration.ofSeconds(10));
   }
 
   private void waitDuration(String reason, Duration duration) {
