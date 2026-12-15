@@ -119,6 +119,22 @@ echo "$DOCKER_PREFLIGHT_OUT" | grep "Cannot connect to the Docker daemon" >/dev/
 ! echo "$DOCKER_PREFLIGHT_OUT" | grep "retrying in 2s" >/dev/null || fail "start_bridgehead retried instead of failing fast on Docker preflight: $DOCKER_PREFLIGHT_OUT"
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || fail "start_bridgehead created bridgehead/var before Docker preflight"
 
+# Verify missing required host tool (sponge / moreutils) fails fast before creating bridgehead/var
+(
+    tmp_bin=$(mktemp -d)
+    trap 'rm -rf "$tmp_bin"' EXIT
+    for cmd in bash sh id dirname realpath basename mkdir awk grep sed tr cat cp mv rm hostname docker jq openssl; do
+        cmd_path=$(command -v "$cmd" 2>/dev/null || true)
+        [ -n "$cmd_path" ] && ln -s "$cmd_path" "$tmp_bin/$cmd"
+    done
+    SPONGE_PREFLIGHT_OUT=$(PATH="$tmp_bin" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) \
+        && fail "start_bridgehead should fail fast when sponge (moreutils) is missing" || true
+    grep "moreutils" <<< "$SPONGE_PREFLIGHT_OUT" >/dev/null \
+        || fail "start_bridgehead missing moreutils install hint: $SPONGE_PREFLIGHT_OUT"
+    [ ! -d "$BRIDGEHEAD_DIR/var" ] \
+        || fail "start_bridgehead created bridgehead/var when sponge was missing"
+)
+
 # Verify incompatible/stale UDMIS_BASE_IMAGE fails fast before creating bridgehead/var
 docker import /dev/null bridgehead-test-stale-udmis:local >/dev/null
 STALE_IMG_OUT=$(UDMIS_BASE_IMAGE="bridgehead-test-stale-udmis:local" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) && { docker rmi -f bridgehead-test-stale-udmis:local >/dev/null 2>&1 || true; fail "start_bridgehead should reject incompatible UDMIS_BASE_IMAGE"; } || true

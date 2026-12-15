@@ -115,6 +115,15 @@ if ! docker compose version >/dev/null 2>&1; then
     fail "Docker Compose plugin ('docker compose') is not available. Install the Docker Compose plugin."
 fi
 
+for req_cmd in jq openssl sponge; do
+    if ! command -v "$req_cmd" >/dev/null 2>&1; then
+        if [[ "$req_cmd" == "sponge" ]]; then
+            fail "Required host tool 'sponge' (from package 'moreutils') is not installed or not in PATH. Install it (e.g., 'sudo apt-get install -y moreutils' on Debian/Ubuntu or 'brew install moreutils' on macOS) or run 'sudo bin/setup_base'."
+        fi
+        fail "Required host tool '$req_cmd' is not installed or not in PATH. Install '$req_cmd' (e.g., 'sudo apt-get install -y jq openssl moreutils' on Debian/Ubuntu) or run 'sudo bin/setup_base'."
+    fi
+done
+
 SITE_CONFIG="$SITE_MODEL_PATH/cloud_iot_config.json"
 [[ -f "$SITE_CONFIG" ]] || fail "Site config '$SITE_CONFIG' not found."
 CLOUD_REGION=$(jq -r '.cloud_region // empty' "$SITE_CONFIG")

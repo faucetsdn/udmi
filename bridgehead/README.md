@@ -20,14 +20,26 @@ The repository provides the `bin/start_bridgehead` helper script to automate pre
 
 1. **Install docker engine:** Ensure Docker is installed and running on your system: `https://docs.docker.com/engine/install/`
 
-2. **Clone the default site model:**
+2. **Install host CLI prerequisites:** `bin/start_bridgehead` requires `jq`, `openssl`, and `sponge` (from the `moreutils` package):
+    ```bash
+    # Debian / Ubuntu:
+    sudo apt-get install -y jq openssl moreutils
+
+    # macOS (Homebrew):
+    brew install jq openssl moreutils
+
+    # Alternatively, install all UDMI base dependencies on Debian/Ubuntu:
+    sudo bin/setup_base
+    ```
+
+3. **Clone the default site model:**
     ```bash
     bin/clone_model
     
     # Alternatively, use `git clone https://github.com/faucetsdn/udmi_site_model.git` directly.
     ```
 
-3. **Start Bridgehead Services:**
+4. **Start Bridgehead Services:**
     ```bash
     # Standard start (using pre-built ghcr.io latest images):
     bin/start_bridgehead
