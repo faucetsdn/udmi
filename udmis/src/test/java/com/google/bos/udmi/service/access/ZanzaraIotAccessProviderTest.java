@@ -826,6 +826,21 @@ class ZanzaraIotAccessProviderTest {
     assertTrue(err.getMessage().contains("Gateways found in gateway lookup of " + gwId));
   }
 
+  @Test
+  void testListDevicesSkipsDeviceWithEmptyPropertiesMap() {
+    store.put("r/test-reg/c/active:" + TEST_DEVICE, "2026-08-03T10:00:00Z");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":resource_type", "DIRECT");
+    // Listed in active collection, but has no stored device properties (entries() returns {}).
+    store.put("r/test-reg/c/active:MISSING-DEV", "2026-08-03T10:00:00Z");
+
+    CloudModel listModel = provider.listDevices(TEST_REGISTRY, null);
+
+    assertNotNull(listModel.device_ids);
+    assertTrue(listModel.device_ids.containsKey(TEST_DEVICE));
+    assertFalse(listModel.device_ids.containsKey("MISSING-DEV"),
+        "fetchDevicePartial must return null for empty properties map");
+  }
+
   class FakeDataRef extends DataRef {
     private final Map<String, String> data;
 

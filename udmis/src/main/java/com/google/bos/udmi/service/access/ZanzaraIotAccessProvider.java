@@ -787,7 +787,7 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
 
   private CloudModel fetchDevicePartial(String registryId, String deviceId) {
     Map<String, String> properties = registryDeviceRef(registryId, deviceId).entries();
-    if (properties == null) {
+    if (properties == null || properties.isEmpty()) {
       return null;
     }
     CloudModel cloudModel = new CloudModel();
