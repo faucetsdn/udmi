@@ -141,6 +141,8 @@ class TestUUFIProvider(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.provider.get_topic("events", "status", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
         with self.assertRaises(ValueError):
+            self.provider.get_topic("events", "streams", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
+        with self.assertRaises(ValueError):
             self.provider.get_topic(
                 "state", "system", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="foo"
             )
