@@ -212,7 +212,31 @@ def test_publish_upload_routes_to_uploads_topic(manager, mock_dispatcher):
     )
 
     manager.publish_upload(upload, "discovery", subset_key="bacnet_trace")
+    manager.publish_upload(upload, "blobset", subset_key="_iot_system")
 
-    mock_dispatcher.publish_event.assert_called_once_with(
+    assert mock_dispatcher.publish_event.call_args_list[0].args == (
         "uploads/discovery/bacnet_trace", upload, None
     )
+    assert mock_dispatcher.publish_event.call_args_list[1].args == (
+        "uploads/blobset/_iot_system", upload, None
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_key", ["", None, "../bad", "BadKey", "__double", "1bad", "bad-key"]
+)
+def test_publish_upload_rejects_invalid_subset_key(
+    manager, mock_dispatcher, bad_key
+):
+    """Verifies publish_upload enforces Envelope.subSetKey pattern."""
+    upload = DiscoveryUploads(
+        generation="2026-08-21T00:00:00Z",
+        family="bacnet",
+        event_no=1,
+        data="AAAA",
+    )
+
+    with pytest.raises(ValueError, match="Invalid upload subset_key"):
+        manager.publish_upload(upload, "discovery", subset_key=bad_key)
+
+    mock_dispatcher.publish_event.assert_not_called()

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -618,6 +619,140 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertEqual(
         self.manager._discovery_state.scans["bacnet_trace"].active_count, 1
     )
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_run_trace_chunks_bounded_to_32kib(self, mock_capture):
+    """Verifies emitted DiscoveryUploads chunks stay <= 32 KiB decoded."""
+    raw_70k = b"\xd4\xc3\xb2\xa1" + b"\xab" * (70 * 1024 - 4)
+    mock_capture.return_value = [raw_70k]
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T14:40:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=200000),
+        scan_duration_sec=2,
+    )
+    self.manager._config = DiscoveryConfig(scans={"bounded_trace": cfg})
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      self.manager._run_trace_capture_key(
+          ("scans", "bounded_trace"), "bacnet", cfg
+      )
+
+    uploads = [
+        c[0][1]
+        for c in self.mock_dispatcher.publish_event.call_args_list
+        if c[0][0] == "uploads/discovery/bounded_trace"
+    ]
+    data_chunks = [u for u in uploads if u.event_no > 0]
+    self.assertEqual(len(data_chunks), 3)
+    for chunk_msg in data_chunks:
+      self.assertLessEqual(len(base64.b64decode(chunk_msg.data)), 32 * 1024)
+    self.assertEqual(uploads[-1].event_no, -4)
+
+  @patch("edge.spotter.src.manager.discovery.run_bacnet_trace_whois_rounds")
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_run_trace_stops_whois_thread_on_capture_exception(
+      self, mock_capture, mock_whois
+  ):
+    """Verifies BACnet-Trace-WhoIs thread is stopped/joined on capture error."""
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def _fake_whois(**kwargs):
+      started.set()
+      kwargs["stop_event"].wait(timeout=5.0)
+      stopped.set()
+
+    mock_whois.side_effect = _fake_whois
+
+    def _failing_capture(**kwargs):
+      kwargs["on_ready"]()
+      started.wait(timeout=2.0)
+      raise RuntimeError("tcpdump crashed mid-capture")
+      yield b""  # pragma: no cover  # pylint: disable=unreachable
+
+    mock_capture.side_effect = _failing_capture
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T14:41:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+        scan_duration_sec=10,
+    )
+    self.manager._config = DiscoveryConfig(scans={"crash_trace": cfg})
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      self.manager._run_trace_capture_key(
+          ("scans", "crash_trace"), "bacnet", cfg
+      )
+
+    self.assertTrue(started.is_set())
+    self.assertTrue(stopped.is_set())
+    self.assertEqual(
+        self.manager._discovery_state.scans["crash_trace"].status.level, 500
+    )
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_periodic_trace_preserves_advanced_generation(self, mock_capture):
+    """Verifies periodic trace scans do not rewind f_state.generation to T0."""
+    mock_capture.side_effect = [
+        [b"\xd4\xc3\xb2\xa1" + b"\x01" * 20],
+        [b"\xd4\xc3\xb2\xa1" + b"\x02" * 20],
+    ]
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T14:00:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        scan_interval_sec=300,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+    )
+    self.manager._config = DiscoveryConfig(scans={"periodic_trace": cfg})
+    if self.manager._discovery_state.scans is None:
+      self.manager._discovery_state.scans = {}
+    self.manager._discovery_state.scans["periodic_trace"] = (
+        FamilyDiscoveryState(generation="2026-07-08T14:00:00Z")
+    )
+    f_state = self.manager._discovery_state.scans["periodic_trace"]
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      # Interval 1: T0
+      f_state.generation = "2026-07-08T14:00:00Z"
+      self.manager._run_trace_capture_key(
+          ("scans", "periodic_trace"), "bacnet", cfg
+      )
+      # Interval 2: scheduler advances generation to T0 + 300s
+      f_state.generation = "2026-07-08T14:05:00Z"
+      self.manager._run_trace_capture_key(
+          ("scans", "periodic_trace"), "bacnet", cfg
+      )
+
+    eofs = [
+        c[0][1]
+        for c in self.mock_dispatcher.publish_event.call_args_list
+        if c[0][0] == "uploads/discovery/periodic_trace"
+        and c[0][1].event_no < 0
+    ]
+    self.assertEqual(len(eofs), 2)
+    self.assertEqual(eofs[0].generation, "2026-07-08T14:00:00Z")
+    self.assertEqual(eofs[1].generation, "2026-07-08T14:05:00Z")
+    self.assertEqual(f_state.generation, "2026-07-08T14:05:00Z")
 
   @patch("edge.spotter.src.manager.discovery.check_safety_circuit_breaker")
   def test_run_scan_circuit_breaker_throttles_execution(self, mock_cb):

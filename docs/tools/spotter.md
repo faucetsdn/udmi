@@ -58,7 +58,7 @@ graph TD
 
 Spotter processes diagnostic packet capture triggers sent declaratively over the UDMI discovery configuration channel (`config.discovery.families.<family>` or `config.discovery.scans.<name>` with `depth: "trace"`):
 
-1. **Capture Worker ([pcap.py](../../edge/spotter/src/pcap.py))**: Spawns `tcpdump` on an explicit host network interface (rejecting `"any"`), enforcing strict `scan_duration_sec` and `trace.max_bytes` limits plus optional `trace.exclude_capture_host` filtering and raw-socket BACnet `Who-Is` rounds.
+1. **Capture Worker ([pcap.py](../../edge/spotter/src/pcap.py))**: Spawns `tcpdump` on an explicit host network interface (rejecting `"any"`). Trace configs require `trace.interface`, `trace.max_bytes > 0`, and `scan_duration_sec > 0` (failing fast with status `500` if omitted or non-positive), and support optional `trace.exclude_capture_host` filtering (`not host <capture_ip>`, intended for broad or passive capture filters because it also excludes unicast replies sent back to the capture host) and raw-socket BACnet `Who-Is` rounds.
 2. **Streaming MQTT Egress Transport (`uploads/discovery/<subSetKey>`)**:
    - **Zero-Disk Streaming**: Captured PCAP bytes are streamed incrementally in uncompressed base64 `DiscoveryUploads` chunks (`event_no` `1..N`, terminal `-(N+1)` with `sha256` or abort `status`) over `uploads/discovery/<subSetKey>` (`QoS 1`, `retain=false`).
    - **Zero Secret Distribution**: Leverages the existing mTLS hardware key/certificate connection directly, avoiding external network credentials or outbound HTTP rules at the edge.

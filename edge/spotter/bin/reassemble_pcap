@@ -29,6 +29,31 @@ PCAP_MAGIC_NUMBERS = [
 ]
 
 
+def _extract_topic_subset_key(topic: str) -> Optional[str]:
+  """Extracts <subSetKey> from an uploads/discovery/<subSetKey> MQTT topic."""
+  parts = [p for p in topic.strip().split("/") if p]
+  for idx in range(len(parts) - 2):
+    if parts[idx] == "uploads" and parts[idx + 1] == "discovery":
+      return parts[idx + 2]
+  return None
+
+
+def _parse_event_no(msg: Dict[str, Any]) -> int:
+  """Parses and strictly validates a non-zero integer event_no."""
+  raw = msg.get("event_no")
+  if isinstance(raw, bool) or not isinstance(raw, int):
+    sys.exit(
+        f"Error: Invalid event_no {raw!r} in uploads/discovery input; "
+        "event_no must be a non-zero integer."
+    )
+  if raw == 0:
+    sys.exit(
+        "Error: Invalid event_no=0 in uploads/discovery input; event_no must be"
+        " non-zero."
+    )
+  return raw
+
+
 def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
   """Parses DiscoveryUploads from JSON array, JSONL, or mosquitto_sub."""
   raw_text = raw_text.strip()
@@ -62,8 +87,10 @@ def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
     line = line.strip()
     if not line:
       continue
+    topic_scan: Optional[str] = None
     if " " in line and not line.startswith("{"):
-      _, _, payload = line.partition(" ")
+      topic, _, payload = line.partition(" ")
+      topic_scan = _extract_topic_subset_key(topic)
     else:
       payload = line
 
@@ -76,6 +103,9 @@ def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
             else obj
         )
         if "event_no" in inner or "data" in inner:
+          if topic_scan:
+            inner = dict(inner)
+            inner["_topic_scan"] = topic_scan
           messages.append(inner)
     except json.JSONDecodeError:
       continue
@@ -105,66 +135,77 @@ def reassemble_pcap(
   if not messages:
     sys.exit("Error: No valid uploads/discovery records found in input.")
 
-  if any(
-      "event_no" in m and int(m["event_no"]) == 0
-      for m in messages
-      if not isinstance(m.get("event_no"), bool)
-  ):
+  validated: List[tuple[int, Dict[str, Any]]] = [
+      (_parse_event_no(m), m) for m in messages
+  ]
+  eof_events = [(evt_no, m) for evt_no, m in validated if evt_no < 0]
+  if not eof_events:
     sys.exit(
-        "Error: Invalid event_no=0 in uploads/discovery input; event_no must be"
-        " non-zero."
+        "Error: Missing terminal EOF message (event_no < 0) in"
+        " uploads/discovery input."
     )
 
-  eof_events = [m for m in messages if int(m.get("event_no", 0)) < 0]
-  expected_sha256: Optional[str] = None
-  expected_chunks: Optional[int] = None
-
-  if eof_events:
-    terminal = eof_events[-1]
-    if terminal.get("status") is not None:
-      status_msg = (
-          terminal["status"].get("message")
-          if isinstance(terminal["status"], dict)
-          else str(terminal["status"])
-      )
-      sys.exit(f"Error: Upload aborted by sender: {status_msg}")
-    expected_sha256 = terminal.get("sha256")
-    if not expected_sha256:
-      sys.exit(
-          "Error: Terminal EOF message (event_no < 0) is missing required"
-          " 'sha256' digest."
-      )
-    expected_chunks = (-int(terminal["event_no"])) - 1
+  terminal_evt_no, terminal = eof_events[-1]
+  if terminal.get("status") is not None:
+    status_msg = (
+        terminal["status"].get("message")
+        if isinstance(terminal["status"], dict)
+        else str(terminal["status"])
+    )
+    sys.exit(f"Error: Upload aborted by sender: {status_msg}")
+  expected_sha256 = terminal.get("sha256")
+  if not expected_sha256:
+    sys.exit(
+        "Error: Terminal EOF message (event_no < 0) is missing required"
+        " 'sha256' digest."
+    )
+  expected_chunks = (-terminal_evt_no) - 1
+  terminal_gen = terminal.get("generation")
+  terminal_topic_scan = terminal.get("_topic_scan")
 
   deduped_events: Dict[int, Dict[str, Any]] = {}
-  for msg in messages:
-    evt_no = int(msg.get("event_no", 0))
-    if msg.get("data") and evt_no > 0:
-      if evt_no not in deduped_events:
+  for evt_no, msg in validated:
+    if evt_no <= 0:
+      continue
+    if terminal_gen and msg.get("generation") and (
+        msg.get("generation") != terminal_gen
+    ):
+      continue
+    if terminal_topic_scan and msg.get("_topic_scan") and (
+        msg.get("_topic_scan") != terminal_topic_scan
+    ):
+      continue
+    if msg.get("data"):
+      if evt_no in deduped_events:
+        if deduped_events[evt_no]["data"] != msg["data"]:
+          sys.exit(
+              f"Error: Conflicting duplicate chunk for event_no={evt_no}."
+          )
+      else:
         deduped_events[evt_no] = msg
 
-  data_events = list(deduped_events.values())
-  if not data_events and expected_chunks != 0:
+  sorted_pairs = sorted(deduped_events.items(), key=lambda pair: pair[0])
+  sorted_events = [msg for _, msg in sorted_pairs]
+  if not sorted_events and expected_chunks != 0:
     sys.exit("Error: Found upload records but none contained base64 'data'.")
 
-  def sort_key(e: Dict[str, Any]) -> int:
-    return int(e.get("event_no", 0))
-
-  sorted_events = sorted(data_events, key=sort_key)
-  ref_msg = (
-      sorted_events[0]
-      if sorted_events
-      else (eof_events[-1] if eof_events else messages[0])
-  )
-  generation = ref_msg.get("generation") or "unknown"
-  family = ref_msg.get("family") or ref_msg.get("scan") or "bacnet"
-  scan = ref_msg.get("scan") or family
+  ref_msg = sorted_events[0] if sorted_events else terminal
+  generation = terminal_gen or ref_msg.get("generation") or "unknown"
+  family = terminal.get("family") or ref_msg.get("family") or "bacnet"
+  scan = terminal_topic_scan or ref_msg.get("_topic_scan") or family
   total_chunks = len(sorted_events)
 
-  if expected_chunks is not None and total_chunks != expected_chunks:
+  if total_chunks != expected_chunks:
     sys.exit(
         f"Error: Chunk count mismatch (received {total_chunks}, expected"
         f" {expected_chunks} from terminal event_no)."
+    )
+  actual_seq = [evt_no for evt_no, _ in sorted_pairs]
+  expected_seq = list(range(1, expected_chunks + 1))
+  if actual_seq != expected_seq:
+    sys.exit(
+        f"Error: Non-contiguous chunk sequence (received {actual_seq},"
+        f" expected 1..{expected_chunks})."
     )
 
   pcap_data = bytearray()

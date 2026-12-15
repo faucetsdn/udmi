@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import fcntl
 import logging
 import os
+import re
 import select
 import socket
 import struct
@@ -34,19 +35,25 @@ BACNET_UDP_PORT = 47808
 GLOBAL_BACNET_DNET = 0xFFFF
 _MAX_BVLL_LEN = 1500
 _MAX_TAIL_BYTES = _MAX_BVLL_LEN + 28
+_INTERFACE_PATTERN = re.compile(r"^[A-Za-z0-9_.:@][A-Za-z0-9_.:@-]{0,14}$")
 
 
 def validate_trace_interface(interface: Optional[str]) -> str:
   """Validates that a trace capture interface is an explicit host interface."""
-  if not interface or not str(interface).strip():
+  if not isinstance(interface, str) or not interface.strip():
     raise ValueError(
         "Explicit host network interface is required for trace capture"
     )
-  iface = str(interface).strip()
+  iface = interface.strip()
   if iface.lower() == "any":
     raise ValueError(
         "Interface 'any' is not permitted for trace capture; specify an"
         " explicit host interface"
+    )
+  if not _INTERFACE_PATTERN.fullmatch(iface):
+    raise ValueError(
+        f"Invalid trace interface {iface!r}: must match"
+        f" {_INTERFACE_PATTERN.pattern}"
     )
   return iface
 
@@ -58,6 +65,10 @@ def build_trace_bpf_filter(
 ) -> str:
   """Builds the effective tcpdump BPF filter for trace captures."""
   base = (base_filter or "").strip()
+  if base.startswith("-"):
+    raise ValueError(
+        f"Invalid trace BPF filter {base!r}: must not start with '-'"
+    )
   if not exclude_capture_host:
     return base
   if not gateway_ip:
@@ -157,6 +168,7 @@ def resolve_gateway_ip(
       raise ValueError(
           f"Interface '{iface}' has no IPv4 address for capture host exclusion"
       )
+    return "0.0.0.0"
   elif require_interface_ip:
     raise ValueError(
         "Explicit capture interface is required for capture host exclusion"
@@ -283,19 +295,13 @@ def extract_bacnet_trace_observations(
               port_num = decoded.orig_port or outer_port or BACNET_UDP_PORT
               addr_key = f"{ip_str}:{port_num}"
             iam_observations.append((decoded.device_id, addr_key, is_routed))
-        idx = pos + bvlc_len
-        continue
+          idx = pos + bvlc_len
+          continue
     idx = pos + 1
 
   if len(next_tail) > _MAX_TAIL_BYTES:
     next_tail = next_tail[-_MAX_TAIL_BYTES:]
   return discovered_dnets, iam_observations, next_tail
-
-
-def extract_routed_networks_from_pcap_chunk(chunk: bytes) -> Set[int]:
-  """Extracts BACnet DNETs from router advertisement frames in a chunk."""
-  dnets, _, _ = extract_bacnet_trace_observations(chunk)
-  return dnets
 
 
 def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -312,6 +318,7 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
     global_wait_sec: float = 15.0,
     monotonic_fn: Callable[[], float] = time.monotonic,
     error_out: Optional[List[BaseException]] = None,
+    routed_networks_lock: Optional[threading.Lock] = None,
 ) -> None:
   """Executes broadcast Who-Is rounds spaced at t = 0, T/3, 2T/3."""
   if rounds <= 0:
@@ -354,7 +361,13 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
           interface=interface,
       )
 
-      for dnet in sorted(list(discovered_routed_networks)):
+      if routed_networks_lock is not None:
+        with routed_networks_lock:
+          dnets_snapshot = sorted(discovered_routed_networks)
+      else:
+        dnets_snapshot = sorted(list(discovered_routed_networks))
+
+      for dnet in dnets_snapshot:
         if stop_event.is_set():
           break
         send_raw_bvll(
@@ -395,6 +408,8 @@ def capture_packets(  # pylint: disable=too-many-arguments,too-many-positional-a
     stop_event: Optional[threading.Event] = None,
     on_ready: Optional[Callable[[], None]] = None,
     heartbeat_sec: Optional[float] = None,
+    max_mem_pct: Optional[float] = None,
+    circuit_breaker_flag: Optional[List[bool]] = None,
 ) -> Iterator[bytes]:
   """Spawns tcpdump to capture packets, yielding chunks of bytes.
 
@@ -408,26 +423,40 @@ def capture_packets(  # pylint: disable=too-many-arguments,too-many-positional-a
   - Strict caps on duration and byte volume.
   """
   iface = validate_trace_interface(interface)
+  clean_filter = (filter_str or "").strip()
+  if clean_filter.startswith("-"):
+    raise ValueError(
+        f"Invalid trace BPF filter {clean_filter!r}: must not start with '-'"
+    )
 
-  if check_safety_circuit_breaker and check_safety_circuit_breaker():
+  def _circuit_breaker_tripped() -> bool:
+    if not check_safety_circuit_breaker:
+      return False
+    if max_mem_pct is not None:
+      return bool(check_safety_circuit_breaker(max_mem_pct))
+    return bool(check_safety_circuit_breaker())
+
+  if _circuit_breaker_tripped():
     LOGGER.warning(
         "Safety circuit breaker active: Throttling packet capture before"
         " launch."
     )
+    if circuit_breaker_flag is not None:
+      circuit_breaker_flag.append(True)
     return
 
   LOGGER.info(
       "Starting packet capture. Interface: %s, Filter: '%s', Duration Limit:"
       " %ss, Size Limit: %s bytes",
       iface,
-      filter_str,
+      clean_filter,
       max_duration_sec,
       max_bytes,
   )
 
   cmd = ["tcpdump", "-i", iface, "-w", "-", "-U"]
-  if filter_str:
-    cmd.append(filter_str)
+  if clean_filter:
+    cmd.append(clean_filter)
 
   LOGGER.info("Executing cmd: %s", " ".join(cmd))
   proc = subprocess.Popen(  # pylint: disable=consider-using-with
@@ -498,11 +527,13 @@ def capture_packets(  # pylint: disable=too-many-arguments,too-many-positional-a
 
         readable, _, _ = select.select(rlist, [], [], poll_timeout)
 
-        if check_safety_circuit_breaker and check_safety_circuit_breaker():
+        if _circuit_breaker_tripped():
           LOGGER.warning(
               "Safety circuit breaker triggered: Throttling packet capture loop"
               " under memory pressure."
           )
+          if circuit_breaker_flag is not None:
+            circuit_breaker_flag.append(True)
           stopped_by_limit = True
           break
 
@@ -566,11 +597,13 @@ def capture_packets(  # pylint: disable=too-many-arguments,too-many-positional-a
           stopped_by_limit = True
           break
 
-        if check_safety_circuit_breaker and check_safety_circuit_breaker():
+        if _circuit_breaker_tripped():
           LOGGER.warning(
               "Safety circuit breaker triggered: Throttling packet capture"
               " fallback loop under memory pressure."
           )
+          if circuit_breaker_flag is not None:
+            circuit_breaker_flag.append(True)
           stopped_by_limit = True
           break
 

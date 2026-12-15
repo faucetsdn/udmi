@@ -8,6 +8,7 @@ implement to be orchestrated by the main Device class.
 
 import abc
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
         AbstractMessageDispatcher
 
 LOGGER = logging.getLogger(__name__)
+_SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 
 
 class BaseManager(abc.ABC):
@@ -103,7 +105,7 @@ class BaseManager(abc.ABC):
                                        device_id)
 
     def publish_upload(self, upload_model: DataModel, subfolder: str,
-        subset_key: Optional[str] = None,
+        subset_key: str,
         device_id: Optional[str] = None) -> None:
         """
         Helper method for managers to publish chunked upload messages.
@@ -111,15 +113,27 @@ class BaseManager(abc.ABC):
         Args:
             upload_model: The UDMI upload data model to publish.
             subfolder: The upload subfolder (e.g., 'discovery').
-            subset_key: (Optional) The stream discriminator mapped to Envelope.subSetKey.
+            subset_key: The stream discriminator mapped to Envelope.subSetKey
+                (must match ``^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$``).
             device_id: (Optional) The device ID to publish for.
+
+        Raises:
+            ValueError: If ``subset_key`` is missing or does not match the
+                Envelope.subSetKey pattern.
         """
+        if not isinstance(subset_key, str) or not _SUBSET_KEY_PATTERN.fullmatch(
+            subset_key
+        ):
+            raise ValueError(
+                f"Invalid upload subset_key {subset_key!r}: must match"
+                f" {_SUBSET_KEY_PATTERN.pattern}"
+            )
         if not self._dispatcher:
             LOGGER.error("Manager %s cannot publish upload: dispatcher not set.",
                          self.__class__.__name__)
             return
 
-        topic = f"uploads/{subfolder}/{subset_key}" if subset_key else f"uploads/{subfolder}"
+        topic = f"uploads/{subfolder}/{subset_key}"
         self._dispatcher.publish_event(topic, upload_model, device_id)
 
     def trigger_state_update(self, immediate: bool = False) -> None:

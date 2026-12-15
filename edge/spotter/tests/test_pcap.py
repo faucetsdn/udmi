@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 from edge.spotter.src.pcap import (
     GLOBAL_BACNET_DNET,
+    _compute_udp_checksum,
     build_trace_bpf_filter,
     build_whois_bvll,
     build_whois_router_to_network_bvll,
@@ -352,25 +353,117 @@ class TestPcapCapture(unittest.TestCase):
         mod.reassemble_pcap(abort_path, out_path)
       self.assertIn("Upload aborted by sender: boom", str(ctx.exception))
 
-      # Duplicate QoS 1 delivery and data record omitting event_no
+      # Identical QoS 1 duplicate delivery is deduplicated cleanly
       dup_path = os.path.join(tmpdir, "dup_events.json")
-      dup_events = [
-          events[0],
-          events[0],
-          {"generation": "2026-08-21T00:00:00Z", "data": "Zm9v"},
-          events[1],
-          events[2],
-      ]
+      dup_events = [events[0], events[0], events[1], events[2]]
       with open(dup_path, "w", encoding="utf-8") as f:
         json.dump(dup_events, f)
       dup_res = mod.reassemble_pcap(dup_path, out_path)
       self.assertEqual(dup_res["chunks"], 2)
       self.assertEqual(dup_res["sha256"], digest)
 
+      # Conflicting duplicate chunk for same event_no fails
+      conflict_path = os.path.join(tmpdir, "conflict_events.json")
+      conflict_chunk = dict(events[0])
+      conflict_chunk["data"] = base64.b64encode(b"DIFFERENT").decode("ascii")
+      with open(conflict_path, "w", encoding="utf-8") as f:
+        json.dump([events[0], conflict_chunk, events[1], events[2]], f)
+      with self.assertRaises(SystemExit) as conflict_ctx:
+        mod.reassemble_pcap(conflict_path, out_path)
+      self.assertIn("Conflicting duplicate chunk", str(conflict_ctx.exception))
+
+      # Sequence gap (e.g. {1, 3} with expected_chunks=2) fails contiguity check
+      gap_path = os.path.join(tmpdir, "gap_events.json")
+      gap_chunk = dict(events[1])
+      gap_chunk["event_no"] = 3
+      with open(gap_path, "w", encoding="utf-8") as f:
+        json.dump([events[0], gap_chunk, events[2]], f)
+      with self.assertRaises(SystemExit) as gap_ctx:
+        mod.reassemble_pcap(gap_path, out_path)
+      self.assertIn("Non-contiguous chunk sequence", str(gap_ctx.exception))
+
+      # Bool, null, and missing event_no all fail cleanly with SystemExit
+      for bad_evt_no in (False, True, None, "not-an-int"):
+        bad_path = os.path.join(tmpdir, "bad_evt.json")
+        with open(bad_path, "w", encoding="utf-8") as f:
+          json.dump([{"event_no": bad_evt_no, "data": "Zm9v"}], f)
+        with self.assertRaises(SystemExit) as bad_ctx:
+          mod.reassemble_pcap(bad_path, out_path)
+        self.assertIn("Invalid event_no", str(bad_ctx.exception))
+
+      # Missing terminal EOF fails instead of silently exiting 0
+      no_eof_path = os.path.join(tmpdir, "no_eof.json")
+      with open(no_eof_path, "w", encoding="utf-8") as f:
+        json.dump([events[0], events[1]], f)
+      with self.assertRaises(SystemExit) as no_eof_ctx:
+        mod.reassemble_pcap(no_eof_path, out_path)
+      self.assertIn("Missing terminal EOF", str(no_eof_ctx.exception))
+
+      # Multi-stream mosquitto_sub capture filters by terminal generation and
+      # parses <subSetKey> from topic prefix
+      mosq_path = os.path.join(tmpdir, "mosq.out")
+      old_chunk = dict(events[0])
+      old_chunk["generation"] = "2026-08-20T00:00:00Z"
+      old_chunk["data"] = base64.b64encode(b"STALE_GEN").decode("ascii")
+      with open(mosq_path, "w", encoding="utf-8") as f:
+        for ev in [old_chunk, events[0], events[1], events[2]]:
+          f.write(
+              f"/r/REG/d/DEV-1/uploads/discovery/custom_scan {json.dumps(ev)}\n"
+          )
+      mosq_res = mod.reassemble_pcap(mosq_path, out_path)
+      self.assertEqual(mosq_res["scan"], "custom_scan")
+      self.assertEqual(mosq_res["sha256"], digest)
+
   def test_resolve_gateway_ip_requires_interface_ip_when_requested(self):
     """Verifies require_interface_ip raises ValueError instead of fallback."""
     with self.assertRaises(ValueError):
-      resolve_gateway_ip("nonexistent_iface0", require_interface_ip=True)
+      resolve_gateway_ip("noiface0", require_interface_ip=True)
+
+  def test_resolve_gateway_ip_returns_zero_on_explicit_iface_miss(self):
+    """Verifies explicit interface SIOCGIFADDR failure returns 0.0.0.0."""
+    ip = resolve_gateway_ip("noiface0", require_interface_ip=False)
+    self.assertEqual(ip, "0.0.0.0")
+    self.assertEqual(_compute_udp_checksum(ip, "255.255.255.255", b"\x00" * 8), 0)
+
+  def test_cli_flag_injection_rejected_in_interface_and_filter(self):
+    """Verifies leading dashes and bad chars are rejected for tcpdump safety."""
+    for bad_iface in ("-w/tmp/out", "-r/etc/passwd", "eth0 -z sh", "a" * 16):
+      with self.assertRaises(ValueError):
+        validate_trace_interface(bad_iface)
+    for bad_filter in ("-w/tmp/out", "  -r /etc/passwd", "-z /bin/sh"):
+      with self.assertRaises(ValueError):
+        build_trace_bpf_filter(bad_filter)
+      with self.assertRaises(ValueError):
+        list(capture_packets("eth0", bad_filter, 5, 1000))
+
+  def test_extract_observations_recovers_after_false_positive_0x81(self):
+    """Verifies invalid 0x81 match advances by 1 byte, not bvlc_len."""
+    # False positive 0x81 0x0b with bvlc_len=16 right before a valid router msg
+    fake_prefix = b"\x81\x0b\x00\x10\xff\xff"
+    real_router = b"\x81\x0b\x00\x09\x01\x80\x01\x00\x64"  # I-Am-Router DNET=100
+    dnets, _, _ = extract_bacnet_trace_observations(
+        fake_prefix + real_router + b"\x00" * 16
+    )
+    self.assertIn(100, dnets)
+
+  @patch("edge.spotter.src.pcap.check_safety_circuit_breaker")
+  def test_capture_packets_forwards_max_mem_pct_and_sets_flag(self, mock_cb):
+    """Verifies capture_packets forwards max_mem_pct and records CB trip."""
+    mock_cb.return_value = True
+    cb_flag = []
+    chunks = list(
+        capture_packets(
+            "eth0",
+            "udp port 47808",
+            5,
+            1000,
+            max_mem_pct=72.5,
+            circuit_breaker_flag=cb_flag,
+        )
+    )
+    self.assertEqual(chunks, [])
+    self.assertEqual(cb_flag, [True])
+    mock_cb.assert_called_once_with(72.5)
 
 
 if __name__ == "__main__":

@@ -1032,14 +1032,21 @@ class SpotterDiscoveryManager(DiscoveryManager):
       return
 
     target_gen = None
+    is_periodic = False
     if fam_config:
       target_gen = getattr(fam_config, "generation", None) or (
           fam_config.get("generation") if isinstance(fam_config, dict) else None
       )
+      interval_val = getattr(fam_config, "scan_interval_sec", None) or (
+          fam_config.get("scan_interval_sec")
+          if isinstance(fam_config, dict)
+          else None
+      )
+      is_periodic = bool(interval_val)
     with self._state_lock:
       if not self._is_active_owner(scan_key, run_token):
         return
-      if target_gen:
+      if target_gen and (not f_state.generation or not is_periodic):
         f_state.generation = target_gen
       if not f_state.generation:
         f_state.generation = _format_generation(datetime.now(timezone.utc))
@@ -1152,6 +1159,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
       start_emitted = True
 
       discovered_routed_networks: Set[int] = set()
+      routed_networks_lock = threading.Lock()
       scan_round_timestamps: List[str] = []
       bvll_tail = b""
 
@@ -1169,13 +1177,14 @@ class SpotterDiscoveryManager(DiscoveryManager):
                 "interface": interface,
                 "src_ip": gateway_ip,
                 "error_out": whois_errors,
+                "routed_networks_lock": routed_networks_lock,
             },
             name="BACnet-Trace-WhoIs",
             daemon=True,
         )
         whois_thread.start()
 
-      chunk_size = 128 * 1024
+      chunk_size = 32 * 1024
       pending_buf = bytearray()
       sha256_hasher = hashlib.sha256()
       total_bytes = 0
@@ -1218,6 +1227,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           if self.trace_flush_interval_sec > 0
           else None
       )
+      capture_cb_flag: List[bool] = []
       data_generator = capture_packets(
           interface=interface,
           filter_str=effective_filter,
@@ -1226,6 +1236,8 @@ class SpotterDiscoveryManager(DiscoveryManager):
           stop_event=whois_stop_event,
           on_ready=_start_whois_rounds if family == "bacnet" else None,
           heartbeat_sec=heartbeat,
+          max_mem_pct=self.max_mem_pct,
+          circuit_breaker_flag=capture_cb_flag,
       )
 
       try:
@@ -1248,7 +1260,8 @@ class SpotterDiscoveryManager(DiscoveryManager):
                   chunk, tail=bvll_tail
               )
               if routed:
-                discovered_routed_networks.update(routed)
+                with routed_networks_lock:
+                  discovered_routed_networks.update(routed)
             pending_buf.extend(chunk)
             while len(pending_buf) >= chunk_size:
               slice_bytes = bytes(pending_buf[:chunk_size])
@@ -1266,6 +1279,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
         close_fn = getattr(data_generator, "close", None)
         if callable(close_fn):
           close_fn()
+
+      if capture_cb_flag:
+        circuit_breaker_tripped = True
 
       cancelled_externally = whois_stop_event.is_set() and not whois_errors
       whois_stop_event.set()
@@ -1406,6 +1422,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
           f_state.phase = DiscoveryPhase.stopped
           f_state.status = err_status
     finally:
+      whois_stop_event.set()
+      if whois_thread and whois_thread.is_alive():
+        whois_thread.join(timeout=2.0)
       with self._state_lock:
         if self._trace_stop_events.get(scan_key) is whois_stop_event:
           del self._trace_stop_events[scan_key]
