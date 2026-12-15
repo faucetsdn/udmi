@@ -340,7 +340,8 @@ class SpotterDiscoveryManager(DiscoveryManager):
       f_state = FamilyDiscoveryState()
       state_map[name] = f_state
     if (
-        getattr(f_state, "phase", None) == DiscoveryPhase.active
+        scan_key in self._active_runs
+        or getattr(f_state, "phase", None) == DiscoveryPhase.active
         or getattr(f_state, "active", False)
     ):
       return False
@@ -401,6 +402,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
         stale_key = ("families", stale)
         self._active_event_counts.pop(stale_key, None)
         self._last_scan_times_by_key.pop(stale_key, None)
+        self._last_scan_times.pop(stale, None)
         active_run = self._active_runs.pop(stale_key, None)
         self._signal_trace_stop(stale_key)
         if active_run is not None and active_run[1] is not None:
@@ -1244,7 +1246,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
             f"Starting trace capture for family '{family}'...",
         )
         self._trace_stop_events[scan_key] = whois_stop_event
-      self.trigger_state_update(immediate=True)
+      self.trigger_state_update()
 
       LOGGER.info(
           "Spawning TRACE capture worker on '%s' (filter: '%s', max_duration:"
@@ -1392,6 +1394,16 @@ class SpotterDiscoveryManager(DiscoveryManager):
         _emit_chunk(bytes(pending_buf))
         pending_buf.clear()
 
+      def _publish_terminal_abort(abort_msg: DiscoveryUploads) -> None:
+        nonlocal start_emitted
+        start_emitted = False
+        try:
+          self.publish_upload(
+              abort_msg, "discovery", subset_key=scan_name, wait=True
+          )
+        except Exception as pub_err:  # pylint: disable=broad-exception-caught
+          LOGGER.warning("Failed to publish abort status marker: %s", pub_err)
+
       with self._state_lock:
         still_owner = self._is_active_owner(scan_key, run_token)
       if not still_owner:
@@ -1409,7 +1421,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
               event_no=-(chunk_count + 1),
               status=abort_status,
           )
-          self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+          _publish_terminal_abort(abort_msg)
         return
 
       if circuit_breaker_tripped and chunk_count == 0:
@@ -1426,12 +1438,16 @@ class SpotterDiscoveryManager(DiscoveryManager):
             event_no=-1,
             status=abort_status,
         )
-        self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+        _publish_terminal_abort(abort_msg)
         with self._state_lock:
           if self._is_active_owner(scan_key, run_token):
             f_state.phase = DiscoveryPhase.stopped
             f_state.active_count = 0
-            f_state.status = abort_status
+            f_state.status = _make_status(
+                status_category,
+                400,
+                "Trace capture throttled by safety circuit breaker",
+            )
         return
 
       if cancelled_externally and total_bytes == 0:
@@ -1448,7 +1464,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
             event_no=-1,
             status=abort_status,
         )
-        self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+        _publish_terminal_abort(abort_msg)
         with self._state_lock:
           if self._is_active_owner(scan_key, run_token):
             f_state.phase = DiscoveryPhase.stopped
@@ -1470,7 +1486,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
           event_no=-(chunk_count + 1),
           sha256=digest,
       )
-      self.publish_upload(eof_msg, "discovery", subset_key=scan_name)
+      self.publish_upload(
+          eof_msg, "discovery", subset_key=scan_name, wait=True
+      )
       LOGGER.info(
           "Capture complete (%d bytes, %d chunks, sha256=%s).",
           total_bytes,
@@ -1511,7 +1529,9 @@ class SpotterDiscoveryManager(DiscoveryManager):
               event_no=-(chunk_count + 1),
               status=err_status,
           )
-          self.publish_upload(abort_msg, "discovery", subset_key=scan_name)
+          self.publish_upload(
+              abort_msg, "discovery", subset_key=scan_name, wait=True
+          )
         except Exception as pub_err:  # pylint: disable=broad-exception-caught
           LOGGER.warning("Failed to publish abort status marker: %s", pub_err)
       with self._state_lock:

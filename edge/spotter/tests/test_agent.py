@@ -468,23 +468,29 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.manager._run_trace_capture("ether", fam_config)
 
     upload_calls = [
-        c[0]
-        for c in self.mock_dispatcher.publish_event.call_args_list
+        c
+        for c in self.mock_dispatcher.publish_upload.call_args_list
         if c[0][0] == "uploads/discovery/ether"
     ]
     self.assertEqual(len(upload_calls), 2)
+    self.assertFalse(upload_calls[0].kwargs.get("wait", False))
+    self.assertTrue(upload_calls[1].kwargs.get("wait", False))
 
-    chunk_msg = upload_calls[0][1]
+    chunk_msg = upload_calls[0][0][1]
     self.assertEqual(chunk_msg.event_no, 1)
     self.assertEqual(chunk_msg.family, "ether")
     self.assertEqual(base64.b64decode(chunk_msg.data, validate=True), raw_bytes)
 
-    eof_msg = upload_calls[1][1]
+    eof_msg = upload_calls[1][0][1]
     self.assertEqual(eof_msg.event_no, -2)
     self.assertEqual(eof_msg.family, "ether")
     self.assertEqual(eof_msg.sha256, hashlib.sha256(raw_bytes).hexdigest())
     self.assertIsNone(eof_msg.data)
     self.assertIsNone(eof_msg.status)
+
+    # Verify non-blocking state updates only (no immediate=True deadlock risk)
+    for call in self.mock_device.trigger_state_update.call_args_list:
+      self.assertFalse(call.kwargs.get("immediate", False))
 
     f_state = self.manager._discovery_state.families["ether"]
     self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
@@ -517,14 +523,15 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.manager._run_trace_capture("ether", fam_config)
 
     upload_calls = [
-        c[0]
-        for c in self.mock_dispatcher.publish_event.call_args_list
+        c
+        for c in self.mock_dispatcher.publish_upload.call_args_list
         if c[0][0] == "uploads/discovery/ether"
     ]
     self.assertEqual(len(upload_calls), 1)
-    self.assertEqual(upload_calls[0][1].event_no, -1)
-    self.assertIsNone(upload_calls[0][1].sha256)
-    self.assertEqual(upload_calls[0][1].status.level, 500)
+    self.assertTrue(upload_calls[0].kwargs.get("wait", False))
+    self.assertEqual(upload_calls[0][0][1].event_no, -1)
+    self.assertIsNone(upload_calls[0][0][1].sha256)
+    self.assertEqual(upload_calls[0][0][1].status.level, 500)
 
     f_state = self.manager._discovery_state.families["ether"]
     self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
@@ -611,7 +618,7 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
 
     upload_calls = [
         c[0][1]
-        for c in self.mock_dispatcher.publish_event.call_args_list
+        for c in self.mock_dispatcher.publish_upload.call_args_list
         if c[0][0] == "uploads/discovery/bacnet_trace"
     ]
     self.assertGreaterEqual(len(upload_calls), 2)
@@ -647,7 +654,7 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
 
     uploads = [
         c[0][1]
-        for c in self.mock_dispatcher.publish_event.call_args_list
+        for c in self.mock_dispatcher.publish_upload.call_args_list
         if c[0][0] == "uploads/discovery/bounded_trace"
     ]
     data_chunks = [u for u in uploads if u.event_no > 0]
@@ -746,7 +753,7 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
 
     eofs = [
         c[0][1]
-        for c in self.mock_dispatcher.publish_event.call_args_list
+        for c in self.mock_dispatcher.publish_upload.call_args_list
         if c[0][0] == "uploads/discovery/periodic_trace"
         and c[0][1].event_no < 0
     ]
@@ -973,6 +980,145 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
     self.assertEqual(f_state.status.level, 400)
     self.assertIn("throttled by safety circuit breaker", f_state.status.message)
+
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="192.168.1.10",
+  )
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_run_trace_chunk_publish_failure_reports_500_and_aborts(
+      self, mock_capture, unused_mock_gw
+  ):
+    """Verifies chunk publish failure fails trace with status 500 instead of 200."""
+    mock_capture.return_value = [b"\xd4\xc3\xb2\xa1" + b"\x00" * 20]
+    calls = []
+
+    def _fail_first_upload(channel, msg, *_args, **kwargs):
+      calls.append((channel, msg, kwargs))
+      if msg.event_no > 0:
+        raise RuntimeError("MQTT publish failed rc=4")
+
+    self.mock_dispatcher.publish_upload.side_effect = _fail_first_upload
+    fam_config = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:20:00Z",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+        scan_duration_sec=2,
+    )
+    self.manager._discovery_state.families["ether"] = MagicMock()
+    self.manager._run_trace_capture("ether", fam_config)
+
+    f_state = self.manager._discovery_state.families["ether"]
+    self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+    self.assertEqual(f_state.status.level, 500)
+    self.assertIn("rc=4", f_state.status.message)
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(calls[1][1].event_no, -2)
+    self.assertEqual(calls[1][1].status.level, 500)
+    self.assertTrue(calls[1][2].get("wait"))
+
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="192.168.1.10",
+  )
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_run_trace_zero_chunk_cb_sets_state_400_and_abort_500(
+      self, mock_capture, unused_mock_gw
+  ):
+    """Verifies 0-chunk CB stop sets upload abort=500 and state status=400."""
+
+    def _trip_cb(**kwargs):
+      kwargs["circuit_breaker_flag"].append(True)
+      return iter([])
+
+    mock_capture.side_effect = _trip_cb
+    fam_config = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:25:00Z",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+        scan_duration_sec=2,
+    )
+    self.manager._discovery_state.families["ether"] = MagicMock()
+    self.manager._run_trace_capture("ether", fam_config)
+
+    f_state = self.manager._discovery_state.families["ether"]
+    self.assertEqual(f_state.phase, DiscoveryPhase.stopped)
+    self.assertEqual(f_state.status.level, 400)
+    upload_calls = self.mock_dispatcher.publish_upload.call_args_list
+    self.assertEqual(len(upload_calls), 1)
+    self.assertEqual(upload_calls[0][0][1].event_no, -1)
+    self.assertEqual(upload_calls[0][0][1].status.level, 500)
+    self.assertTrue(upload_calls[0].kwargs.get("wait"))
+
+    # If the early abort publish times out, it must not double-publish a second abort
+    self.mock_dispatcher.publish_upload.reset_mock()
+    self.mock_dispatcher.publish_upload.side_effect = TimeoutError("ack timeout")
+    self.manager._run_trace_capture("ether", fam_config)
+    self.assertEqual(self.mock_dispatcher.publish_upload.call_count, 1)
+    self.assertEqual(
+        self.manager._discovery_state.families["ether"].status.level, 400
+    )
+
+  def test_reconcile_skips_active_runs_and_family_removal_clears_last_scan_time(
+      self,
+  ):
+    """Verifies active_runs guard during pre-flight and _last_scan_times cleanup."""
+    scan_key = ("scans", "preflight_trace")
+    self.manager._active_runs[scan_key] = (object(), None)
+    f_state = self.manager._get_or_create_state(scan_key)
+    f_state.active = False
+    f_state.phase = DiscoveryPhase.pending
+    f_state.generation = "2026-07-08T14:00:00Z"
+
+    new_cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:00:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+    )
+    changed = self.manager._reconcile_scan_entry(
+        scan_key, new_cfg, datetime.now(timezone.utc)
+    )
+    self.assertFalse(changed)
+    self.assertEqual(f_state.generation, "2026-07-08T14:00:00Z")
+
+    # Removing a family must clear both _last_scan_times_by_key and _last_scan_times
+    self.manager._set_last_scan_time(("families", "ether"), 12345.0)
+    self.manager._get_or_create_state(("families", "ether"))
+    self.manager.handle_config(Config(discovery=DiscoveryConfig(families={})))
+    self.assertNotIn(("families", "ether"), self.manager._last_scan_times_by_key)
+    self.assertNotIn("ether", self.manager._last_scan_times)
+
+  @patch("edge.spotter.src.agent.wait_for_broker_readiness", return_value=True)
+  @patch("edge.spotter.src.agent.build_bacnet_provider")
+  @patch("edge.spotter.src.agent.LocalnetManager")
+  @patch("edge.spotter.src.agent.create_device")
+  @patch("edge.spotter.src.agent.load_config")
+  def test_agent_main_capture_only_skips_active_provider_registration(
+      self, mock_load_config, mock_create_device, mock_localnet_cls,
+      mock_build_bacnet, unused_mock_broker
+  ):
+    """Verifies capture_only mode registers no active providers by default."""
+    mock_load_config.return_value = {
+        "mqtt": {"device_id": "SPOTTER-1"},
+        "udmi": {"discovery": {"mode": "capture_only"}},
+    }
+    mock_device = MagicMock()
+    mock_create_device.return_value = mock_device
+    mock_localnet = MagicMock()
+    mock_localnet_cls.return_value = mock_localnet
+
+    with (
+        patch("sys.argv", ["agent.py", "--config", "dummy.json"]),
+        patch("edge.spotter.src.agent.signal.signal"),
+        patch("edge.spotter.src.agent.enable_non_null_serialization"),
+        patch("edge.spotter.src.agent.logging.basicConfig"),
+    ):
+      from edge.spotter.src.agent import main as agent_main  # pylint: disable=import-outside-toplevel
+
+      agent_main()
+
+    mock_build_bacnet.assert_not_called()
+    mock_localnet.register_provider.assert_not_called()
 
   def test_handle_config_marks_new_generation_as_pending(self):
     """Verifies new generation in discovery config marks phase as pending."""

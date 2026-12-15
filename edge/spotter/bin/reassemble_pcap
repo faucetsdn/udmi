@@ -92,8 +92,9 @@ def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
     if " " in line and not line.startswith("{"):
       topic, _, payload = line.partition(" ")
       topic_scan = _extract_topic_subset_key(topic)
-      if topic_scan:
-        topic_full = topic.strip()
+      if not topic_scan:
+        continue
+      topic_full = topic.strip()
     else:
       payload = line
 
@@ -157,13 +158,9 @@ def reassemble_pcap(
   # Validate all terminal markers for the selected stream are identical
   # (allowing QoS 1 duplicates while rejecting conflicting EOF/abort markers).
   for other_evt_no, other in eof_events:
-    if terminal_gen and other.get("generation") and (
-        other.get("generation") != terminal_gen
-    ):
+    if terminal_gen and other.get("generation") != terminal_gen:
       continue
-    if terminal_topic_full and other.get("_topic_full") and (
-        other.get("_topic_full") != terminal_topic_full
-    ):
+    if terminal_topic_full and other.get("_topic_full") != terminal_topic_full:
       continue
     if (
         other_evt_no != terminal_evt_no
@@ -195,13 +192,9 @@ def reassemble_pcap(
   for evt_no, msg in validated:
     if evt_no <= 0:
       continue
-    if terminal_gen and msg.get("generation") and (
-        msg.get("generation") != terminal_gen
-    ):
+    if terminal_gen and msg.get("generation") != terminal_gen:
       continue
-    if terminal_topic_full and msg.get("_topic_full") and (
-        msg.get("_topic_full") != terminal_topic_full
-    ):
+    if terminal_topic_full and msg.get("_topic_full") != terminal_topic_full:
       continue
     if msg.get("data"):
       if evt_no in deduped_events:
@@ -242,7 +235,7 @@ def reassemble_pcap(
     try:
       chunk_bytes = decode_chunk_bytes(b64_str)
       pcap_data.extend(chunk_bytes)
-    except (binascii.Error, ValueError) as err:
+    except (binascii.Error, ValueError, TypeError) as err:
       sys.exit(f"Error: Failed to decode base64 chunk at index {idx}: {err}")
 
   if not pcap_data and expected_chunks != 0:

@@ -72,6 +72,27 @@ class AbstractMessageDispatcher(ABC):
         """
 
     @abstractmethod
+    def publish_upload(  # pylint: disable=too-many-arguments
+        self,
+        channel: str,
+        upload: DataModel,
+        device_id: Optional[str] = None,
+        *,
+        wait: bool = False,
+        timeout: Optional[float] = 10.0,
+    ) -> None:
+        """
+        Serializes and publishes a device Upload message, propagating failures.
+
+        Args:
+            channel: The upload channel (e.g., 'uploads/discovery/<subSetKey>').
+            upload: The UDMI Upload object (schema-derived).
+            device_id: (Optional) Target device ID.
+            wait: (Optional) If True, blocks until QoS 1 acknowledgement.
+            timeout: (Optional) Maximum seconds to wait when ``wait=True``.
+        """
+
+    @abstractmethod
     def connect(self) -> None:
         """Connects the underlying messaging client."""
 

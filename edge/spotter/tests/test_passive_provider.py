@@ -941,7 +941,7 @@ class TestPassiveCompliance(unittest.TestCase):
     mgr = SpotterDiscoveryManager(max_mem_pct=90.0)
     published = []
     mgr.publish_event = lambda ev, cat: published.append((ev, cat))
-    mgr.publish_upload = lambda ev, sub, subset_key=None: published.append(
+    mgr.publish_upload = lambda ev, sub, subset_key=None, **_kw: published.append(
         (ev, f"uploads/{sub}/{subset_key}" if subset_key else f"uploads/{sub}")
     )
 

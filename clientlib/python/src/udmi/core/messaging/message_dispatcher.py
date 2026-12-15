@@ -143,6 +143,26 @@ class MessageDispatcher(AbstractMessageDispatcher):
         except Exception as e: # pylint: disable=broad-exception-caught
             LOGGER.error("Failed to publish event %s: %s", channel, e)
 
+    def publish_upload(  # pylint: disable=too-many-arguments
+        self,
+        channel: str,
+        upload: DataModel,
+        device_id: Optional[str] = None,
+        *,
+        wait: bool = False,
+        timeout: Optional[float] = 10.0,
+    ) -> None:
+        LOGGER.debug("Publishing upload to '%s'...", channel)
+        payload = json.dumps(_strip_none_fields(json.loads(upload.to_json())))
+        self._client.publish(
+            channel,
+            payload,
+            device_id,
+            wait=wait,
+            raise_on_error=True,
+            timeout=timeout,
+        )
+
     def is_connected(self) -> bool:
         return self._client.is_connected()
 

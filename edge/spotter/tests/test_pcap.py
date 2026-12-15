@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,10 +25,14 @@ from edge.spotter.src.pcap import (
     extract_bacnet_trace_observations,
     resolve_gateway_ip,
     run_bacnet_trace_whois_rounds,
+    send_raw_bvll,
     validate_trace_interface,
 )
 
 _RealPopen = subprocess.Popen
+REASSEMBLE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "bin", "reassemble_pcap"
+)
 
 
 class TestPcapCapture(unittest.TestCase):
@@ -265,10 +270,12 @@ class TestPcapCapture(unittest.TestCase):
         ),
     )
     self.assertEqual(len(timestamps), 2)
-    # 4 sends/round: WIRTN + local Who-Is + DNET 2001 + global 0xFFFF
+    # 4 sends/round: WIRTN + local Who-Is + global 0xFFFF + DNET 2001
     self.assertEqual(mock_send.call_count, 8)
+    global_pdu = mock_send.call_args_list[-2].kwargs["pdu"]
     last_pdu = mock_send.call_args_list[-1].kwargs["pdu"]
-    self.assertEqual(last_pdu, build_whois_bvll(dnet=GLOBAL_BACNET_DNET))
+    self.assertEqual(global_pdu, build_whois_bvll(dnet=GLOBAL_BACNET_DNET))
+    self.assertEqual(last_pdu, build_whois_bvll(dnet=2001))
 
   def test_reassemble_pcap_uncompressed_and_sha256_verification(self):
     """Verifies reassemble_pcap sha256 match and status abort handling."""
@@ -528,6 +535,132 @@ class TestPcapCapture(unittest.TestCase):
       )
       self.assertEqual(len(timestamps), 3)
       self.assertLessEqual(fake_now[0], duration)
+
+  def test_false_positive_0x81_large_len_does_not_stall_dnet_parsing(self):
+    """Verifies coincidental 0x81 0x0b 0x05 0xdc does not block following DNET."""
+    # 30-byte dummy prefix + false positive 0x81 0x0b len=1500 + real router
+    false_pos = b"\x00" * 30 + b"\x81\x0b\x05\xdc"
+    real_router = b"\x81\x0b\x00\x09\x01\x80\x01\x07\xd1"  # DNET=2001
+    dnets, _, tail = extract_bacnet_trace_observations(false_pos + real_router)
+    self.assertEqual(dnets, {2001})
+    self.assertEqual(tail, b"")
+
+  def test_extract_observations_records_passive_snet(self):
+    """Verifies decoded.snet is added to discovered_dnets."""
+    # BVLL Original-Broadcast-NPDU (0x0b), NPDU v1, ctrl=0x08 (SNET present),
+    # SNET=3005 (0x0bbd), SLEN=1, SADR=0x05, APDU Unconfirmed I-Am dev=1234
+    npdu = bytes([0x01, 0x08, 0x0B, 0xBD, 0x01, 0x05])
+    apdu = bytes([0x10, 0x00, 0xC4, 0x02, 0x00, 0x04, 0xD2])
+    bvll = bytes([0x81, 0x0B, 0x00, 4 + len(npdu) + len(apdu)]) + npdu + apdu
+    dnets, obs, _ = extract_bacnet_trace_observations(bvll)
+    self.assertIn(3005, dnets)
+    self.assertEqual(len(obs), 1)
+    self.assertEqual(obs[0][0], 1234)
+
+  @patch("edge.spotter.src.pcap.send_raw_bvll", return_value=True)
+  def test_whois_sends_global_before_per_dnet_loop(self, mock_send):
+    """Verifies global Who-Is is transmitted before paced per-DNET probes."""
+    stop_evt = threading.Event()
+    run_bacnet_trace_whois_rounds(
+        discovered_routed_networks={2001, 2002},
+        stop_event=stop_evt,
+        max_duration_sec=5,
+        interface="eth0",
+        rounds=1,
+        router_wait_sec=0.0,
+        dnet_pace_sec=0.0,
+    )
+    pdus = [call.kwargs["pdu"] for call in mock_send.call_args_list]
+    global_pdu = build_whois_bvll(dnet=0xFFFF, unicast=False)
+    dnet_2001_pdu = build_whois_bvll(dnet=2001, unicast=False)
+    self.assertIn(global_pdu, pdus)
+    self.assertIn(dnet_2001_pdu, pdus)
+    self.assertLess(pdus.index(global_pdu), pdus.index(dnet_2001_pdu))
+
+  @patch("edge.spotter.src.pcap.socket.socket")
+  def test_send_raw_bvll_binds_explicit_src_ip(self, mock_sock_cls):
+    """Verifies raw socket binds to src_ip when non-zero to match checksum."""
+    mock_sock = MagicMock()
+    mock_sock_cls.return_value.__enter__.return_value = mock_sock
+    send_raw_bvll(
+        pdu=build_whois_bvll(),
+        dst_ip="255.255.255.255",
+        src_ip="10.0.0.5",
+        interface="eth0",
+    )
+    mock_sock.bind.assert_called_once_with(("10.0.0.5", 0))
+
+    mock_sock.reset_mock()
+    send_raw_bvll(
+        pdu=build_whois_bvll(),
+        dst_ip="255.255.255.255",
+        src_ip="0.0.0.0",
+        interface="eth0",
+    )
+    mock_sock.bind.assert_not_called()
+
+  def test_reassemble_pcap_skips_non_upload_topics_and_strict_scoping(self):
+    """Verifies non-upload topics are skipped, strict scoping, and TypeError."""
+    raw = b"\xd4\xc3\xb2\xa1" + b"\x00" * 20
+    b64 = base64.b64encode(raw).decode("ascii")
+    sha = hashlib.sha256(raw).hexdigest()
+    lines = [
+        # Non-upload topic with event_no=0 must be ignored completely
+        '/r/reg/d/dev1/events/discovery {"event_no": 0, "generation": "g1"}',
+        # Valid upload stream
+        (
+            "/r/reg/d/dev1/uploads/discovery/bacnet "
+            + json.dumps({
+                "event_no": 1,
+                "generation": "g1",
+                "family": "bacnet",
+                "data": b64,
+            })
+        ),
+        # Untagged chunk without generation must not leak into scoped stream
+        json.dumps({"event_no": 2, "family": "bacnet", "data": b64}),
+        (
+            "/r/reg/d/dev1/uploads/discovery/bacnet "
+            + json.dumps({
+                "event_no": -2,
+                "generation": "g1",
+                "family": "bacnet",
+                "sha256": sha,
+            })
+        ),
+    ]
+    with tempfile.TemporaryDirectory() as tmpdir:
+      in_path = os.path.join(tmpdir, "in.txt")
+      out_path = os.path.join(tmpdir, "out.pcap")
+      with open(in_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+      res = subprocess.run(
+          [sys.executable, REASSEMBLE_BIN, in_path, out_path],
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res.returncode, 0, res.stderr)
+      with open(out_path, "rb") as f:
+        self.assertEqual(f.read(), raw)
+
+      # Non-string data must exit cleanly with decode error (catching TypeError)
+      bad_path = os.path.join(tmpdir, "bad.txt")
+      with open(bad_path, "w", encoding="utf-8") as f:
+        f.write(
+            json.dumps({"event_no": 1, "generation": "g1", "data": 12345})
+            + "\n"
+            + json.dumps({"event_no": -2, "generation": "g1", "sha256": sha})
+            + "\n"
+        )
+      res_bad = subprocess.run(
+          [sys.executable, REASSEMBLE_BIN, bad_path, out_path],
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertNotEqual(res_bad.returncode, 0)
+      self.assertIn("Failed to decode base64 chunk", res_bad.stderr)
 
 
 if __name__ == "__main__":

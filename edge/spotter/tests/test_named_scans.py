@@ -70,11 +70,11 @@ class TestSpotterNamedScans(unittest.TestCase):
     self.mock_dispatcher = MagicMock()
     self.published_events = []
 
-    def _capture_publish(channel, msg, qos=1):
-      del qos
+    def _capture_publish(channel, msg, *_args, **_kwargs):
       self.published_events.append((channel, msg))
 
     self.mock_dispatcher.publish_event.side_effect = _capture_publish
+    self.mock_dispatcher.publish_upload.side_effect = _capture_publish
 
   def _make_manager(self, provider_factories=None):
     mgr = SpotterDiscoveryManager(provider_factories=provider_factories)

@@ -218,6 +218,8 @@ def send_raw_bvll(  # pylint: disable=too-many-arguments,too-many-positional-arg
           socket.SO_BINDTODEVICE,
           iface.encode("utf-8") + b"\x00",
       )
+    if src_ip not in ("0.0.0.0", ""):
+      raw_sock.bind((src_ip, 0))
     raw_sock.sendto(udp_frame, (dst_ip, dst_port))
   return True
 
@@ -251,26 +253,38 @@ def extract_bacnet_trace_observations(
     if pos < 0:
       break
     if pos + 4 > buf_len:
-      keep_from = max(0, pos - 28)
-      next_tail = buf[keep_from:]
+      if not next_tail:
+        keep_from = max(0, pos - 28)
+        next_tail = buf[keep_from:]
       break
 
     bvlc_func = buf[pos + 1]
     if bvlc_func in (0x04, 0x0A, 0x0B):
       bvlc_len = int.from_bytes(buf[pos + 2 : pos + 4], "big")
       if 7 <= bvlc_len <= _MAX_BVLL_LEN:
+        has_ipv4_udp = (
+            pos >= 28
+            and (buf[pos - 28] >> 4) == 4
+            and (buf[pos - 28] & 0x0F) == 5
+            and buf[pos - 19] == socket.IPPROTO_UDP
+        )
+        udp_len_matches = (
+            has_ipv4_udp
+            and int.from_bytes(buf[pos - 4 : pos - 2], "big") == bvlc_len + 8
+        )
         if pos + bvlc_len > buf_len:
-          keep_from = max(0, pos - 28)
-          next_tail = buf[keep_from:]
-          break
+          is_plausible_raw_bvll = pos < 28 and (
+              pos + 4 >= buf_len or buf[pos + 4] == 0x01 or bvlc_func == 0x04
+          )
+          if (udp_len_matches or is_plausible_raw_bvll) and not next_tail:
+            keep_from = max(0, pos - 28)
+            next_tail = buf[keep_from:]
+          idx = pos + 1
+          continue
 
         outer_ip: Optional[str] = None
         outer_port: int = BACNET_UDP_PORT
-        if (
-            pos >= 28
-            and (buf[pos - 28] >> 4) == 4
-            and buf[pos - 19] == socket.IPPROTO_UDP
-        ):
+        if has_ipv4_udp:
           try:
             outer_ip = socket.inet_ntoa(buf[pos - 16 : pos - 12])
             outer_port = int.from_bytes(buf[pos - 8 : pos - 6], "big")
@@ -285,6 +299,8 @@ def extract_bacnet_trace_observations(
         if decoded:
           if decoded.iam_router_networks:
             discovered_dnets.update(decoded.iam_router_networks)
+          if decoded.snet is not None:
+            discovered_dnets.add(decoded.snet)
           if decoded.device_id is not None:
             is_routed = decoded.snet is not None
             if is_routed:
@@ -295,6 +311,7 @@ def extract_bacnet_trace_observations(
               port_num = decoded.orig_port or outer_port or BACNET_UDP_PORT
               addr_key = f"{ip_str}:{port_num}"
             iam_observations.append((decoded.device_id, addr_key, is_routed))
+          next_tail = b""
           idx = pos + bvlc_len
           continue
     idx = pos + 1
@@ -382,6 +399,17 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
       else:
         dnets_snapshot = sorted(list(discovered_routed_networks))
 
+      if stop_event.is_set():
+        break
+
+      send_raw_bvll(
+          pdu=build_whois_bvll(dnet=GLOBAL_BACNET_DNET, unicast=False),
+          dst_ip=dst_ip,
+          src_ip=src_ip,
+          src_port=BACNET_UDP_PORT,
+          interface=interface,
+      )
+
       for dnet in dnets_snapshot:
         if stop_event.is_set():
           break
@@ -394,17 +422,6 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
         )
         if dnet_pace_sec > 0 and stop_event.wait(timeout=dnet_pace_sec):
           break
-
-      if stop_event.is_set():
-        break
-
-      send_raw_bvll(
-          pdu=build_whois_bvll(dnet=GLOBAL_BACNET_DNET, unicast=False),
-          dst_ip=dst_ip,
-          src_ip=src_ip,
-          src_port=BACNET_UDP_PORT,
-          interface=interface,
-      )
   except BaseException as err:  # pylint: disable=broad-exception-caught
     if error_out is not None:
       error_out.append(err)

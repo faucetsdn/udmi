@@ -88,7 +88,7 @@ Spotter processes diagnostic packet capture triggers sent declaratively over the
    ./edge/spotter/bin/reassemble_pcap upload_events.json capture.pcap
 
    # Or stream directly from mosquitto subscriber:
-   mosquitto_sub -h $BROKER -t '/r/+/d/+/uploads/discovery/+' | ./edge/spotter/bin/reassemble_pcap - live.pcap
+   mosquitto_sub -v -h $BROKER -t '/r/+/d/+/uploads/discovery/+' | ./edge/spotter/bin/reassemble_pcap - live.pcap
    ```
 
 ---

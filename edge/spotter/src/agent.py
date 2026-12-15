@@ -530,9 +530,19 @@ def main():
   discovery_cfg = raw_disc_cfg if isinstance(raw_disc_cfg, dict) else {}
   raw_mode = discovery_cfg.get("mode")
   discovery_mode = "full" if raw_mode is None else raw_mode
-  bacnet_enabled = is_truthy(discovery_cfg.get("bacnet", True))
-  ether_enabled = is_truthy(discovery_cfg.get("ether", True))
-  ipv4_enabled = is_truthy(discovery_cfg.get("ipv4", True))
+  is_capture_only = (
+      isinstance(discovery_mode, str)
+      and discovery_mode.strip().lower() == "capture_only"
+  )
+  bacnet_enabled = (
+      False if is_capture_only else is_truthy(discovery_cfg.get("bacnet", True))
+  )
+  ether_enabled = (
+      False if is_capture_only else is_truthy(discovery_cfg.get("ether", True))
+  )
+  ipv4_enabled = (
+      False if is_capture_only else is_truthy(discovery_cfg.get("ipv4", True))
+  )
 
   localnet_manager = LocalnetManager()
   provider_factories: Dict[str, Any] = {}
