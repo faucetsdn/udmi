@@ -404,7 +404,7 @@ def collect_run_targets(site_dir: str, device_id: str) -> List[Dict[str, Any]]:
     """Reports every distinct target this device's recorded runs actually used.
 
     The target of a run is a property of that run, not of the site model. One
-    batch may have gone to `gbos` and the next to `gref`, and a site model's
+    batch may have gone to `mqtt` and the next to `gref`, and a site model's
     `cloud_iot_config.json` records only the currently configured destination --
     which may be neither. Displaying that static value next to historical
     results would assert a provenance nobody verified.

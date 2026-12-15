@@ -14,8 +14,6 @@ public class CloudDeviceSettings {
   public String deviceNumId;
   public List<String> proxyDevices;
   public String config;
-  public String keyAlgorithm;
-  public byte[] keyBytes;
   public String updated;
   public String generation;
   public boolean blocked;

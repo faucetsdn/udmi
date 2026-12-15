@@ -1,5 +1,5 @@
 """
-Sample: Command-Driven Key Rotation for ClearBlade / Cloud IoT Core.
+Sample: Command-Driven Key Rotation for JWT-Authenticated Cloud MQTT Brokers.
 
 This script demonstrates the "Zero-Downtime" Key Rotation capability.
 

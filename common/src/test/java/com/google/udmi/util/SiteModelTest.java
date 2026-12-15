@@ -11,6 +11,8 @@ import java.util.List;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import udmi.schema.ExecutionConfiguration;
+import udmi.schema.IotAccess.IotProvider;
 
 /**
  * Tests for deterministic collection ordering in {@link SiteModel}.
@@ -65,5 +67,23 @@ public class SiteModelTest {
         "sorted extra device IDs",
         List.of("EXT-10", "EXT-2", "EXT-99"),
         new ArrayList<>(siteModel.getExtraDevices()));
+  }
+
+  @Test
+  public void testSpecPatternAcceptsRegistryIdUserName() throws IOException {
+    File siteDir = tempFolder.newFolder("site_model_gref");
+    Files.writeString(
+        new File(siteDir, "cloud_iot_config.json").toPath(),
+        "{\"registry_id\": \"ZZ-TRI-FECTA\"}",
+        StandardCharsets.UTF_8);
+
+    SiteModel siteModel = new SiteModel(
+        siteDir.getAbsolutePath(), () -> "//gref/bos-platform-dev/ns1+ZZ-TRI-FECTA", null);
+    ExecutionConfiguration config = siteModel.getExecutionConfiguration();
+
+    assertEquals("provider", IotProvider.GREF, config.iot_provider);
+    assertEquals("project_id", "bos-platform-dev", config.project_id);
+    assertEquals("udmi_namespace", "ns1", config.udmi_namespace);
+    assertEquals("user_name", "ZZ-TRI-FECTA", config.user_name);
   }
 }

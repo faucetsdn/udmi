@@ -164,7 +164,7 @@ public class IotReflectorClient implements MessagePublisher {
     projectId = iotConfig.project_id == null ? null : iotConfig.project_id.split(":")[0];
     udmiVersion = ofNullable(iotConfig.udmi_version).orElseGet(Common::getUdmiVersion);
     updateVersion = iotConfig.update_to;
-    iotProvider = ofNullable(iotConfig.iot_provider).orElse(IotProvider.GBOS);
+    iotProvider = ofNullable(iotConfig.iot_provider).orElse(IotProvider.GREF);
     userName = ofNullable(iotConfig.user_name).orElse(USER_NAME_DEFAULT);
     this.toolName = toolName;
     iotConfig.iot_provider = iotProvider;

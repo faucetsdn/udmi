@@ -1,0 +1,184 @@
+#!/bin/bash
+# Common setup, cleanup, handshake, and RPC helpers sourced by UUFI test clients
+# (bin/test_uufi_client and bin/test_uufi_config).
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    echo "ERROR: $0 is a helper script and must be sourced, not executed directly." >&2
+    exit 1
+fi
+
+UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${UDMI_ROOT}"
+source etc/shell_common.sh
+
+HOST=${1:-localhost}
+PORT=${2:-8883}
+USER=${3:-rocket}
+PASS=${4:-monkey}
+SITE_MODEL=${5:-sites/udmi_site_model}
+CLIENT_ID=${CLIENT_ID:-uufi-test-client}
+TXN_ID="TXN-$(date +%s)-$$"
+DUT_ID=${DUT_ID:-AHU-1}
+REGISTRY_ID=${REGISTRY_ID:-ZZ-TRI-FECTA}
+
+CA_CERT="$SITE_MODEL/reflector/ca.crt"
+echo "Waiting for non-empty CA certificate $CA_CERT..."
+TIMEOUT=60
+while [[ (! -f "$CA_CERT" || ! -s "$CA_CERT") && $TIMEOUT -gt 0 ]]; do
+    sleep 1
+    TIMEOUT=$((TIMEOUT - 1))
+done
+if [[ ! -f "$CA_CERT" || ! -s "$CA_CERT" ]]; then
+    echo "ERROR: CA certificate $CA_CERT missing or empty after 60s." >&2
+    exit 1
+fi
+
+MQTT_ARGS="-h $HOST -p $PORT -u $USER -P $PASS --cafile $CA_CERT --cert $SITE_MODEL/reflector/rsa_private.crt --key $SITE_MODEL/reflector/rsa_private.pem"
+
+BG_PIDS=()
+TEMP_FILES=()
+
+create_fifo() {
+    local _f
+    _f=$(mktemp -u "${TMPDIR:-/tmp}/uufi_fifo.XXXXXX")
+    mkfifo "$_f"
+    TEMP_FILES+=("$_f")
+    printf -v "$1" '%s' "$_f"
+}
+
+stop_watcher() {
+    local pid
+    for pid in "$@"; do
+        [[ -z "$pid" ]] && continue
+        kill "$pid" 2>/dev/null || true
+    done
+    for pid in "$@"; do
+        [[ -z "$pid" ]] && continue
+        wait "$pid" 2>/dev/null || true
+    done
+}
+
+uufi_cleanup() {
+    if declare -F uufi_extra_cleanup >/dev/null; then
+        uufi_extra_cleanup
+    fi
+    local pid
+    for pid in "${BG_PIDS[@]+"${BG_PIDS[@]}"}"; do
+        [[ -z "$pid" ]] && continue
+        kill "$pid" 2>/dev/null || true
+    done
+    if ((${#TEMP_FILES[@]} > 0)); then
+        rm -f "${TEMP_FILES[@]}"
+    fi
+}
+trap uufi_cleanup EXIT
+
+uufi_handshake() {
+    local reply_file hs_fifo hs_mosq_pid sub_pid timeout session_query
+    reply_file=$(mktemp)
+    TEMP_FILES+=("$reply_file")
+    create_fifo hs_fifo
+    mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_hs_sub" -t "/uufi/c/config/udmi" -F "%p" > "$hs_fifo" &
+    hs_mosq_pid=$!
+    BG_PIDS+=("$hs_mosq_pid")
+    (
+        while read -r line; do
+            echo "$line" > "$reply_file"
+            local reply_txn reply_principal reply_source reply_plane session_ver f_min f_max
+            reply_txn=$(jq -r '.transactionId // empty' < "$reply_file" 2>/dev/null || true)
+            reply_source=$(jq -r '.source // empty' < "$reply_file" 2>/dev/null || true)
+            if [[ "$reply_txn" == "$TXN_ID" && "$reply_source" == "udmis" ]]; then
+                reply_principal=$(jq -r '.principal // empty' < "$reply_file" 2>/dev/null || true)
+                reply_plane=$(jq -r '.plane // empty' < "$reply_file" 2>/dev/null || true)
+                session_ver=$(jq -r '.content.version // empty' < "$reply_file" 2>/dev/null || true)
+                f_min=$(jq -r '.content.setup.functions_min // empty' < "$reply_file" 2>/dev/null || true)
+                f_max=$(jq -r '.content.setup.functions_max // empty' < "$reply_file" 2>/dev/null || true)
+                if [[ "$reply_principal" != "$CLIENT_ID" ]]; then
+                    echo "ERROR: Expected principal $CLIENT_ID in session reply but got $reply_principal" >&2
+                    exit 1
+                fi
+                if [[ "$reply_plane" != "data" || -z "$session_ver" || -z "$f_min" || -z "$f_max" ]]; then
+                    echo "ERROR: Unexpected UUFI session reply: $(cat "$reply_file")" >&2
+                    exit 1
+                fi
+                kill -USR1 $$ 2>/dev/null || true
+                exit 0
+            fi
+        done < "$hs_fifo"
+    ) &
+    sub_pid=$!
+    BG_PIDS+=("$sub_pid")
+
+    GOT_HANDSHAKE=0
+    trap "GOT_HANDSHAKE=1" USR1
+    sleep 2
+
+    echo "Sending UUFI session query on /uufi/c/config/udmi... (txn: $TXN_ID)"
+    local now_ts
+    now_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    session_query="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"udmi\",\"transactionId\":\"$TXN_ID\",\"publishTime\":\"$now_ts\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$now_ts\",\"control\":{\"action\":\"query\"}}}"
+    echo "Session query payload: $session_query"
+    mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_hs_pub" -t "/uufi/c/config/udmi" -m "$session_query"
+
+    timeout=30
+    while [ "$GOT_HANDSHAKE" -eq 0 ] && [ "$timeout" -gt 0 ]; do
+        echo "Waiting for session query reply... ($timeout)"
+        sleep 1
+        timeout=$((timeout - 1))
+    done
+
+    stop_watcher "$hs_mosq_pid" "$sub_pid"
+    if [ "$GOT_HANDSHAKE" -eq 0 ]; then
+        echo "Timed out waiting for session query reply (txn: $TXN_ID)" >&2
+        exit 1
+    fi
+    echo "Session Query SUCCESS"
+}
+
+uufi_config_rpc() {
+    local topic="$1"
+    local txn="$2"
+    local message="$3"
+    local out_file="$4"
+    local timeout="${5:-20}"
+    local fifo="" mosq_pid watch_pid r_principal
+    create_fifo fifo
+    mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_sub" -t "$topic" -F "%p" > "$fifo" &
+    mosq_pid=$!
+    BG_PIDS+=("$mosq_pid")
+    (
+        while read -r line; do
+            local r_src r_txn
+            r_src=$(echo "$line" | jq -r '.source // empty' 2>/dev/null || true)
+            r_txn=$(echo "$line" | jq -r '.transactionId // empty' 2>/dev/null || true)
+            if [[ "$r_src" == "udmis" && "$r_txn" == "$txn" ]]; then
+                echo "$line" > "$out_file"
+                kill -USR1 $$ 2>/dev/null || true
+                exit 0
+            fi
+        done < "$fifo"
+    ) &
+    watch_pid=$!
+    BG_PIDS+=("$watch_pid")
+
+    GOT_RPC=0
+    trap "GOT_RPC=1" USR1
+    sleep 2
+    mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_pub" -t "$topic" -m "$message"
+
+    while [ "$GOT_RPC" -eq 0 ] && [ "$timeout" -gt 0 ]; do
+        sleep 1
+        timeout=$((timeout - 1))
+    done
+    stop_watcher "$mosq_pid" "$watch_pid"
+    if [ "$GOT_RPC" -eq 0 ]; then
+        echo "Timed out waiting for UUFI reply on $topic (txn: $txn)" >&2
+        exit 1
+    fi
+
+    r_principal=$(jq -r '.principal // empty' < "$out_file" 2>/dev/null || true)
+    if [[ "$r_principal" != "$CLIENT_ID" ]]; then
+        echo "ERROR: Expected principal $CLIENT_ID in reply for $txn but got '$r_principal': $(cat "$out_file")" >&2
+        exit 1
+    fi
+}

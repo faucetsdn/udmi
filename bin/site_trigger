@@ -111,17 +111,17 @@ port = url.port or (8883 if is_ssl else 1883)
 now_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 payload = {
+    "plane": "data",
     "subType": "model",
     "subFolder": "system",
     "deviceRegistryId": registry_id,
     "deviceId": device_id,
-    "projectId": "vibrant",
     "transactionId": f"TXN-{os.urandom(4).hex()}",
     "publishTime": now_utc_str,
     "source": "site_trigger",
     "principal": "site_trigger",
-    "payload": {
-        "version": "1.5.2",
+    "content": {
+        "version": "1.5.7",
         "timestamp": now_utc_str,
         "software": {
             blob_id: version
@@ -185,13 +185,6 @@ if os.path.exists(client_cert):
 client_key = os.path.join(site_path, "reflector", "rsa_private.pem")
 if os.path.exists(client_key):
   cmd.extend(["--key", client_key])
-has_certs = (
-    os.path.exists(ca_cert)
-    or os.path.exists(client_cert)
-    or os.path.exists(client_key)
-)
-if has_certs:
-  cmd.extend(["--insecure"])
 
 print(f"Publishing model/system update to {topic}...")
 try:

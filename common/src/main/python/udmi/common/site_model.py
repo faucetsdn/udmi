@@ -140,7 +140,7 @@ def load_private_key(key_path: Optional[str]) -> Tuple[Optional[Any], Optional[b
 
 
 def create_jwt(project_id: str, key_obj: Any, lifetime_seconds: int = 3600) -> str:
-    """Generates RS256 JWT for Cloud IoT / GBOS authentication."""
+    """Generates RS256 JWT for Cloud IoT authentication."""
     now = int(time.time())
     payload = {
         "iat": now,

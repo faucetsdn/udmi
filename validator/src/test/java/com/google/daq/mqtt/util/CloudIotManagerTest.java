@@ -23,7 +23,8 @@ public class CloudIotManagerTest {
 
     for (IotProvider provider : new IotProvider[] {
         IotProvider.GREF, IotProvider.GBOS, IotProvider.MQTT, IotProvider.ZANZARA,
-        IotProvider.IMPLICIT, IotProvider.DYNAMIC, IotProvider.JWT}) {
+        IotProvider.ETCD, IotProvider.LOCAL, IotProvider.IMPLICIT, IotProvider.DYNAMIC,
+        IotProvider.JWT}) {
       Map<String, String> metadata = new HashMap<>();
       metadata.put(MetadataMapKeys.UDMI_METADATA, largeMetadata);
       metadata.put("oversized", oversizedMetadata);
@@ -38,12 +39,11 @@ public class CloudIotManagerTest {
   }
 
   @Test
-  public void clearBladeAndDefaultProvidersRedactAbove32Kb() {
+  public void defaultAndPubSubProvidersRedactAbove32Kb() {
     String withinLimit = "x".repeat(METADATA_SIZE_LIMIT);
     String aboveLimit = "x".repeat(METADATA_SIZE_LIMIT + 1);
 
-    for (IotProvider provider : new IotProvider[] {
-        IotProvider.CLEARBLADE, IotProvider.PUBSUB, null}) {
+    for (IotProvider provider : new IotProvider[] {IotProvider.PUBSUB, null}) {
       Map<String, String> metadata = new HashMap<>();
       metadata.put("ok", withinLimit);
       metadata.put(MetadataMapKeys.UDMI_METADATA, aboveLimit);
@@ -57,12 +57,12 @@ public class CloudIotManagerTest {
 
   @Test
   public void multibyteUtf8CountsEncodedBytesNotChars() {
-    // 16,384 '°' chars = 32,768 UTF-8 bytes (> 32,767 byte ClearBlade limit).
+    // 16,384 '°' chars = 32,768 UTF-8 bytes (> 32,767 byte default limit).
     String utf8Over32Kb = "°".repeat(16384);
-    Map<String, String> cbMetadata = new HashMap<>();
-    cbMetadata.put(MetadataMapKeys.UDMI_METADATA, utf8Over32Kb);
-    CloudIotManager.limitValueSizes(cbMetadata, IotProvider.CLEARBLADE);
-    assertEquals(REDACTED_MESSAGE, cbMetadata.get(MetadataMapKeys.UDMI_METADATA));
+    Map<String, String> defaultMetadata = new HashMap<>();
+    defaultMetadata.put(MetadataMapKeys.UDMI_METADATA, utf8Over32Kb);
+    CloudIotManager.limitValueSizes(defaultMetadata, IotProvider.PUBSUB);
+    assertEquals(REDACTED_MESSAGE, defaultMetadata.get(MetadataMapKeys.UDMI_METADATA));
 
     // 131,072 '°' chars = 262,144 UTF-8 bytes (exact 256 KB limit) vs +1 byte.
     String utf8At256Kb = "°".repeat(131072);

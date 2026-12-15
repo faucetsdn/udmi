@@ -34,8 +34,53 @@ if [[ $# -ge 1 && "$1" != -* ]]; then
             project_spec=$(normalize_conn_spec "$2")
             shift 2
             extra_opts=()
+            if [[ "$util_name" == "registrar" && "$project_spec" =~ ^//gbos/ ]]; then
+                if [[ "$project_spec" == *"+"* ]]; then
+                    fail "user name not supported for gbos: $project_spec"
+                fi
+                gbos_rest="${project_spec#//gbos/}"
+                [[ -n "$gbos_rest" ]] || fail "Missing project in $project_spec"
+                gbos_proj="${gbos_rest%%/*}"
+                gbos_proj="${gbos_proj%@*}"
+                gbos_proj="${gbos_proj%:*}"
+                cloud_config="$site_path/cloud_iot_config.json"
+                [[ -f "$cloud_config" ]] || fail "Missing cloud_iot_config.json in $site_path"
+                registry_id=""
+                args_copy=("$@")
+                for ((i=0; i<${#args_copy[@]}; i++)); do
+                    if [[ "${args_copy[$i]}" == "-a" && $((i+1)) -lt ${#args_copy[@]} ]]; then
+                        registry_id="${args_copy[$((i+1))]}"
+                        break
+                    fi
+                done
+                if [[ -z "$registry_id" ]]; then
+                    alt_project=$(jq -r '.alt_project // empty' "$cloud_config")
+                    if [[ -n "$alt_project" && "$gbos_proj" == "$alt_project" ]]; then
+                        registry_id=$(jq -r '.alt_registry // empty' "$cloud_config")
+                    else
+                        registry_id=$(jq -r '.registry_id // empty' "$cloud_config")
+                    fi
+                fi
+                [[ -n "$registry_id" ]] || fail "registry_id not defined in $cloud_config"
+                registry_user="${registry_id,,}"
+                project_spec="//gref/${gbos_rest}+${registry_user}"
+                has_reflect_topic=false
+                for arg in "$@"; do
+                    if [[ "$arg" == --reflect_topic=* || "$arg" == "--reflect_topic" ]]; then
+                        has_reflect_topic=true
+                        break
+                    fi
+                done
+                if [[ "$has_reflect_topic" == "false" ]]; then
+                    reflect_opt="--reflect_topic=udmi_reflect+${registry_user}"
+                    extra_opts+=("$reflect_opt")
+                    echo "Redirecting gbos to $project_spec $reflect_opt"
+                else
+                    echo "Redirecting gbos to $project_spec"
+                fi
+            fi
             if [[ "$util_name" == "registrar" && -n "${UDMI_REGISTRY_SUFFIX:-}" && ! " $* " =~ " -e " ]]; then
-                extra_opts=(-e "$UDMI_REGISTRY_SUFFIX")
+                extra_opts+=(-e "$UDMI_REGISTRY_SUFFIX")
             fi
             set -- "$site_path" "$project_spec" "${extra_opts[@]}" "$@"
         else

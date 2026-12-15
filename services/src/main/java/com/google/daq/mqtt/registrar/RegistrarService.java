@@ -46,7 +46,7 @@ public class RegistrarService extends AbstractPollingService {
    *
    * @param projectTarget Contains information about where the service receives its triggers from.
    *     e.g. //pubsub/bos-platform-dev
-   * @param registrarTarget project spec for the registrar e.g. //gbos/bos-platform-dev
+   * @param registrarTarget project spec for the registrar e.g. //gref/bos-platform-dev
    * @param siteModelBaseDir Base directory for cloning site models.
    * @param localOriginDir Optional local directory to use as a git origin.
    */

@@ -12,7 +12,6 @@ import static com.google.udmi.util.Common.DEVICE_NUM_KEY;
 import static com.google.udmi.util.Common.NO_SITE;
 import static com.google.udmi.util.Common.PROJECT_ID_PROPERTY_KEY;
 import static com.google.udmi.util.Common.REGISTRY_ID_PROPERTY_KEY;
-import static com.google.udmi.util.Common.SEC_TO_MS;
 import static com.google.udmi.util.Common.SITE_METADATA_KEY;
 import static com.google.udmi.util.Common.SUBFOLDER_PROPERTY_KEY;
 import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
@@ -41,7 +40,6 @@ import static com.google.udmi.util.JsonUtil.asMap;
 import static com.google.udmi.util.JsonUtil.isoConvert;
 import static com.google.udmi.util.JsonUtil.loadFile;
 import static com.google.udmi.util.JsonUtil.loadFileRequired;
-import static com.google.udmi.util.JsonUtil.safeSleep;
 import static com.google.udmi.util.JsonUtil.writeFile;
 import static com.google.udmi.util.MetadataMapKeys.UDMI_PREFIX;
 import static com.google.udmi.util.SiteModel.DEVICES_DIR;
@@ -76,6 +74,7 @@ import com.google.udmi.util.ExceptionMap.ErrorTree;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MessageValidator;
+import com.google.udmi.util.PubSubReflector;
 import com.google.udmi.util.SiteModel;
 import com.google.udmi.util.ValidationError;
 import com.networknt.schema.Schema;
@@ -144,7 +143,6 @@ public class Registrar {
       ".json", Summarizer.JsonSummarizer.class,
       ".csv", Summarizer.CsvSummarizer.class);
   private static final String TOOL_NAME = "registrar";
-  private static final long DELETE_FLUSH_DELAY_MS = 10 * SEC_TO_MS;
   public static final String REGISTRAR_TOOL_NAME = "registrar";
   private static final int UNBIND_SET_SIZE = 1000;
   public static final int BATCH_REPORT_SIZE = 100;
@@ -197,6 +195,7 @@ public class Registrar {
   private String currentRunTimestamp;
   private String lastRunTimestamp;
   private boolean optimizeRun;
+  private String reflectTopic;
   private final Map<ModelOperation, AtomicInteger> operationCounts = new ConcurrentHashMap<>();
 
   private void recordOperation(ModelOperation op, int count) {
@@ -370,6 +369,19 @@ public class Registrar {
   private void setRegistrySuffix(String suffix) {
     siteModel.getExecutionConfiguration().registry_suffix = suffix;
     siteModel.writeConfigFile();
+  }
+
+  @CommandLineOption(long_form = "--reflect_topic", arg_name = "topic",
+      description = "Set PubSub reflect topic")
+  private void setReflectTopic(String reflectTopic) {
+    checkState(!reflectTopic.isBlank(), "reflect_topic must not be blank");
+    System.err.println("Using PubSub reflect topic " + reflectTopic);
+    this.reflectTopic = reflectTopic;
+  }
+
+  @VisibleForTesting
+  String getReflectTopic() {
+    return reflectTopic;
   }
 
   private void processProfile(ExecutionConfiguration config) {
@@ -624,6 +636,7 @@ public class Registrar {
   }
 
   private void initializeCloudProject() {
+    PubSubReflector.setReflectTopic(reflectTopic);
     cloudIotManager = new CloudIotManager(siteModel.getExecutionConfiguration(),
         REGISTRAR_TOOL_NAME);
     System.err.printf(
@@ -850,12 +863,6 @@ public class Registrar {
       // Delete gateways first so that they aren't holding the other devices hostage.
       synchronizedDelete(gateways);
       synchronizedDelete(others);
-
-      // There is a hidden race-condition in the ClearBlade IoT API that will report a device
-      // as deleted (not listed in the registry), but still complain with an "already exists"
-      // error if it's attempted to be created. Just as a hack, add a sleep in here to make
-      // sure the backend is cleared out.
-      safeSleep(DELETE_FLUSH_DELAY_MS);
 
       Duration between = Duration.between(start, Instant.now());
       double seconds = between.getSeconds() + between.getNano() / 1e9;

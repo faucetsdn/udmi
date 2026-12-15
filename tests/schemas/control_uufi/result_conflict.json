@@ -1,0 +1,13 @@
+{
+  "timestamp": "2026-12-05T12:00:00Z",
+  "version": "1.5.7",
+  "control": {
+    "result": "conflict",
+    "status": {
+      "message": "Config updateFrom conflict: expected 3, actual 4",
+      "category": "system.config.apply",
+      "timestamp": "2026-12-05T12:00:00Z",
+      "level": 400
+    }
+  }
+}

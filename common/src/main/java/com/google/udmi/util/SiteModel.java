@@ -74,8 +74,6 @@ import udmi.schema.SiteMetadata;
 
 public class SiteModel {
 
-  public static final String DEFAULT_CLEARBLADE_HOSTNAME = "us-central1-mqtt.clearblade.com";
-  public static final String DEFAULT_CLEARBLADE_HOSTNAME_FORMAT = "%s-mqtt.clearblade.com";
   public static final String DEFAULT_GBOS_HOSTNAME = "mqtt.bos.goog";
   public static final String MOCK_PROJECT = "mock-project";
   public static final String MOCK_CLEAN = "mock-clean";
@@ -104,7 +102,7 @@ public class SiteModel {
   private static final Pattern MQTT_PATTERN = Pattern.compile("/r/(.*)/d/(.*)");
   private static final String CLOUD_IOT_CONFIG_JSON = "cloud_iot_config.json";
   private static final Pattern SPEC_PATTERN = Pattern.compile(
-      "(//([a-z]+)/)?(([a-z0-9:@.-]+))(/([a-z0-9]+))?(\\+([a-z0-9-]+))?");
+      "(//([a-z]+)/)?(([a-z0-9:@.-]+))(/([a-z0-9]+))?(\\+([a-zA-Z0-9_.-]+))?");
   private static final int SPEC_PROVIDER_GROUP = 2;
   private static final int SPEC_PROJECT_GROUP = SPEC_PROVIDER_GROUP + 2;
   private static final int SPEC_NAMESPACE_GROUP = SPEC_PROJECT_GROUP + 2;
@@ -232,9 +230,6 @@ public class SiteModel {
     IotProvider iotProvider = ofNullable(executionConfig.iot_provider).orElse(IotProvider.IMPLICIT);
     return switch (iotProvider) {
       case JWT -> requireNonNull(executionConfig.bridge_host, "missing bridge_host");
-      case CLEARBLADE -> ifNotNullGet(executionConfig.cloud_region,
-          region -> format(DEFAULT_CLEARBLADE_HOSTNAME_FORMAT, region),
-          DEFAULT_CLEARBLADE_HOSTNAME);
       case GBOS -> DEFAULT_GBOS_HOSTNAME;
       case ZANZARA, IMPLICIT, DYNAMIC -> LOCALHOST_HOSTNAME;
       case MQTT -> requireNonNull(executionConfig.project_id, "missing project_id as hostname");

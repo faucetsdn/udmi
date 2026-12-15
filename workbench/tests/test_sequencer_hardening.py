@@ -61,12 +61,12 @@ def _fake_repo(tmp_path):
             "//dynamic/this-is-not-right/bunny",
         ),
         # a staging site's cloud_iot_config.json
-        ({"iot_provider": "gbos", "project_id": "bos-platform-staging"}, "//gbos/bos-platform-staging"),
+        ({"iot_provider": "gref", "project_id": "bos-platform-staging"}, "//gref/bos-platform-staging"),
         # No provider: no suggestion rather than a guessed default.
         ({"project_id": "bos-platform-staging"}, None),
         ({"iot_provider": "", "project_id": "x"}, None),
-        ({"iot_provider": "gbos"}, None),
-        ({"iot_provider": "gbos", "project_id": "p", "udmi_namespace": ""}, "//gbos/p"),
+        ({"iot_provider": "gref"}, None),
+        ({"iot_provider": "gref", "project_id": "p", "udmi_namespace": ""}, "//gref/p"),
     ],
 )
 def test_build_project_spec_uses_sequencer_syntax(config, expected):
@@ -92,7 +92,7 @@ def test_site_model_without_provider_offers_no_spec(tmp_path):
 def test_recorded_results_never_present_a_bare_project_id_as_a_spec(tmp_path):
     """A .attr envelope carries projectId only; it must not be sold as a spec."""
     site = tmp_path / "site"
-    _write_site(str(site), {"iot_provider": "gbos", "project_id": "bos-platform-staging"})
+    _write_site(str(site), {"iot_provider": "gref", "project_id": "bos-platform-staging"})
     test_dir = site / "out" / "devices" / "AHU-1" / "tests" / "system_mode_change"
     test_dir.mkdir(parents=True)
     (test_dir / "sequence.md").write_text("test passed\n", encoding="utf-8")
@@ -138,7 +138,7 @@ def test_non_object_site_config_is_reported_as_invalid(tmp_path):
 def test_malformed_model_in_registered_root_is_isolated(tmp_path):
     root = _fake_repo(tmp_path)
     holder = tmp_path / "external"
-    _write_site(str(holder / "ok"), {"iot_provider": "gbos", "project_id": "p"})
+    _write_site(str(holder / "ok"), {"iot_provider": "gref", "project_id": "p"})
     _write_site(str(holder / "bad"), "{")
 
     listing = discovery.list_site_models(str(root), [str(holder)])

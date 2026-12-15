@@ -11,6 +11,11 @@ except ImportError:
     base_parse_project_spec = None
 
 
+CLOUD_PROVIDERS = ("gref", "pubsub", "iotcore", "jwt", "gcp")
+LOCAL_PROVIDERS = ("mqtt", "local", "zanzara", "implicit", "dynamic", "etcd")
+VALID_PROVIDERS = CLOUD_PROVIDERS + LOCAL_PROVIDERS
+
+
 def derive_port_from_namespace(namespace: str) -> int:
     """Derive deterministic port number from namespace string (20000..54990)."""
     slot = int(hashlib.sha256(namespace.encode("utf-8")).hexdigest(), 16) % 3500
@@ -22,7 +27,7 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
 
     Returns:
         Dictionary containing parsed components:
-            provider: str ('mqtt', 'pubsub', 'gbos', 'gref', 'clearblade', 'jwt', etc.)
+            provider: str ('mqtt', 'pubsub', 'gref', 'jwt', etc.)
             project: Optional[str] (hostname or GCP project id, None for NO_SITE)
             bridge_host: Optional[str] (explicit bridge host or hostname:port)
             port: Optional[int] (port override if provided)
@@ -122,16 +127,21 @@ def parse_project_spec(spec: Optional[str]) -> Dict[str, Any]:
     # Default provider resolution
     if not provider:
         if project and ("bos-platform" in project or project.startswith("gcp-")):
-            provider = "gbos"
+            provider = "gref"
         else:
             provider = "mqtt"
     prov = provider.lower()
     proj = project
 
+    if prov not in VALID_PROVIDERS:
+        raise ValueError(
+            f"Unrecognized provider '{prov}' in target spec '{spec}'. "
+            f"Valid providers: {', '.join(sorted(VALID_PROVIDERS))}."
+        )
+
     # Determine is_cloud
-    cloud_providers = ("gbos", "gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp")
     local_hosts = ("localhost", "127.0.0.1", None, "_", "--")
-    if prov in cloud_providers:
+    if prov in CLOUD_PROVIDERS:
         is_cloud = True
     elif bridge_host and not any(bridge_host.startswith(h) for h in ("localhost", "127.0.0.1")):
         is_cloud = True
@@ -194,28 +204,37 @@ def normalize_project_spec(spec: Optional[str]) -> str:
         return s
 
     if s.startswith("//"):
+        raw = s[2:]
+        prefix = (raw.split("/", 1)[0] if "/" in raw else raw).lower()
+        if prefix in ("ssl", "mqtts"):
+            prefix = "mqtt"
+        if prefix not in VALID_PROVIDERS:
+            raise ValueError(
+                f"Unrecognized provider '{prefix}' in target spec '{s}'. "
+                f"Must be a known provider ({', '.join(sorted(VALID_PROVIDERS))})."
+            )
         return s
 
     if s.startswith(("mqtt://", "mqtts://", "ssl://")):
         parsed = parse_project_spec(s)
         return format_project_spec(parsed)
 
-    cloud_providers = ("gbos", "gref", "pubsub", "clearblade", "iotcore", "jwt", "gcp", "mqtt")
+    known_providers = CLOUD_PROVIDERS + ("mqtt",)
     if "/" in s:
         prefix = s.split("/", 1)[0]
-        if prefix in cloud_providers:
+        if prefix in known_providers:
             return f"//{s}"
         raise ValueError(
             f"Unrecognized provider '{prefix}' in target spec '{s}'. "
-            f"Must start with '//' or a known provider ({', '.join(sorted(cloud_providers))})."
+            f"Must start with '//' or a known provider ({', '.join(sorted(known_providers))})."
         )
-
-    if s.startswith("bos-platform-"):
-        return f"//gbos/{s}"
 
     if "@" in s:
         # e.g. bos-platform-dev@mqtt.bos.goog
-        return f"//gbos/{s}"
+        return f"//jwt/{s}"
+
+    if s.startswith("bos-platform-"):
+        return f"//gref/{s}"
 
     if ":" in s:
         # e.g. localhost:18833
@@ -231,7 +250,7 @@ def normalize_project_spec(spec: Optional[str]) -> str:
 
     raise ValueError(
         f"Unrecognized target project spec '{spec}'. "
-        f"Specify a full URI (e.g. '//gbos/{s}' or '//mqtt/localhost:18833/{s}')."
+        f"Specify a full URI (e.g. '//gref/{s}' or '//mqtt/localhost:18833/{s}')."
     )
 
 
@@ -284,18 +303,15 @@ def resolve_target_spec(
     if site_model:
         cfg_file = os.path.join(site_model, "cloud_iot_config.json")
         if os.path.isfile(cfg_file):
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                provider = cfg.get("iot_provider")
-                project = cfg.get("project_id")
-                namespace = cfg.get("udmi_namespace")
-                if provider and project:
-                    spec = f"//{provider}/{project}"
-                    if namespace:
-                        spec += f"/{namespace}"
-                    return normalize_project_spec(spec)
-            except Exception:
-                pass
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            provider = cfg.get("iot_provider")
+            project = cfg.get("project_id")
+            namespace = cfg.get("udmi_namespace")
+            if provider and project:
+                spec = f"//{provider}/{project}"
+                if namespace:
+                    spec += f"/{namespace}"
+                return normalize_project_spec(spec)
 
     return "//mqtt/localhost"

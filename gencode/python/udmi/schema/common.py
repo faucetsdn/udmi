@@ -47,7 +47,6 @@ class IotProvider(Enum):
     gref = 'gref'
     etcd = 'etcd'
     jwt = 'jwt'
-    clearblade = 'clearblade'
 
 
 class Operation(Enum):
@@ -83,6 +82,7 @@ class Phase(Enum):
     Phase for the management of a configuration blob.
     """
 
+    fetch = 'fetch'
     apply = 'apply'
     final = 'final'
 

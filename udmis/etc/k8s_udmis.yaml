@@ -57,8 +57,6 @@ spec:
         projected:
           sources:
           - secret:
-              name: clearblade.json
-          - secret:
               name: shunt-config.json
               optional: true
       - name: tmp

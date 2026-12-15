@@ -92,7 +92,7 @@ bin/run SITE_MODEL TARGET DEVICE_ID
 ```
 
 - SITE_MODEL - Path to site model
-- TARGET - e.g. `//mqtt/localhost` or `//gbos/bos-platform-testing`
+- TARGET - e.g. `//mqtt/localhost` or `//gref/bos-platform-testing`
 - DEVICE_ID - device ID from site model
 
 3. (Optional) Running with UDMIS Locally
@@ -131,13 +131,13 @@ Run the script as root
 
 2. Create a JSON configuration file
 
-    Sample ClearBlade configuration file
+    Sample Cloud MQTT configuration file
 
     ```json
     {
         "mqtt": {
             "device_id": "AHU-1",
-            "host": "us-central1-mqtt.clearblade.com",
+            "host": "mqtt.bos.goog",
             "port": 8883,
             "registry_id": "discovery",
             "region": "us-central1",

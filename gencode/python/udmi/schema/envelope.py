@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from ._base import DataModel
 
@@ -42,6 +42,8 @@ class SubType(Enum):
     reply = 'reply'
     model = 'model'
     propose = 'propose'
+    uploads = 'uploads'
+    downloads = 'downloads'
 
 
 @dataclass
@@ -59,6 +61,8 @@ class Envelope(DataModel):
     deviceRegistryLocation: Optional[str] = None
     projectId: Optional[str] = None
     payload: Optional[str] = None
+    content: Optional[Dict[str, Any]] = None
+    plane: Optional[str] = None
     source: Optional[str] = None
     gatewayId: Optional[str] = None
     transactionId: Optional[str] = None

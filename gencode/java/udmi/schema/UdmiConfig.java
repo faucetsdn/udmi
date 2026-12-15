@@ -11,7 +11,7 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 /**
  * Udmi Config
  * <p>
- * Config for a UDMI reflector client
+ * Config for a UDMI reflector or UUFI client
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)

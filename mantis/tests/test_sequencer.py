@@ -15,12 +15,12 @@ def test_run_sequencer_test_cloud_endpoint():
         session_mgr=mgr,
         test_name="pointset_publish",
         device_id="AHU-1",
-        target_spec="//gbos/bos-platform-dev/faucetsdn",
+        target_spec="//gref/bos-platform-dev/faucetsdn",
         site_model="sites/udmi_site_model",
     )
     assert res["status"] == "LAUNCHED"
     assert res["is_cloud"] is True
-    assert res["target_spec"] == "//gbos/bos-platform-dev/faucetsdn"
+    assert res["target_spec"] == "//gref/bos-platform-dev/faucetsdn"
     assert "pointset_publish" in res["command"]
     assert "sites/udmi_site_model" in res["command"]
     mgr.start_session_process.assert_called_once()
@@ -31,16 +31,16 @@ def test_run_sequencer_test_auto_swaps_uri_in_site_model():
     mgr.is_session_active = MagicMock(return_value=True)
     mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
 
-    # User or LLM accidentally passes //gbos/... as site_model
+    # User or LLM accidentally passes //gref/... as site_model
     res = run_sequencer_test(
         session_mgr=mgr,
         test_name="pointset_publish",
         device_id="AHU-1",
-        site_model="//gbos/bos-platform-dev/faucetsdn",
+        site_model="//gref/bos-platform-dev/faucetsdn",
     )
     assert res["status"] == "LAUNCHED"
     assert res["is_cloud"] is True
-    assert res["target_spec"] == "//gbos/bos-platform-dev/faucetsdn"
+    assert res["target_spec"] == "//gref/bos-platform-dev/faucetsdn"
     assert "sites/udmi_site_model" in res["site_model"]
 
 
@@ -81,7 +81,7 @@ def test_run_sequencer_test_pubsub_endpoint():
     assert "//pubsub/bos-platform-dev/faucetsdn+debug" in res["command"]
 
 
-def test_run_sequencer_test_clearblade_endpoint():
+def test_run_sequencer_test_jwt_endpoint():
     mgr = SessionManager()
     mgr.is_session_active = MagicMock(return_value=True)
     mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
@@ -90,12 +90,27 @@ def test_run_sequencer_test_clearblade_endpoint():
         session_mgr=mgr,
         test_name="pointset_publish",
         device_id="AHU-1",
-        target_spec="//clearblade/my-cb-proj/my-reg",
+        target_spec="//jwt/my-proj@mqtt.bos.goog/my-reg",
         site_model="sites/udmi_site_model",
     )
     assert res["status"] == "LAUNCHED"
     assert res["is_cloud"] is True
-    assert res["target_spec"] == "//clearblade/my-cb-proj/my-reg"
+    assert res["target_spec"] == "//jwt/my-proj@mqtt.bos.goog/my-reg"
+
+
+def test_run_sequencer_test_rejects_clearblade_endpoint():
+    mgr = SessionManager()
+    mgr.is_session_active = MagicMock(return_value=True)
+    mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
+
+    with pytest.raises(ValueError, match="Unrecognized provider"):
+        run_sequencer_test(
+            session_mgr=mgr,
+            test_name="pointset_publish",
+            device_id="AHU-1",
+            target_spec="//clearblade/my-cb-proj/my-reg",
+            site_model="sites/udmi_site_model",
+        )
 
 
 def test_run_sequencer_test_url_normalization():
@@ -121,7 +136,7 @@ def test_run_sequencer_test_resolves_target_project_env(monkeypatch):
     mgr.is_session_active = MagicMock(return_value=True)
     mgr.start_session_process = MagicMock(return_value={"status": "STARTED"})
 
-    monkeypatch.setenv("TARGET_PROJECT", "//gbos/bos-platform-prod/faucetsdn")
+    monkeypatch.setenv("TARGET_PROJECT", "//gref/bos-platform-prod/faucetsdn")
     res = run_sequencer_test(
         session_mgr=mgr,
         test_name="pointset_publish",
@@ -130,7 +145,7 @@ def test_run_sequencer_test_resolves_target_project_env(monkeypatch):
     )
     assert res["status"] == "LAUNCHED"
     assert res["is_cloud"] is True
-    assert res["target_spec"] == "//gbos/bos-platform-prod/faucetsdn"
+    assert res["target_spec"] == "//gref/bos-platform-prod/faucetsdn"
 
 
 def test_run_sequencer_test_resolves_cloud_iot_config(tmp_path):
@@ -144,7 +159,7 @@ def test_run_sequencer_test_resolves_cloud_iot_config(tmp_path):
     (cloud_site / "devices").mkdir()
     cfg_file = cloud_site / "cloud_iot_config.json"
     cfg_file.write_text(json.dumps({
-        "iot_provider": "gbos",
+        "iot_provider": "gref",
         "project_id": "bos-platform-staging",
         "udmi_namespace": "faucetsdn",
     }), encoding="utf-8")
@@ -157,4 +172,4 @@ def test_run_sequencer_test_resolves_cloud_iot_config(tmp_path):
     )
     assert res["status"] == "LAUNCHED"
     assert res["is_cloud"] is True
-    assert res["target_spec"] == "//gbos/bos-platform-staging/faucetsdn"
+    assert res["target_spec"] == "//gref/bos-platform-staging/faucetsdn"

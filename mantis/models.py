@@ -206,7 +206,7 @@ class EnsureSetupRequest(BaseModel):
 class RunSequencerTestRequest(BaseModel):
     test_name: str = Field(..., description="Name of the sequencer test sequence (e.g. 'pointset_publish', 'system_last_update', 'empty')")
     device_id: str = Field(..., description="Device ID under test (e.g. 'AHU-1', 'GAT-1')")
-    target_spec: Optional[str] = Field(None, description="Target endpoint or cloud project specification (e.g. '//gbos/bos-platform-dev/faucetsdn', '//gcp/my-project/my-registry', '//mqtt/localhost:28430'). If omitted for local tests, uses active session or defaults to local isolated broker.")
+    target_spec: Optional[str] = Field(None, description="Target endpoint or cloud project specification (e.g. '//gref/bos-platform-dev/faucetsdn', '//gcp/my-project/my-registry', '//mqtt/localhost:28430'). If omitted for local tests, uses active session or defaults to local isolated broker.")
     site_model: str = Field("sites/udmi_site_model", description="Local path to the site model directory containing device configurations (default: 'sites/udmi_site_model'). NOTE: This is always a local directory, not a '//...' URI.")
     session_id: Optional[str] = Field(None, description="Optional session name to execute within. If omitted, Mantis manages test sessions automatically.")
 
