@@ -26,6 +26,7 @@ import com.google.bos.udmi.service.support.QueueFullException;
 import java.lang.reflect.Field;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
@@ -839,6 +840,58 @@ class ZanzaraIotAccessProviderTest {
     assertTrue(listModel.device_ids.containsKey(TEST_DEVICE));
     assertFalse(listModel.device_ids.containsKey("MISSING-DEV"),
         "fetchDevicePartial must return null for empty properties map");
+  }
+
+  @Test
+  void testPartialAndBoundDeviceLookupsUseTargetedGetEntriesWithoutLoadingBlobs() {
+    String gwId = "test-gateway";
+    store.put("r/test-reg/c/active:" + TEST_DEVICE, "2026-08-03T10:00:00Z");
+    store.put("r/test-reg/d/" + gwId + ":resource_type", "GATEWAY");
+    store.put("r/test-reg/d/" + gwId + "/c/bound_devices:" + TEST_DEVICE, "bound");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":bound_to", gwId);
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":bind_status", "bound");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":resource_type", "PROXIED");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":metadata_str", "NOT_VALID_JSON");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":last_config", "{\"huge\":true}");
+    store.put("r/test-reg/d/" + TEST_DEVICE + ":last_state", "{\"huge\":true}");
+
+    List<String> fullEntriesCalls = new ArrayList<>();
+    List<Collection<String>> targetedKeyBatches = new ArrayList<>();
+    when(mockDatabase.ref()).thenAnswer(inv -> new FakeDataRef(store) {
+      @Override
+      public Map<String, String> entries() {
+        if (TEST_DEVICE.equals(deviceId) && collection == null) {
+          fullEntriesCalls.add(deviceId);
+        }
+        return super.entries();
+      }
+
+      @Override
+      public Map<String, String> getEntries(Collection<String> keys) {
+        if (TEST_DEVICE.equals(deviceId) && collection == null) {
+          targetedKeyBatches.add(List.copyOf(keys));
+        }
+        return super.getEntries(keys);
+      }
+    });
+
+    CloudModel listModel = provider.listDevices(TEST_REGISTRY, null);
+    assertNotNull(listModel.device_ids.get(TEST_DEVICE));
+    assertEquals(1, targetedKeyBatches.size(),
+        "listDevices should perform one targeted getEntries call per device");
+
+    CloudModel gateway = provider.fetchDevice(TEST_REGISTRY, gwId);
+    assertNotNull(gateway.gateway);
+    assertEquals(List.of(TEST_DEVICE), gateway.gateway.proxy_ids);
+    assertEquals(2, targetedKeyBatches.size(),
+        "listBoundDevices should perform one targeted getEntries call per bound candidate");
+    assertTrue(fullEntriesCalls.isEmpty(),
+        "partial and bound device lookups must not call full entries() on device ref");
+    for (Collection<String> keys : targetedKeyBatches) {
+      assertFalse(keys.contains("metadata_str"), "must not fetch metadata_str");
+      assertFalse(keys.contains("last_config"), "must not fetch last_config");
+      assertFalse(keys.contains("last_state"), "must not fetch last_state");
+    }
   }
 
   class FakeDataRef extends DataRef {

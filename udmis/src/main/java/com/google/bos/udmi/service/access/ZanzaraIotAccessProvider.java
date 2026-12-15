@@ -137,6 +137,21 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   private static final String CONFIG_SUFFIX = "/config";
   private static final String METADATA_STR_KEY = "metadata_str";
   public static final String RESOURCE_TYPE_PROPERTY = "resource_type";
+  private static final List<String> PARTIAL_DEVICE_PROPERTIES = List.of(
+      NUM_ID_PROPERTY,
+      AUTH_TYPE_PROPERTY,
+      RESOURCE_TYPE_PROPERTY,
+      BOUND_TO_KEY,
+      BLOCKED_PROPERTY,
+      CREATED_AT_PROPERTY);
+  private static final List<String> BOUND_DEVICE_PROPERTIES = List.of(
+      NUM_ID_PROPERTY,
+      AUTH_TYPE_PROPERTY,
+      RESOURCE_TYPE_PROPERTY,
+      BOUND_TO_KEY,
+      BIND_STATUS_KEY,
+      BLOCKED_PROPERTY,
+      CREATED_AT_PROPERTY);
   private static final int DEVICE_FETCH_BATCH_SIZE = 100;
   private static final int MAX_QUEUE_RETRIES = 5;
   private static final long QUEUE_RETRY_DELAY_MS = 1000;
@@ -786,7 +801,12 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   }
 
   private CloudModel fetchDevicePartial(String registryId, String deviceId) {
-    Map<String, String> properties = registryDeviceRef(registryId, deviceId).entries();
+    Map<String, String> properties =
+        registryDeviceRef(registryId, deviceId).getEntries(PARTIAL_DEVICE_PROPERTIES);
+    return buildPartialCloudModel(properties);
+  }
+
+  private CloudModel buildPartialCloudModel(Map<String, String> properties) {
     if (properties == null || properties.isEmpty()) {
       return null;
     }
@@ -809,17 +829,18 @@ public class ZanzaraIotAccessProvider extends IotAccessBase {
   private Map<String, CloudModel> listBoundDevices(String registryId, String gatewayId) {
     Set<String> deviceIds = gatewayBoundRef(registryId, gatewayId).entries().keySet();
     Map<String, CloudModel> devices = new HashMap<>();
-    deviceIds.stream().filter(deviceId -> {
-      DataRef deviceRef = registryDeviceRef(registryId, deviceId);
-      String boundTo = deviceRef.get(BOUND_TO_KEY);
-      String bindStatus = deviceRef.get(BIND_STATUS_KEY);
-      return gatewayId.equals(boundTo) && "bound".equals(bindStatus);
-    }).forEach(id -> {
-      CloudModel partial = fetchDevicePartial(registryId, id);
-      if (partial != null) {
-        devices.put(id, partial);
+    for (String deviceId : deviceIds) {
+      Map<String, String> properties =
+          registryDeviceRef(registryId, deviceId).getEntries(BOUND_DEVICE_PROPERTIES);
+      if (properties != null
+          && gatewayId.equals(properties.get(BOUND_TO_KEY))
+          && "bound".equals(properties.get(BIND_STATUS_KEY))) {
+        CloudModel partial = buildPartialCloudModel(properties);
+        if (partial != null) {
+          devices.put(deviceId, partial);
+        }
       }
-    });
+    }
     List<CloudModel> gateways = devices.values().stream()
         .filter(model -> GATEWAY.equals(model.resource_type)).toList();
     checkState(gateways.isEmpty(),

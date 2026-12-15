@@ -45,6 +45,7 @@ import udmi.schema.SystemModel;
 public class ModelDiscoveryHandler {
 
   public static final String MODEL_SUBSET_KEY = "model";
+  private static final String FETCH_METADATA_ERROR_PREFIX = "Failed fetching model metadata for ";
   private static final ConcurrentMap<String, Object> REGISTRY_LOCKS =
       new MapMaker().weakValues().makeMap();
 
@@ -158,11 +159,8 @@ public class ModelDiscoveryHandler {
         publishMarkerEvent(registryId, providerId, generation, transactionId, -(totalCount + 1));
         udmi.schema.Entry summaryStatus = failedCount > 0
             ? makeErrorEntry(
-                format("Failed fetching model metadata for %d/%d devices (first: %s)",
-                    failedCount, totalCount,
-                    isNotEmpty(firstDeviceError.getMessage())
-                        ? firstDeviceError.getMessage()
-                        : firstDeviceError.getClass().getSimpleName()),
+                format("%s%d/%d devices (first: %s)", FETCH_METADATA_ERROR_PREFIX,
+                    failedCount, totalCount, summarizeDeviceError(firstDeviceError)),
                 friendlyStackTrace(firstDeviceError))
             : null;
         publishState(registryId, providerId, generation, transactionId, Phase.STOPPED, totalCount,
@@ -239,6 +237,16 @@ public class ModelDiscoveryHandler {
     return deviceError;
   }
 
+  private static String summarizeDeviceError(Exception error) {
+    String message = error.getMessage();
+    if (!isNotEmpty(message)) {
+      return error.getClass().getSimpleName();
+    }
+    return message.startsWith(FETCH_METADATA_ERROR_PREFIX)
+        ? message.substring(FETCH_METADATA_ERROR_PREFIX.length())
+        : message;
+  }
+
   private udmi.schema.Entry makeErrorEntry(String message, String detail) {
     udmi.schema.Entry status = new udmi.schema.Entry();
     status.category = Category.DISCOVERY_FAMILY_SCAN;
@@ -304,8 +312,8 @@ public class ModelDiscoveryHandler {
       return metadata;
     } catch (Exception e) {
       throw new RuntimeException(
-          format("Failed fetching model metadata for %s/%s: %s", registryId, deviceId,
-              e.getMessage()), e);
+          format("%s%s/%s: %s", FETCH_METADATA_ERROR_PREFIX, registryId, deviceId,
+              isNotEmpty(e.getMessage()) ? e.getMessage() : e.getClass().getSimpleName()), e);
     }
   }
 }

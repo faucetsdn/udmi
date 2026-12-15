@@ -4,6 +4,7 @@ import static com.google.bos.udmi.service.messaging.impl.MessageTestCore.TEST_RE
 import static com.google.udmi.util.JsonUtil.isoConvert;
 import static com.google.udmi.util.JsonUtil.stringify;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -344,6 +345,66 @@ class ModelDiscoveryHandlerTest implements MessageContinuation {
         "summary should include failed device count: " + iotState.status.message);
     assertTrue(iotState.status.message.contains(TEST_REGISTRY + "/AHU-2"),
         "summary should identify first failing device: " + iotState.status.message);
+    assertFalse(iotState.status.message.contains("first: Failed fetching model metadata"),
+        "summary should not repeat the error prefix: " + iotState.status.message);
+  }
+
+  @Test
+  void multipleDeviceFailuresReportTotalCountAndPreserveFirstError() {
+    CloudModel listResult = new CloudModel();
+    listResult.device_ids = new HashMap<>();
+    listResult.device_ids.put("AHU-1", makeDeviceListEntry(false));
+    listResult.device_ids.put("AHU-2", makeDeviceListEntry(false));
+    listResult.device_ids.put("AHU-3", makeDeviceListEntry(false));
+    doReturn(listResult).when(iotAccess).listDevices(eq(TEST_REGISTRY), eq(null));
+
+    doThrow(new RuntimeException("First boom"))
+        .when(iotAccess).fetchDevice(TEST_REGISTRY, "AHU-1");
+    doReturn(makeCloudDevice("AHU-2", null)).when(iotAccess).fetchDevice(TEST_REGISTRY, "AHU-2");
+    doThrow(new RuntimeException("Second boom"))
+        .when(iotAccess).fetchDevice(TEST_REGISTRY, "AHU-3");
+
+    ModelDiscoveryHandler.processDiscoveryConfig(controlProcessor, config);
+
+    List<Object> outMessages = publishMessageCapture.getAllValues();
+    assertEquals(7, outMessages.size());
+
+    DiscoveryEvents dev1 = (DiscoveryEvents) outMessages.get(2);
+    assertEquals("AHU-1", dev1.addr);
+    assertNull(dev1.model);
+    assertNotNull(dev1.status);
+    assertEquals(Level.ERROR.value(), dev1.status.level);
+
+    DiscoveryEvents dev2 = (DiscoveryEvents) outMessages.get(3);
+    assertEquals("AHU-2", dev2.addr);
+    assertNotNull(dev2.model);
+    assertNull(dev2.status);
+
+    DiscoveryEvents dev3 = (DiscoveryEvents) outMessages.get(4);
+    assertEquals("AHU-3", dev3.addr);
+    assertNull(dev3.model);
+    assertNotNull(dev3.status);
+    assertEquals(Level.ERROR.value(), dev3.status.level);
+
+    DiscoveryEvents endMarker = (DiscoveryEvents) outMessages.get(5);
+    assertEquals(-4, endMarker.event_no);
+
+    DiscoveryState stoppedState = (DiscoveryState) outMessages.get(6);
+    FamilyDiscoveryState iotState = stoppedState.families.get(ProtocolFamily.IOT);
+    assertEquals(Phase.STOPPED, iotState.phase);
+    assertEquals(3, iotState.active_count);
+    assertNotNull(iotState.status);
+    assertEquals(Level.ERROR.value(), iotState.status.level);
+    assertTrue(iotState.status.message.contains("2/3"),
+        "summary should report 2/3 failed devices: " + iotState.status.message);
+    assertTrue(iotState.status.message.contains(TEST_REGISTRY + "/AHU-1"),
+        "summary should preserve first failing device: " + iotState.status.message);
+    assertTrue(iotState.status.message.contains("First boom"),
+        "summary should preserve first error cause: " + iotState.status.message);
+    assertFalse(iotState.status.message.contains("AHU-3"),
+        "summary should not overwrite first error with later device: " + iotState.status.message);
+    assertFalse(iotState.status.message.contains("first: Failed fetching model metadata"),
+        "summary should not repeat the error prefix: " + iotState.status.message);
   }
 
   @Test
@@ -380,6 +441,17 @@ class ModelDiscoveryHandlerTest implements MessageContinuation {
 
     DiscoveryEvents endMarker = (DiscoveryEvents) outMessages.get(5);
     assertEquals(-4, endMarker.event_no);
+
+    DiscoveryState stoppedState = (DiscoveryState) outMessages.get(6);
+    FamilyDiscoveryState iotState = stoppedState.families.get(ProtocolFamily.IOT);
+    assertEquals(Phase.STOPPED, iotState.phase);
+    assertEquals(3, iotState.active_count);
+    assertNotNull(iotState.status);
+    assertEquals(Level.ERROR.value(), iotState.status.level);
+    assertTrue(iotState.status.message.contains("1/3"),
+        "summary should include failed device count: " + iotState.status.message);
+    assertTrue(iotState.status.message.contains(TEST_REGISTRY + "/CT-123"),
+        "summary should identify failing device: " + iotState.status.message);
   }
 
   @Test
