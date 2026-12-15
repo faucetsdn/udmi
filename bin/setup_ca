@@ -1,35 +1,231 @@
 #!/bin/bash -eu
 
-UDMI_ROOT=$(dirname $0)/..
-source $UDMI_ROOT/etc/shell_common.sh
-source $UDMI_ROOT/etc/mosquitto_ctrl.sh
+UDMI_ROOT=$(dirname "$0")/..
+source "$UDMI_ROOT/etc/shell_common.sh"
+source "$UDMI_ROOT/etc/mosquitto_ctrl.sh"
 
-mkdir -p $CERT_DIR
-rm -f $CERT_DIR/*
+usage_msg() {
+    echo "Usage: $0 [--force-ca] site_model hostname"
+}
 
-[[ $# != 2 ]] && fail $0 site_model hostname
+force_ca=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force-ca)
+            force_ca=true
+            shift
+            ;;
+        -h|--help)
+            usage_msg
+            exit 0
+            ;;
+        -*)
+            fail "Unknown option '$1'. $(usage_msg)"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 
-site_model=$(realpath $1)
-target=$2
+[[ $# == 2 ]] || fail "$(usage_msg)"
 
-# cd $UDMI_ROOT
+site_model=$(realpath "$1")
+target="$2"
+reflector_dir="$site_model/reflector"
 
-mkdir -p $site_model/reflector
-if [[ ! -f $site_model/reflector/rsa_private.pem ]]; then
-    $UDMI_ROOT/bin/keygen RS256 $site_model/reflector
+canonicalize_ip() {
+    local ip="$1"
+    if [[ "$ip" != *:* ]]; then
+        printf '%s\n' "$ip"
+        return 0
+    fi
+    ip="${ip#[}"
+    ip="${ip%]}"
+    ip="${ip%%\%*}"
+    if [[ "$ip" =~ ^(.*):([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        local prefix="${BASH_REMATCH[1]}"
+        local hi=$(( (BASH_REMATCH[2] << 8) | BASH_REMATCH[3] ))
+        local lo=$(( (BASH_REMATCH[4] << 8) | BASH_REMATCH[5] ))
+        ip=$(printf '%s:%X:%X' "$prefix" "$hi" "$lo")
+    fi
+    local left_part="$ip" right_part=""
+    local -a left_groups=() right_groups=() full_groups=()
+    if [[ "$ip" == *"::"* ]]; then
+        left_part="${ip%%::*}"
+        right_part="${ip#*::}"
+        [[ -n "$left_part" ]] && IFS=':' read -r -a left_groups <<< "$left_part"
+        [[ -n "$right_part" ]] && IFS=':' read -r -a right_groups <<< "$right_part"
+        local missing=$(( 8 - ${#left_groups[@]} - ${#right_groups[@]} ))
+        (( missing >= 0 )) || return 1
+        full_groups=("${left_groups[@]}")
+        local z
+        for ((z = 0; z < missing; z++)); do
+            full_groups+=("0")
+        done
+        full_groups+=("${right_groups[@]}")
+    else
+        IFS=':' read -r -a full_groups <<< "$ip"
+    fi
+    (( ${#full_groups[@]} == 8 )) || return 1
+    local out="" g val
+    for g in "${full_groups[@]}"; do
+        [[ "$g" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        val=$(( 16#$g ))
+        printf -v g '%X' "$val"
+        out="${out:+${out}:}${g}"
+    done
+    printf '%s\n' "$out"
+}
+
+validate_existing_ca() {
+    local ca_crt="$reflector_dir/ca.crt"
+    local ca_key="$reflector_dir/rsa_private.pem"
+    local rotate_hint="Re-run with '$0 --force-ca $site_model $target' to rotate the CA."
+
+    [[ -s "$ca_crt" ]] || fail "Existing CA certificate '$ca_crt' is empty or unreadable. $rotate_hint"
+    [[ -s "$ca_key" ]] || fail "Existing CA certificate '$ca_crt' found without private key '$ca_key'. Restore '$ca_key' or $rotate_hint"
+
+    local ca_bc
+    if ! ca_bc=$(openssl x509 -in "$ca_crt" -noout -ext basicConstraints 2>&1); then
+        fail "Existing CA certificate '$ca_crt' is not a valid X.509 certificate ($ca_bc). $rotate_hint"
+    fi
+    if ! grep -Fq "CA:TRUE" <<< "$ca_bc"; then
+        fail "Existing CA certificate '$ca_crt' is missing CA:TRUE in basicConstraints. $rotate_hint"
+    fi
+
+    local verify_out
+    if ! verify_out=$(openssl verify -CAfile "$ca_crt" "$ca_crt" 2>&1); then
+        fail "Existing CA certificate '$ca_crt' failed verification ($verify_out). $rotate_hint"
+    fi
+    if ! openssl x509 -in "$ca_crt" -checkend 86400 -noout >/dev/null 2>&1; then
+        local not_after
+        not_after=$(openssl x509 -in "$ca_crt" -noout -enddate 2>/dev/null || echo "unknown")
+        fail "Existing CA certificate '$ca_crt' expires within 24 hours ($not_after). $rotate_hint"
+    fi
+
+    local ca_pub key_pub
+    ca_pub=$(openssl x509 -in "$ca_crt" -pubkey -noout 2>&1) \
+        || fail "Failed to extract public key from '$ca_crt': $ca_pub"
+    key_pub=$(openssl pkey -in "$ca_key" -pubout 2>&1) \
+        || fail "Failed to read private key '$ca_key': $key_pub"
+    if [[ -z "$ca_pub" || "$ca_pub" != "$key_pub" ]]; then
+        fail "Existing CA certificate '$ca_crt' does not match private key '$ca_key'. $rotate_hint"
+    fi
+}
+
+ensure_pkcs8_in_sync() {
+    local ca_key="$reflector_dir/rsa_private.pem"
+    local pkcs8="$reflector_dir/rsa_private.pkcs8"
+    local tmp_pkcs8
+    tmp_pkcs8=$(mktemp "$reflector_dir/.rsa_private.pkcs8.XXXXXX")
+    if ! openssl pkcs8 -topk8 -inform PEM -outform DER -in "$ca_key" -nocrypt > "$tmp_pkcs8"; then
+        rm -f "$tmp_pkcs8"
+        fail "Failed to derive '$pkcs8' from '$ca_key'."
+    fi
+    if [[ -s "$pkcs8" ]] && cmp -s "$tmp_pkcs8" "$pkcs8"; then
+        rm -f "$tmp_pkcs8"
+    else
+        mv -f "$tmp_pkcs8" "$pkcs8"
+    fi
+}
+
+is_valid_server_cert() {
+    local ca_crt="$reflector_dir/ca.crt"
+    local ca_key="$reflector_dir/rsa_private.pem"
+    local server_crt="$reflector_dir/rsa_private.crt"
+    [[ -s "$server_crt" ]] || return 1
+
+    openssl verify -CAfile "$ca_crt" "$server_crt" >/dev/null 2>&1 || return 1
+    openssl x509 -in "$server_crt" -checkend 86400 -noout >/dev/null 2>&1 || return 1
+
+    local cert_pub key_pub
+    cert_pub=$(openssl x509 -in "$server_crt" -pubkey -noout 2>/dev/null) || return 1
+    key_pub=$(openssl pkey -in "$ca_key" -pubout 2>/dev/null) || return 1
+    [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || return 1
+
+    local san escaped_target
+    san=$(openssl x509 -in "$server_crt" -noout -ext subjectAltName 2>/dev/null) || return 1
+    escaped_target="${target//./\\.}"
+    grep -Eq "(^|[,[:space:]])DNS:${escaped_target}([,[:space:]]|$)" <<< "$san" || return 1
+    grep -Eq '(^|[,[:space:]])DNS:proxy([,[:space:]]|$)' <<< "$san" || return 1
+    if [[ -n "${HOST_IP:-}" ]]; then
+        local canon_ip escaped_ip
+        canon_ip=$(canonicalize_ip "$HOST_IP") || return 1
+        escaped_ip="${canon_ip//./\\.}"
+        grep -Eqi "(^|[,[:space:]])IP Address:${escaped_ip}([,[:space:]]|$)" <<< "$san" || return 1
+    fi
+    return 0
+}
+
+restore_reflector_owner() {
+    local owner="$1"
+    if [[ $(id -u) == 0 && -n "$owner" && "$owner" != "0:0" ]]; then
+        chown -R "$owner" "$reflector_dir" 2>/dev/null || true
+    fi
+}
+
+sync_certs_to_dir() {
+    mkdir -p "$CERT_DIR"
+    chmod 0755 "$CERT_DIR"
+    local file mode tmp_file
+    for file in ca.crt rsa_private.crt rsa_private.pem rsa_private.pkcs8; do
+        [[ -s "$reflector_dir/$file" ]] || fail "Expected reflector file '$reflector_dir/$file' is missing."
+        case "$file" in
+            *.pem|*.pkcs8) mode=0640 ;;
+            *) mode=0644 ;;
+        esac
+        tmp_file=$(mktemp "$CERT_DIR/.${file}.XXXXXX")
+        cp -f "$reflector_dir/$file" "$tmp_file"
+        chmod "$mode" "$tmp_file"
+        if [[ $(id -u) == 0 ]]; then
+            chown mosquitto:mosquitto "$tmp_file" 2>/dev/null || chgrp mosquitto "$tmp_file" 2>/dev/null || true
+        else
+            chgrp mosquitto "$tmp_file" 2>/dev/null || true
+        fi
+        mv -f "$tmp_file" "$CERT_DIR/$file"
+    done
+    if [[ $(id -u) == 0 ]]; then
+        chown mosquitto:mosquitto "$CERT_DIR" 2>/dev/null || chgrp mosquitto "$CERT_DIR" 2>/dev/null || true
+    else
+        chgrp mosquitto "$CERT_DIR" 2>/dev/null || true
+    fi
+    rm -f "$CERT_DIR"/ca.srl "$CERT_DIR"/rsa_private.csr "$CERT_DIR"/rsa_public.pem \
+          "$CERT_DIR"/server.crt "$CERT_DIR"/server.csr "$CERT_DIR"/server.key
+}
+
+reflector_owner=""
+if [[ -d "$reflector_dir" ]]; then
+    reflector_owner=$(stat -c '%u:%g' "$reflector_dir" 2>/dev/null || true)
+elif [[ -d "$site_model" ]]; then
+    reflector_owner=$(stat -c '%u:%g' "$site_model" 2>/dev/null || true)
 fi
 
-$UDMI_ROOT/bin/keygen CA/$target $site_model/reflector
-$UDMI_ROOT/bin/keygen CERT/$target $site_model/reflector
+mkdir -p "$reflector_dir"
 
-echo Importing server certs from $site_model...
-cp $site_model/reflector/ca.* $CERT_DIR/
-cp $site_model/reflector/rsa_private.* $CERT_DIR/
-chmod 0755 $CERT_DIR
-chmod 0644 $CERT_DIR/*
-if [[ $(id -u) == 0 ]]; then
-    chown -R mosquitto:mosquitto $CERT_DIR 2>/dev/null || chgrp -R mosquitto $CERT_DIR 2>/dev/null || true
+if [[ "$force_ca" != "true" && -e "$reflector_dir/ca.crt" ]]; then
+    validate_existing_ca
+    echo "Preserving existing persistent CA in $reflector_dir/ca.crt"
+    if ! is_valid_server_cert; then
+        echo "Re-signing $reflector_dir/rsa_private.crt against existing CA for current SANs..."
+        "$UDMI_ROOT/bin/keygen" "CERT/$target" "$reflector_dir"
+    fi
 else
-    chgrp -R mosquitto $CERT_DIR 2>/dev/null || true
+    if [[ "$force_ca" == "true" ]]; then
+        echo "Rotating reflector CA and server certificates in $reflector_dir (--force-ca)..."
+    else
+        echo "Initializing reflector CA and server certificates in $reflector_dir..."
+    fi
+    if [[ ! -f "$reflector_dir/rsa_private.pem" ]]; then
+        "$UDMI_ROOT/bin/keygen" RS256 "$reflector_dir"
+    fi
+    "$UDMI_ROOT/bin/keygen" "CA/$target" "$reflector_dir"
+    "$UDMI_ROOT/bin/keygen" "CERT/$target" "$reflector_dir"
 fi
-ls -l $CERT_DIR
+
+ensure_pkcs8_in_sync
+restore_reflector_owner "$reflector_owner"
+
+echo "Syncing server certs from $site_model to $CERT_DIR..."
+sync_certs_to_dir
+ls -l "$CERT_DIR"
