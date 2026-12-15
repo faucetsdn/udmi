@@ -123,7 +123,7 @@ public class BlobsetSequences extends SequenceBase {
     untilCompletedRedirect(blobPhase, false);
   }
 
-  private void untilCompletedRedirect(BlobPhase blobPhase, boolean expectFailure) {
+  void untilCompletedRedirect(BlobPhase blobPhase, boolean expectFailure) {
     // This case is tracking the initial apply of a redirect, so it sets up the mirror config.
     if (blobPhase == BlobPhase.APPLY) {
       mirrorToOtherConfig();
@@ -139,8 +139,10 @@ public class BlobsetSequences extends SequenceBase {
           && statusError == expectFailure;
     });
 
-    // This case is tracking the finalization of the redirect, so clear out the non-used one.
-    if (blobPhase == BlobPhase.FINAL) {
+    // Clear out the non-used config only after a successful redirect; on a failed redirect the
+    // device remains on the primary registry, so clearing "other" inside withAlternateClient
+    // would send an empty config to the active connection.
+    if (blobPhase == BlobPhase.FINAL && !expectFailure) {
       clearOtherConfig();
     }
   }
