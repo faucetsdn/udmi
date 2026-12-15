@@ -8,6 +8,7 @@ import com.google.common.collect.ImmutableSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import udmi.lib.ProtocolFamily;
 import udmi.schema.FamilyLocalnetModel;
 
 /**
@@ -170,6 +171,39 @@ public interface FamilyProvider {
   }
 
   /**
+   * Return true if the given full point URL authority specifies an explicit :port suffix.
+   */
+  static boolean hasExplicitPort(String url) {
+    String[] parts = url.split("/", 4);
+    checkState(parts.length >= 3, "Expected at least 3 parts, had " + parts.length);
+    String urlAddr = parts[2];
+    int lastBracket = urlAddr.lastIndexOf(']');
+    int lastColon = urlAddr.lastIndexOf(PORT_SEPARATOR);
+    return lastColon > lastBracket;
+  }
+
+  /**
+   * Validate a gateway localnet.networks key and its entry model.
+   */
+  static void validateGatewayNetwork(String networkKey, FamilyLocalnetModel networkModel) {
+    if (networkKey.startsWith(".")) {
+      NAMED_FAMILIES.get(ProtocolFamily.FQDN).validateNetwork(networkKey);
+      if (networkModel != null && networkModel.family != null
+          && NAMED_FAMILIES.containsKey(networkModel.family)) {
+        NAMED_FAMILIES.get(networkModel.family).validateModel(networkModel);
+      }
+      return;
+    }
+    if (networkModel == null || networkModel.family == null) {
+      throw new IllegalArgumentException(format(
+          "Single-label network '%s' must specify a family", networkKey));
+    }
+    if (NAMED_FAMILIES.containsKey(networkModel.family)) {
+      NAMED_FAMILIES.get(networkModel.family).validateNetworkModel(networkKey, networkModel);
+    }
+  }
+
+  /**
    * Validate that the given full URL's authority matches at least one entry in the gateway's
    * localnet.networks map when required.
    */
@@ -186,13 +220,29 @@ public interface FamilyProvider {
       throw new IllegalArgumentException(format(
           "No localnet.networks defined on gateway to match address '%s'", addrWithoutPort));
     }
-    boolean matched = gatewayNetworks.keySet().stream()
-        .anyMatch(key -> matchesNetworkKey(key, addrWithoutPort));
-    if (!matched) {
+    String matchedKey = gatewayNetworks.keySet().stream()
+        .filter(key -> matchesNetworkKey(key, addrWithoutPort))
+        .findFirst()
+        .orElse(null);
+    if (matchedKey == null) {
       throw new IllegalArgumentException(format(
           "Address '%s' does not match any network in gateway localnet.networks %s",
           addrWithoutPort, gatewayNetworks.keySet()));
     }
+    if (!matchedKey.startsWith(".")) {
+      FamilyLocalnetModel matchedModel = gatewayNetworks.get(matchedKey);
+      validateGatewayNetwork(matchedKey, matchedModel);
+      if (ProtocolFamily.MODBUS.equals(targetFamily)) {
+        ModbusFamilyProvider.validateMatchedNetworkUrl(matchedKey, matchedModel, url);
+      }
+    }
+  }
+
+  /**
+   * Validate a gateway localnet.networks entry model for this family.
+   */
+  default void validateNetworkModel(String networkKey, FamilyLocalnetModel networkModel) {
+    validateModel(networkModel);
   }
 
   /**

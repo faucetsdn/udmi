@@ -17,7 +17,14 @@
     "networks": {
       "modbus_1": {
         "family": "modbus",
-        "addr": "COM1"
+        "adjunct": {
+          "protocol": "RTU",
+          "device": "COM1",
+          "baud": "9600",
+          "parity": "none",
+          "data_bits": "8",
+          "stop_bits": "1"
+        }
       },
       "bacnet_1": {
         "family": "bacnet",

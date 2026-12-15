@@ -7,9 +7,13 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.udmi.util.GeneralUtils;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import org.junit.Assert;
 import org.junit.Test;
+import udmi.schema.FamilyLocalnetModel;
 
 /**
  * Simple tests for the modbus family provider.
@@ -39,7 +43,10 @@ public class ModbusFamilyProviderTest {
       "modbus://sensor-1.local:502/1/3/40001",
       "modbus://my-host.com/2/4/30001?type=UINT32&worder=LWF",
       "modbus://networkname/2/4/3001",
-      "modbus://10.0.0.1/1/3/40001/2?scale=0.1"
+      "modbus://10.0.0.1/1/3/40001/2?scale=0.1",
+      "modbus://[fe80::1]/1/3/40001",
+      "modbus://[2001:db8::1]:502/1/3/40001",
+      "modbus://[::1]:2833/1/3/40001/10?type=INT16&border=MSB"
   );
 
   public static final Set<String> BAD_REFERENCES = ImmutableSet.of(
@@ -75,6 +82,12 @@ public class ModbusFamilyProviderTest {
       "modbus://localhost/1/3/40001/1?type", // Missing value
       "modbus://localhost/256/3/40001", // unitid exceeded maximum 255
       "modbus://localhost/01/3/40001", // unitid has leading zero
+      "modbus://2001:db8::1/1/3/40001", // Unbracketed IPv6
+      "modbus://[2001:0db8::1]/1/3/40001", // Non-canonical IPv6 leading zero
+      "modbus://[2001:DB8::1]/1/3/40001", // Uppercase IPv6
+      "modbus://[192.168.1.1]/1/3/40001", // IPv4 inside brackets
+      "modbus://[2001:db8::1]:99999/1/3/40001", // IPv6 port out of range
+      "modbus://192.168.1.1:502:502/1/3/40001", // Duplicate port
       "bacnet://192.168.1.1/1/3/40001"
   );
 
@@ -94,61 +107,145 @@ public class ModbusFamilyProviderTest {
     assertEquals("Not enough validation errors", BAD_REFERENCES.size(), badErrors.size());
   }
 
+  private static FamilyLocalnetModel serialNetwork(String protocol) {
+    FamilyLocalnetModel model = new FamilyLocalnetModel();
+    model.family = "modbus";
+    model.adjunct = new HashMap<>(Map.of(
+        "protocol", protocol,
+        "device", "/dev/ttyUSB0",
+        "baud", "9600",
+        "parity", "none",
+        "data_bits", "8",
+        "stop_bits", "1"
+    ));
+    return model;
+  }
+
+  private static FamilyLocalnetModel tcpNetwork() {
+    FamilyLocalnetModel model = new FamilyLocalnetModel();
+    model.family = "modbus";
+    model.adjunct = new HashMap<>(Map.of("protocol", "TCP"));
+    return model;
+  }
+
   @Test
   public void modbus_model_validation() {
-    udmi.schema.FamilyLocalnetModel goodModel = new udmi.schema.FamilyLocalnetModel();
-    goodModel.adjunct = new java.util.HashMap<>();
+    FamilyLocalnetModel goodModel = new FamilyLocalnetModel();
+    goodModel.adjunct = new HashMap<>();
     goodModel.adjunct.put("protocol", "RTU");
     goodModel.adjunct.put("baud", "9600");
+    goodModel.adjunct.put("parity", "none");
+    goodModel.adjunct.put("data_bits", "8");
+    goodModel.adjunct.put("stop_bits", "1");
+    goodModel.adjunct.put("device", "/dev/ttyUSB0");
     provider.validateModel(goodModel);
 
-    udmi.schema.FamilyLocalnetModel badModel = new udmi.schema.FamilyLocalnetModel();
-    badModel.adjunct = new java.util.HashMap<>();
+    FamilyLocalnetModel badModel = new FamilyLocalnetModel();
+    badModel.adjunct = new HashMap<>();
     badModel.adjunct.put("protocol", "RTU");
     badModel.adjunct.put("invalid_key", "some_value");
     try {
       provider.validateModel(badModel);
-      org.junit.Assert.fail("Expected validation to fail for invalid adjunct key");
+      Assert.fail("Expected validation to fail for invalid adjunct key");
     } catch (Exception e) {
       assertTrue(e.getMessage().contains(
           "invalid modbus adjunct key 'invalid_key'; allowed keys are "));
     }
+
+    List<Map<String, String>> badAdjuncts = List.of(
+        Map.of("protocol", "rtu"),
+        Map.of("protocol", "UDP"),
+        Map.of("baud", "0"),
+        Map.of("baud", "09600"),
+        Map.of("baud", "fast"),
+        Map.of("parity", "N"),
+        Map.of("parity", "NONE"),
+        Map.of("data_bits", "9"),
+        Map.of("stop_bits", "3"),
+        Map.of("device", "   "),
+        Map.of("protocol", "TCP", "baud", "9600")
+    );
+    for (Map<String, String> adjunct : badAdjuncts) {
+      FamilyLocalnetModel invalid = new FamilyLocalnetModel();
+      invalid.adjunct = new HashMap<>(adjunct);
+      String error = catchToMessage(() -> provider.validateModel(invalid));
+      assertTrue("Expected error for adjunct " + adjunct, GeneralUtils.isNotEmpty(error));
+    }
+  }
+
+  @Test
+  public void modbus_network_model_validation() {
+    FamilyProvider.validateGatewayNetwork("modbus_rtu_1", serialNetwork("RTU"));
+    FamilyProvider.validateGatewayNetwork("modbus_ascii_1", serialNetwork("ASCII"));
+    FamilyProvider.validateGatewayNetwork("panel-a", tcpNetwork());
+
+    // Empty single-label entry must be rejected
+    String emptyErr = catchToMessage(() ->
+        FamilyProvider.validateGatewayNetwork("panel-a", new FamilyLocalnetModel()));
+    assertTrue("Expected empty single-label network to fail", GeneralUtils.isNotEmpty(emptyErr));
+
+    // Modbus network missing adjunct.protocol must be rejected
+    FamilyLocalnetModel missingProtocol = new FamilyLocalnetModel();
+    missingProtocol.family = "modbus";
+    String missingProtoErr = catchToMessage(() ->
+        FamilyProvider.validateGatewayNetwork("panel-a", missingProtocol));
+    assertTrue("Expected missing protocol to fail", GeneralUtils.isNotEmpty(missingProtoErr));
+
+    // Serial RTU network missing required serial keys must be rejected
+    FamilyLocalnetModel partialSerial = serialNetwork("RTU");
+    partialSerial.adjunct.remove("stop_bits");
+    String partialErr = catchToMessage(() ->
+        FamilyProvider.validateGatewayNetwork("modbus_rtu_1", partialSerial));
+    assertTrue("Expected partial serial adjunct to fail",
+        partialErr != null && partialErr.contains("stop_bits"));
   }
 
   @Test
   public void network_matching_validation() {
-    java.util.Map<String, udmi.schema.FamilyLocalnetModel> networks = new java.util.HashMap<>();
-    networks.put("modbus_rtu_1", new udmi.schema.FamilyLocalnetModel());
-    networks.put("localhost", new udmi.schema.FamilyLocalnetModel());
-    networks.put("my-host", new udmi.schema.FamilyLocalnetModel());
-    networks.put(".google.com", new udmi.schema.FamilyLocalnetModel());
-    networks.put(".local", new udmi.schema.FamilyLocalnetModel());
+    Map<String, FamilyLocalnetModel> networks = new HashMap<>();
+    networks.put("modbus_rtu_1", serialNetwork("RTU"));
+    networks.put("localhost", tcpNetwork());
+    networks.put("my-host", tcpNetwork());
+    networks.put("empty-panel", new FamilyLocalnetModel());
+    FamilyLocalnetModel missingProtocol = new FamilyLocalnetModel();
+    missingProtocol.family = "modbus";
+    networks.put("no-proto-panel", missingProtocol);
+    FamilyLocalnetModel fqdnSuffix = new FamilyLocalnetModel();
+    fqdnSuffix.family = "fqdn";
+    networks.put(".google.com", fqdnSuffix);
+    networks.put(".local", fqdnSuffix);
 
-    // Exact matches (serial network & bare hostnames)
+    // Exact matches (serial network & TCP single-label hostnames)
     FamilyProvider.validateUrlNetwork("modbus://modbus_rtu_1/1/3/40001", networks);
     FamilyProvider.validateUrlNetwork("modbus://localhost/2/4/3001", networks);
-    FamilyProvider.validateUrlNetwork("modbus://my-host/1/3/40001", networks);
+    FamilyProvider.validateUrlNetwork("modbus://my-host:502/1/3/40001", networks);
 
     // Strict suffix matches (FQDNs with and without port)
     FamilyProvider.validateUrlNetwork("modbus://foo.google.com/1/3/40001", networks);
     FamilyProvider.validateUrlNetwork("modbus://a.b.google.com:502/1/3/40001", networks);
     FamilyProvider.validateUrlNetwork("modbus://sensor-1.local:502/1/3/40001", networks);
 
-    // Numeric / IPv4 addresses do not require a localnet.networks entry
+    // Numeric / IPv4 / bracketed IPv6 addresses do not require a localnet.networks entry
     FamilyProvider.validateUrlNetwork("modbus://192.168.1.1:502/1/3/40001", null);
+    FamilyProvider.validateUrlNetwork("modbus://[fe80::1]/1/3/40001", null);
+    FamilyProvider.validateUrlNetwork("modbus://[2001:db8::1]:502/1/3/40001", null);
     FamilyProvider.validateUrlNetwork("bacnet://582312/BV/11#present_value", null);
 
-    // Negative cases: unmatched domain, label-boundary violation, apex domain, unknown key
+    // Negative cases: unmatched domain, label-boundary violation, apex domain, unknown key,
+    // empty/incomplete single-label entries, and TCP port on serial network
     Set<String> unmatchedUrls = ImmutableSet.of(
         "modbus://badgoogle.com/1/3/40001",
         "modbus://google.com/1/3/40001",
         "modbus://foo.other.com/1/3/40001",
-        "modbus://modbus_rtu_2/1/3/40001"
+        "modbus://modbus_rtu_2/1/3/40001",
+        "modbus://empty-panel/1/3/40001",
+        "modbus://no-proto-panel/1/3/40001",
+        "modbus://modbus_rtu_1:502/1/3/40001"
     );
     List<String> unmatchedErrors = unmatchedUrls.stream()
         .map(url -> catchToMessage(() -> FamilyProvider.validateUrlNetwork(url, networks)))
         .filter(GeneralUtils::isNotEmpty).toList();
-    assertEquals("Expected all unmatched URLs to fail",
+    assertEquals("Expected all invalid/unmatched URLs to fail",
         unmatchedUrls.size(), unmatchedErrors.size());
   }
 }

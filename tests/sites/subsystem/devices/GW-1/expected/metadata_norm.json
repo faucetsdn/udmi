@@ -15,7 +15,14 @@
         "network": "9288"
       },
       "modbus_1": {
-        "addr": "COM1",
+        "adjunct": {
+          "baud": "9600",
+          "data_bits": "8",
+          "device": "COM1",
+          "parity": "none",
+          "protocol": "RTU",
+          "stop_bits": "1"
+        },
         "family": "modbus"
       }
     }

@@ -1267,13 +1267,25 @@
         "41489"
       ]
     },
-    "localnet.families.modbus.adjunct.serial_port": {
+    "localnet.families.modbus.adjunct.protocol": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
       "type": "string"
     },
-    "localnet.families.modbus.adjunct.baud_rate": {
+    "localnet.families.modbus.adjunct.device": {
+      "style": "bold",
+      "display": "show",
+      "section": "localnet",
+      "type": "string"
+    },
+    "localnet.families.modbus.adjunct.baud": {
+      "style": "bold",
+      "display": "show",
+      "section": "localnet",
+      "type": "string"
+    },
+    "localnet.families.modbus.adjunct.parity": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
@@ -1286,18 +1298,6 @@
       "type": "string"
     },
     "localnet.families.modbus.adjunct.stop_bits": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.parity": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.encoding": {
       "style": "bold",
       "display": "show",
       "section": "localnet",

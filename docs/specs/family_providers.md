@@ -38,12 +38,12 @@ The effective device address is resolved as:
 #### Address Authority Classification & Gateway `localnet.networks` Matching
 After stripping any optional `:port` suffix, the `<addr>` authority component of a point URL is validated under one of three mutually exclusive syntactic forms:
 
-1. **Numeric / IP Literal** (e.g., IPv4 `192.168.1.1` or BACnet device instance `1234`):
+1. **Numeric / IP Literal** (e.g., IPv4 `192.168.1.1`, canonical bracketed IPv6 `[2001:db8::1]`, or BACnet device instance `1234`):
    * Validated directly against the protocol family's numeric or IP address format.
    * Does not require an entry in the parent gateway's `localnet.networks` map.
 2. **Single-Label Identifier** (no `.`, matching `^[a-zA-Z][a-zA-Z0-9]*(?:[_-][a-zA-Z0-9]+)*$`, e.g., `modbus_rtu_1`, `localhost`, `my-host`):
    * Represents a named serial/fieldbus network key or an unqualified single-label hostname.
-   * When validated in a site model under a parent gateway (`gateway.gateway_id`), requires an **exact key match** in the gateway's `metadata.localnet.networks` map (`addr.equals(key)`).
+   * When validated in a site model under a parent gateway (`gateway.gateway_id`), requires an **exact key match** in the gateway's `metadata.localnet.networks` map (`addr.equals(key)`), and the matched entry must declare its `family` (and for `modbus`, a valid `adjunct.protocol`); empty single-label entries are rejected.
 3. **Canonical Multi-Label FQDN** (contains `.`, lowercase RFC 1123 labels ending in a valid public or private TLD such as `.com`, `.goog`, `.local`, `.lan`, with **no trailing dot**, e.g., `foo.google.com` or `sensor-1.local`):
    * Validated via `FqdnFamilyProvider` (trailing root dots such as `foo.google.com.` are rejected to enforce a single canonical representation).
    * When validated in a site model under a parent gateway, requires a **strict suffix match** against a leading-dot domain key in the gateway's `metadata.localnet.networks` map (e.g., `".google.com"` or `".local"`).

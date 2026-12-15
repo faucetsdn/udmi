@@ -10,8 +10,8 @@ UDMI supports reading Modbus points by specifying them via a `modbus://` URL sch
 
 `modbus://<addr>[:port]/<unitid>/<function>/<address>[/<quantity>][?interpretation]`
 
-*   **`addr`**: An IPv4 address (e.g., `192.28.27.3`), a single-label network/host identifier (e.g., `modbus_rtu_1` or `localhost`, matched by exact key in `localnet.networks`), or a canonical lowercase FQDN without trailing dot (e.g., `foo.google.com` or `sensor-1.local`, matched by leading-dot suffix such as `.google.com` or `.local` in `localnet.networks`).
-*   **`port`**: (Optional) The TCP port, e.g. `192.168.2.3:2833` or `hostname:2741`.
+*   **`addr`**: An IPv4 address (e.g., `192.28.27.3`), a canonical bracketed IPv6 address (e.g., `[2001:db8::1]`), a single-label network/host identifier (e.g., `modbus_rtu_1` or `localhost`, matched by exact key in `localnet.networks`), or a canonical lowercase FQDN without trailing dot (e.g., `foo.google.com` or `sensor-1.local`, matched by leading-dot suffix such as `.google.com` or `.local` in `localnet.networks`).
+*   **`port`**: (Optional) The TCP port, e.g. `192.168.2.3:2833`, `[2001:db8::1]:502`, or `hostname:2741`. Disallowed on serial (`RTU`/`ASCII`) networks.
 *   **`unitid`**: The Slave ID (Unit Identifier).
 *   **`function`**: The Function Code (see [Function Codes](#function-codes)).
 *   **`address`**: The starting register address.
@@ -41,14 +41,16 @@ Parameters passed in the query string define how to interpret the fetched regist
 
 ### Network Parameters
 
-The `addr` field is validated as one of three forms: an IPv4 address, a single-label network/host key, or a canonical lowercase multi-label FQDN (no trailing dot). For proxied devices in a site model, any non-IP `addr` must match an entry in the parent gateway's `localnet.networks` map (defined in `model_localnet.json`) via exact key match (`addr.equals(key)`) for single-label keys or strict leading-dot suffix match (`addr.endsWith(key)`) for FQDNs. Each named network can define the following (optional) `adjunct` parameters for communication:
+The `addr` field is validated as one of four forms: an IPv4 address, a canonical bracketed IPv6 address, a single-label network/host key, or a canonical lowercase multi-label FQDN (no trailing dot). For proxied devices in a site model, any non-IP `addr` must match an entry in the parent gateway's `localnet.networks` map (defined in `model_localnet.json` and delivered to the gateway in `config.localnet.networks`) via exact key match (`addr.equals(key)`) for single-label keys or strict leading-dot suffix match (`addr.endsWith(key)`) for FQDNs.
 
-*   **`protocol`**: i.e., `RTU` or `TCP`.
-*   **`device`**: The port device identifier, e.g. `/dev/tty1`.
-*   **`baud`**: The baud rate.
-*   **`parity`**: Serial parity.
-*   **`data_bits`**: Number of serial data bits.
-*   **`stop_bits`**: Number of serial stop bits.
+Each single-label Modbus network entry must specify `"family": "modbus"` and an `adjunct` map with string values. Empty single-label entries (such as `"panel-a": {}`) are rejected:
+
+*   **`protocol`**: (Required) `"RTU"`, `"ASCII"`, or `"TCP"`.
+*   **`device`**: Non-empty serial port device identifier, e.g. `"/dev/ttyUSB0"` or `"COM1"` (required for `RTU`/`ASCII`, disallowed for `TCP`).
+*   **`baud`**: Positive integer string for the baud rate, e.g. `"9600"` (required for `RTU`/`ASCII`, disallowed for `TCP`).
+*   **`parity`**: `"none"`, `"odd"`, `"even"`, `"mark"`, or `"space"` (required for `RTU`/`ASCII`, disallowed for `TCP`).
+*   **`data_bits`**: `"5"`, `"6"`, `"7"`, or `"8"` (required for `RTU`/`ASCII`, disallowed for `TCP`).
+*   **`stop_bits`**: `"1"`, `"1.5"`, or `"2"` (required for `RTU`/`ASCII`, disallowed for `TCP`).
 
 ## Examples
 
@@ -56,6 +58,7 @@ The metadata values in the examples below map to the following complete Modbus U
 
 *   **Network RTU Point**: `modbus://192.483.4.1/1/3/40001/1?type=INT16&border=MSB`
 *   **Network TCP Point**: `modbus://192.168.2.3:2833/1/3/40001/1?type=INT16&border=MSB`
+*   **IPv6 TCP Point**: `modbus://[2001:db8::1]:502/1/3/40001/1?type=INT16&border=MSB`
 *   **`fan_status`**: `modbus://modbus_rtu_1/2/1/101?type=BOOLEAN`
 *   **`filter_differential_pressure`**: `modbus://localhost/2/4/30005?type=UINT32&worder=LWF&scale=0.01`
 *   **Hostname TCP Point**: `modbus://hostname:2741/2/4/30005?type=UINT32&worder=LWF&scale=0.01`
@@ -72,11 +75,17 @@ The serial-bus `RTU` and domain-suffix `TCP` network specifications as part of a
         "family": "modbus",
         "adjunct": {
           "protocol": "RTU",
-          "baud": 9600,
+          "baud": "9600",
           "parity": "none",
-          "data_bits": 8,
-          "stop_bits": 1,
+          "data_bits": "8",
+          "stop_bits": "1",
           "device": "COM1"
+        }
+      },
+      "panel-a": {
+        "family": "modbus",
+        "adjunct": {
+          "protocol": "TCP"
         }
       },
       ".google.com": {

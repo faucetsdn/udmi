@@ -86,7 +86,6 @@ import java.util.stream.Collectors;
 import org.apache.commons.io.IOUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import udmi.lib.ProtocolFamily;
 import udmi.schema.CloudModel;
 import udmi.schema.CloudModel.Auth_type;
 import udmi.schema.Config;
@@ -439,15 +438,7 @@ class LocalDevice implements SiteDevice {
     }
     if (metadataObject != null && metadataObject.localnet != null
         && metadataObject.localnet.networks != null) {
-      metadataObject.localnet.networks.forEach((networkKey, networkModel) -> {
-        if (networkKey.startsWith(".")) {
-          FamilyProvider.NAMED_FAMILIES.get(ProtocolFamily.FQDN).validateNetwork(networkKey);
-        }
-        if (networkModel != null && networkModel.family != null
-            && FamilyProvider.NAMED_FAMILIES.containsKey(networkModel.family)) {
-          FamilyProvider.NAMED_FAMILIES.get(networkModel.family).validateModel(networkModel);
-        }
-      });
+      metadataObject.localnet.networks.forEach(FamilyProvider::validateGatewayNetwork);
     }
   }
 

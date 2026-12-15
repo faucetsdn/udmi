@@ -7,9 +7,12 @@ import static udmi.lib.ProtocolFamily.MODBUS;
 
 import com.google.common.collect.ImmutableSet;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import udmi.schema.FamilyLocalnetModel;
 
 /**
  * General family of modbus addresses.
@@ -21,7 +24,7 @@ public class ModbusFamilyProvider implements FamilyProvider {
   // Note: the `split("/", 4)` in `FamilyProvider` splits the URL into:
   // parts[0]: modbus:
   // parts[1]: (empty string)
-  // parts[2]: <addr>[:port] (IPv4 address, single-label key, or lowercase FQDN)
+  // parts[2]: <addr>[:port] (IPv4, bracketed IPv6, single-label key, or lowercase FQDN)
   // parts[3]: <unitid>/<function>/<address>[/<quantity>][?interpretation]
 
   // Address: <unitid>
@@ -65,9 +68,32 @@ public class ModbusFamilyProvider implements FamilyProvider {
     }
   }
 
+  private static final Ipv6FamilyProvider IPV6_PROVIDER = new Ipv6FamilyProvider();
+
+  private static final Set<String> ALLOWED_ADJUNCT_KEYS =
+      ImmutableSet.of("protocol", "device", "baud", "parity", "data_bits", "stop_bits");
+  private static final Set<String> SERIAL_ADJUNCT_KEYS =
+      ImmutableSet.of("device", "baud", "parity", "data_bits", "stop_bits");
+  private static final Set<String> ALLOWED_PROTOCOLS = ImmutableSet.of("RTU", "ASCII", "TCP");
+  private static final Set<String> SERIAL_PROTOCOLS = ImmutableSet.of("RTU", "ASCII");
+  private static final Set<String> ALLOWED_PARITIES =
+      ImmutableSet.of("none", "odd", "even", "mark", "space");
+  private static final Set<String> ALLOWED_DATA_BITS = ImmutableSet.of("5", "6", "7", "8");
+  private static final Set<String> ALLOWED_STOP_BITS = ImmutableSet.of("1", "1.5", "2");
+  private static final Pattern POSITIVE_INT = Pattern.compile("^[1-9][0-9]*$");
+
+  @Override
+  public void validateAddrUrl(String urlAddr) {
+    validateAddr(urlAddr);
+  }
+
   @Override
   public void validateAddr(String scanAddr) {
     requireNonNull(scanAddr, "missing required modbus scan_addr");
+    if (scanAddr.startsWith("[")) {
+      IPV6_PROVIDER.validateAddrUrl(scanAddr);
+      return;
+    }
     String addrWithoutPort = validatePort(scanAddr);
     boolean valid;
     if (isValidIpv4(addrWithoutPort)) {
@@ -79,7 +105,8 @@ public class ModbusFamilyProvider implements FamilyProvider {
     }
     checkState(valid,
         format("modbus addr %s is invalid; must be a valid IPv4 address, "
-            + "single-label network/host key, or lowercase FQDN", scanAddr));
+            + "bracketed IPv6 address, single-label network/host key, or lowercase FQDN",
+            scanAddr));
   }
 
   @Override
@@ -152,19 +179,121 @@ public class ModbusFamilyProvider implements FamilyProvider {
     FamilyProvider.super.validateNetwork(network);
   }
 
-  private static final Set<String> ALLOWED_ADJUNCT_KEYS =
-      ImmutableSet.of("protocol", "device", "baud", "parity", "data_bits", "stop_bits");
-
-  @Override
-  public void validateModel(udmi.schema.FamilyLocalnetModel familyModel) {
-    if (familyModel.adjunct != null) {
-      for (String key : familyModel.adjunct.keySet()) {
-        if (!ALLOWED_ADJUNCT_KEYS.contains(key)) {
-          throw new RuntimeException(format(
-              "invalid modbus adjunct key '%s'; allowed keys are %s",
-              key, ALLOWED_ADJUNCT_KEYS));
+  private static void validateAdjunctValue(String key, String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(
+          format("invalid modbus adjunct value for '%s': must be non-empty", key));
+    }
+    switch (key) {
+      case "protocol":
+        if (!ALLOWED_PROTOCOLS.contains(value)) {
+          throw new IllegalArgumentException(format(
+              "invalid modbus adjunct protocol '%s'; allowed values are %s",
+              value, ALLOWED_PROTOCOLS));
         }
+        break;
+      case "device":
+        break;
+      case "baud":
+        if (!POSITIVE_INT.matcher(value).matches()) {
+          throw new IllegalArgumentException(format(
+              "invalid modbus adjunct baud '%s'; must be a positive integer string", value));
+        }
+        break;
+      case "parity":
+        if (!ALLOWED_PARITIES.contains(value)) {
+          throw new IllegalArgumentException(format(
+              "invalid modbus adjunct parity '%s'; allowed values are %s",
+              value, ALLOWED_PARITIES));
+        }
+        break;
+      case "data_bits":
+        if (!ALLOWED_DATA_BITS.contains(value)) {
+          throw new IllegalArgumentException(format(
+              "invalid modbus adjunct data_bits '%s'; allowed values are %s",
+              value, ALLOWED_DATA_BITS));
+        }
+        break;
+      case "stop_bits":
+        if (!ALLOWED_STOP_BITS.contains(value)) {
+          throw new IllegalArgumentException(format(
+              "invalid modbus adjunct stop_bits '%s'; allowed values are %s",
+              value, ALLOWED_STOP_BITS));
+        }
+        break;
+      default:
+        throw new IllegalArgumentException(format("unhandled modbus adjunct key '%s'", key));
+    }
+  }
+
+  private static void validateModbusModel(FamilyLocalnetModel familyModel) {
+    if (familyModel == null || familyModel.adjunct == null) {
+      return;
+    }
+    for (String key : familyModel.adjunct.keySet()) {
+      if (!ALLOWED_ADJUNCT_KEYS.contains(key)) {
+        throw new RuntimeException(format(
+            "invalid modbus adjunct key '%s'; allowed keys are %s",
+            key, ALLOWED_ADJUNCT_KEYS));
       }
     }
+    for (Map.Entry<String, String> entry : familyModel.adjunct.entrySet()) {
+      validateAdjunctValue(entry.getKey(), entry.getValue());
+    }
+    if ("TCP".equals(familyModel.adjunct.get("protocol"))) {
+      List<String> disallowed = SERIAL_ADJUNCT_KEYS.stream()
+          .filter(familyModel.adjunct::containsKey)
+          .toList();
+      if (!disallowed.isEmpty()) {
+        throw new IllegalArgumentException(format(
+            "modbus TCP adjunct cannot specify serial key(s): %s", disallowed));
+      }
+    }
+  }
+
+  static void validateModbusNetworkModel(String networkKey, FamilyLocalnetModel networkModel) {
+    validateModbusModel(networkModel);
+    if (networkModel == null || networkModel.adjunct == null
+        || !networkModel.adjunct.containsKey("protocol")) {
+      throw new IllegalArgumentException(format(
+          "modbus network '%s' must specify adjunct.protocol %s", networkKey, ALLOWED_PROTOCOLS));
+    }
+    String protocol = networkModel.adjunct.get("protocol");
+    if (SERIAL_PROTOCOLS.contains(protocol)) {
+      List<String> missing = SERIAL_ADJUNCT_KEYS.stream()
+          .filter(key -> !networkModel.adjunct.containsKey(key))
+          .toList();
+      if (!missing.isEmpty()) {
+        throw new IllegalArgumentException(format(
+            "modbus %s network '%s' is missing required adjunct key(s): %s",
+            protocol, networkKey, missing));
+      }
+    }
+  }
+
+  static void validateMatchedNetworkUrl(
+      String networkKey, FamilyLocalnetModel networkModel, String url) {
+    if (networkModel == null || !MODBUS.equals(networkModel.family)) {
+      throw new IllegalArgumentException(format(
+          "Single-label modbus network '%s' must declare family 'modbus' and adjunct.protocol %s",
+          networkKey, ALLOWED_PROTOCOLS));
+    }
+    validateModbusNetworkModel(networkKey, networkModel);
+    String protocol = networkModel.adjunct.get("protocol");
+    if (SERIAL_PROTOCOLS.contains(protocol) && FamilyProvider.hasExplicitPort(url)) {
+      throw new IllegalArgumentException(format(
+          "TCP port not allowed on serial modbus network '%s' (protocol %s)",
+          networkKey, protocol));
+    }
+  }
+
+  @Override
+  public void validateNetworkModel(String networkKey, FamilyLocalnetModel networkModel) {
+    validateModbusNetworkModel(networkKey, networkModel);
+  }
+
+  @Override
+  public void validateModel(FamilyLocalnetModel familyModel) {
+    validateModbusModel(familyModel);
   }
 }

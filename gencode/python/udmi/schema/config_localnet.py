@@ -13,7 +13,7 @@ from .config_localnet_family import FamilyLocalnetConfig
 @dataclass
 class LocalnetConfig(DataModel):
     """
-    Currently unused: request local network configuration
+    Local network configuration
     """
 
     timestamp: Optional[str] = None

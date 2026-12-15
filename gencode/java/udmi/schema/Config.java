@@ -70,11 +70,11 @@ public class Config {
     /**
      * Localnet Config
      * <p>
-     * Currently unused: request local network configuration
+     * Local network configuration
      * 
      */
     @JsonProperty("localnet")
-    @JsonPropertyDescription("Currently unused: request local network configuration")
+    @JsonPropertyDescription("Local network configuration")
     public LocalnetConfig localnet;
     /**
      * Blobset Config
