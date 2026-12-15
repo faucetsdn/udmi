@@ -107,4 +107,27 @@ public class DiscoveryValidatorTest {
     badNetwork.network = "not-numeric";
     assertThrows(IllegalStateException.class, () -> validator.validateMessage(badNetwork));
   }
+
+  @Test
+  public void addrWithOptionalPortPassesThroughValidateAddrUrl() {
+    DiscoveryEvents ipv4Event = new DiscoveryEvents();
+    ipv4Event.family = ProtocolFamily.IPV_4;
+    ipv4Event.addr = "10.0.0.1:47808";
+    validator.validateMessage(ipv4Event);
+
+    DiscoveryEvents ipv6Event = new DiscoveryEvents();
+    ipv6Event.family = ProtocolFamily.IPV_6;
+    ipv6Event.addr = "[::1]:47808";
+    validator.validateMessage(ipv6Event);
+
+    DiscoveryEvents fqdnEvent = new DiscoveryEvents();
+    fqdnEvent.family = ProtocolFamily.FQDN;
+    fqdnEvent.addr = "sensor.example.com:47808";
+    validator.validateMessage(fqdnEvent);
+
+    DiscoveryEvents badPortEvent = new DiscoveryEvents();
+    badPortEvent.family = ProtocolFamily.IPV_4;
+    badPortEvent.addr = "10.0.0.1:99999";
+    assertThrows(IllegalStateException.class, () -> validator.validateMessage(badPortEvent));
+  }
 }

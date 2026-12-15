@@ -46,7 +46,7 @@ public class DiscoveryValidator {
     String scanFamily = discoveryEvents.family;
     FamilyProvider familyProvider = FamilyProvider.NAMED_FAMILIES.get(scanFamily);
     checkNotNull(familyProvider, "Unknown provider for discovery family " + scanFamily);
-    ifNotNullThen(discoveryEvents.addr, familyProvider::validateAddr);
+    ifNotNullThen(discoveryEvents.addr, familyProvider::validateAddrUrl);
     ifNotNullThen(discoveryEvents.network, familyProvider::validateNetwork);
     ifNotNullThen(discoveryEvents.refs,
         refs -> refs.keySet().forEach(familyProvider::validatePoint));
