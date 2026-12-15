@@ -30,7 +30,8 @@ public class CloudIotManagerTest {
     metadata.put("at_limit", atExactLimit);
     metadata.put("oversized", overLimit);
 
-    String errOutput = captureStderr(() -> CloudIotManager.limitValueSizes("AHU-1", metadata));
+    final String errOutput = captureStderr(
+        () -> CloudIotManager.limitValueSizes("AHU-1", metadata));
 
     assertEquals(aboveOld32KbLimit, metadata.get(MetadataMapKeys.UDMI_METADATA));
     assertEquals(atExactLimit, metadata.get("at_limit"));
