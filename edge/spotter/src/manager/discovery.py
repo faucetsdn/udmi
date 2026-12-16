@@ -1119,6 +1119,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
       return
 
     target_gen = None
+    interval_val = None
     is_periodic = False
     if fam_config:
       target_gen = getattr(fam_config, "generation", None) or (
@@ -1142,7 +1143,38 @@ class SpotterDiscoveryManager(DiscoveryManager):
       with self._state_lock:
         if not self._is_active_owner(scan_key, run_token):
           return
-        if target_gen and (not f_state.generation or not is_periodic):
+        prior_failed = (
+            f_state.phase == DiscoveryPhase.stopped
+            and f_state.status is not None
+            and (getattr(f_state.status, "level", 0) or 0) >= 500
+        )
+        if is_periodic and f_state.generation and prior_failed:
+          now_dt = datetime.now(timezone.utc)
+          prev_gen = f_state.generation
+          base_dt = _parse_generation(target_gen) if target_gen else None
+          if (
+              base_dt
+              and interval_val
+              and interval_val > 0
+              and now_dt >= base_dt
+          ):
+            cycles = int((now_dt - base_dt).total_seconds() // interval_val)
+            slot_dt = base_dt + timedelta(seconds=interval_val * cycles)
+          else:
+            slot_dt = now_dt
+          new_gen = _format_generation(slot_dt)
+          prev_dt = _parse_generation(prev_gen)
+          slot_sec = slot_dt.replace(microsecond=0)
+          prev_sec = prev_dt.replace(microsecond=0) if prev_dt else None
+          if new_gen == prev_gen or (
+              prev_sec is not None and slot_sec <= prev_sec
+          ):
+            base_prev = prev_dt or now_dt
+            new_gen = _format_generation(
+                max(now_dt, base_prev + timedelta(seconds=1))
+            )
+          f_state.generation = new_gen
+        elif target_gen and (not f_state.generation or not is_periodic):
           f_state.generation = target_gen
         if not f_state.generation:
           f_state.generation = _format_generation(datetime.now(timezone.utc))
@@ -1306,7 +1338,12 @@ class SpotterDiscoveryManager(DiscoveryManager):
             event_no=chunk_count,
             data=b64_data,
         )
-        self.publish_upload(chunk_msg, "discovery", subset_key=scan_name)
+        self.publish_upload(
+            chunk_msg,
+            "discovery",
+            subset_key=scan_name,
+            wait=(chunk_count % 8 == 0),
+        )
         with self._state_lock:
           if self._is_active_owner(scan_key, run_token):
             f_state.active_count = chunk_count
@@ -1486,6 +1523,7 @@ class SpotterDiscoveryManager(DiscoveryManager):
           event_no=-(chunk_count + 1),
           sha256=digest,
       )
+      start_emitted = False
       self.publish_upload(
           eof_msg, "discovery", subset_key=scan_name, wait=True
       )

@@ -264,7 +264,6 @@ class TestPcapCapture(unittest.TestCase):
         rounds=2,
         router_wait_sec=0.0,
         dnet_pace_sec=0.0,
-        global_wait_sec=0.0,
         monotonic_fn=lambda: (
             clock.__setitem__(0, clock[0] + 10.0) or clock[0]
         ),
@@ -545,6 +544,22 @@ class TestPcapCapture(unittest.TestCase):
     self.assertEqual(dnets, {2001})
     self.assertEqual(tail, b"")
 
+  def test_truncated_ipv4_udp_bvll_breaks_and_preserves_next_tail(self):
+    """Verifies verified truncated UDP/BVLL breaks instead of scanning inside."""
+    # Construct valid IPv4 (20B) + UDP (8B) header claiming BVLL len=40 (udp_len=48)
+    ipv4_hdr = bytearray(20)
+    ipv4_hdr[0] = 0x45
+    ipv4_hdr[9] = 17  # IPPROTO_UDP
+    ipv4_hdr[12:16] = bytes([192, 168, 1, 50])
+    udp_hdr = bytes([0xBA, 0xC0, 0xBA, 0xC0, 0x00, 48, 0x00, 0x00])
+    # Truncated BVLL header claiming len=40, with an embedded coincidental valid router frame
+    embedded_router = b"\x81\x0b\x00\x09\x01\x80\x01\x07\xd1"
+    truncated_bvll = b"\x81\x0b\x00\x28" + b"\x01\x00" + embedded_router
+    chunk = bytes(ipv4_hdr) + udp_hdr + truncated_bvll
+    dnets, _, tail = extract_bacnet_trace_observations(chunk)
+    self.assertEqual(dnets, set())
+    self.assertEqual(tail, chunk)
+
   def test_extract_observations_records_passive_snet(self):
     """Verifies decoded.snet is added to discovered_dnets."""
     # BVLL Original-Broadcast-NPDU (0x0b), NPDU v1, ctrl=0x08 (SNET present),
@@ -661,6 +676,51 @@ class TestPcapCapture(unittest.TestCase):
       )
       self.assertNotEqual(res_bad.returncode, 0)
       self.assertIn("Failed to decode base64 chunk", res_bad.stderr)
+
+      # Topic-less JSONL must isolate concurrent same-second traces by family
+      raw_other = b"\xd4\xc3\xb2\xa1" + b"\xff" * 20
+      b64_other = base64.b64encode(raw_other).decode("ascii")
+      sha_other = hashlib.sha256(raw_other).hexdigest()
+      mixed_path = os.path.join(tmpdir, "mixed_family.txt")
+      with open(mixed_path, "w", encoding="utf-8") as f:
+        f.write(
+            "\n".join([
+                json.dumps({
+                    "event_no": 1,
+                    "generation": "g1",
+                    "family": "ether",
+                    "data": b64_other,
+                }),
+                json.dumps({
+                    "event_no": 1,
+                    "generation": "g1",
+                    "family": "bacnet",
+                    "data": b64,
+                }),
+                json.dumps({
+                    "event_no": -2,
+                    "generation": "g1",
+                    "family": "ether",
+                    "sha256": sha_other,
+                }),
+                json.dumps({
+                    "event_no": -2,
+                    "generation": "g1",
+                    "family": "bacnet",
+                    "sha256": sha,
+                }),
+            ])
+            + "\n"
+        )
+      res_mixed = subprocess.run(
+          [sys.executable, REASSEMBLE_BIN, mixed_path, out_path],
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_mixed.returncode, 0, res_mixed.stderr)
+      with open(out_path, "rb") as f:
+        self.assertEqual(f.read(), raw)
 
 
 if __name__ == "__main__":

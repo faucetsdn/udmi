@@ -762,6 +762,143 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
     self.assertEqual(eofs[1].generation, "2026-07-08T14:05:00Z")
     self.assertEqual(f_state.generation, "2026-07-08T14:05:00Z")
 
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_periodic_trace_retry_after_failure_advances_generation(
+      self, mock_capture
+  ):
+    """Verifies periodic trace retry after level=500 failure uses a new generation."""
+    mock_capture.side_effect = [
+        RuntimeError("tcpdump transient error"),
+        [b"\xd4\xc3\xb2\xa1" + b"\x03" * 20],
+    ]
+    cfg = FamilyDiscoveryConfig(
+        generation="2026-07-08T14:00:00Z",
+        family="bacnet",
+        depth=Depth.trace,
+        scan_interval_sec=300,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+    )
+    self.manager._config = DiscoveryConfig(scans={"retry_trace": cfg})
+    if self.manager._discovery_state.scans is None:
+      self.manager._discovery_state.scans = {}
+    self.manager._discovery_state.scans["retry_trace"] = FamilyDiscoveryState(
+        generation="2026-07-08T14:00:00Z"
+    )
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      # Run 1 fails -> emits abort for 2026-07-08T14:00:00Z and leaves phase=stopped
+      self.manager._run_trace_capture_key(("scans", "retry_trace"), "bacnet", cfg)
+      self.assertEqual(
+          self.manager._discovery_state.scans["retry_trace"].status.level, 500
+      )
+      self.assertEqual(
+          self.manager._discovery_state.scans["retry_trace"].phase,
+          DiscoveryPhase.stopped,
+      )
+      # Run 2 retries -> must advance generation instead of reusing failed slot
+      self.manager._run_trace_capture_key(("scans", "retry_trace"), "bacnet", cfg)
+
+    terminals = [
+        c[0][1]
+        for c in self.mock_dispatcher.publish_upload.call_args_list
+        if c[0][0] == "uploads/discovery/retry_trace" and c[0][1].event_no < 0
+    ]
+    self.assertEqual(len(terminals), 2)
+    self.assertEqual(terminals[0].generation, "2026-07-08T14:00:00Z")
+    self.assertIsNotNone(terminals[0].status)
+    self.assertNotEqual(terminals[1].generation, terminals[0].generation)
+    self.assertIsNotNone(terminals[1].sha256)
+
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_periodic_trace_consecutive_intra_interval_failures_monotonic(
+      self, mock_capture
+  ):
+    """Verifies consecutive intra-interval failures never regress generation."""
+    mock_capture.side_effect = [
+        RuntimeError("fail 1"),
+        RuntimeError("fail 2"),
+        [b"\xd4\xc3\xb2\xa1" + b"\x04" * 20],
+    ]
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    t0_gen = (now_dt - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cfg = FamilyDiscoveryConfig(
+        generation=t0_gen,
+        family="bacnet",
+        depth=Depth.trace,
+        scan_interval_sec=300,
+        scan_duration_sec=2,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=100000),
+    )
+    self.manager._config = DiscoveryConfig(scans={"mono_trace": cfg})
+    if self.manager._discovery_state.scans is None:
+      self.manager._discovery_state.scans = {}
+    self.manager._discovery_state.scans["mono_trace"] = FamilyDiscoveryState(
+        generation=t0_gen
+    )
+    with (
+        patch("edge.spotter.src.manager.discovery.check_raw_socket_permission"),
+        patch(
+            "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+            return_value="192.168.1.10",
+        ),
+    ):
+      for _ in range(3):
+        self.manager._run_trace_capture_key(("scans", "mono_trace"), "bacnet", cfg)
+
+    terminals = [
+        c[0][1]
+        for c in self.mock_dispatcher.publish_upload.call_args_list
+        if c[0][0] == "uploads/discovery/mono_trace" and c[0][1].event_no < 0
+    ]
+    self.assertEqual(len(terminals), 3)
+    gens = [t.generation for t in terminals]
+    self.assertLess(gens[0], gens[1])
+    self.assertLess(gens[1], gens[2])
+    self.assertIsNotNone(terminals[2].sha256)
+
+  @patch(
+      "edge.spotter.src.manager.discovery.resolve_gateway_ip",
+      return_value="192.168.1.10",
+  )
+  @patch("edge.spotter.src.manager.discovery.capture_packets")
+  def test_eof_timeout_does_not_emit_conflicting_abort_and_backpressure_waits(
+      self, mock_capture, unused_mock_gw
+  ):
+    """Verifies EOF timeout does not emit a second abort and chunk 8 sets wait=True."""
+    # 8 full 32 KiB chunks -> chunk 8 triggers periodic backpressure wait=True
+    mock_capture.return_value = [b"\xd4\xc3\xb2\xa1" + b"\xab" * (8 * 32 * 1024 - 4)]
+
+    def _timeout_on_eof(_channel, msg, *_args, **_kwargs):
+      if msg.event_no < 0:
+        raise TimeoutError("EOF ack timeout")
+
+    self.mock_dispatcher.publish_upload.side_effect = _timeout_on_eof
+    fam_config = FamilyDiscoveryConfig(
+        generation="2026-07-08T15:30:00Z",
+        depth=Depth.trace,
+        trace=TraceDiscoveryConfig(interface="eth0", max_bytes=300000),
+        scan_duration_sec=2,
+    )
+    self.manager._discovery_state.families["ether"] = MagicMock()
+    self.manager._run_trace_capture("ether", fam_config)
+
+    calls = self.mock_dispatcher.publish_upload.call_args_list
+    # 8 data chunks + 1 EOF attempt (NO conflicting abort emitted after EOF timeout)
+    self.assertEqual(len(calls), 9)
+    self.assertFalse(calls[6].kwargs.get("wait", False))  # chunk 7
+    self.assertTrue(calls[7].kwargs.get("wait", False))   # chunk 8 backpressure
+    self.assertEqual(calls[8][0][1].event_no, -9)         # EOF
+    self.assertIsNotNone(calls[8][0][1].sha256)
+    self.assertEqual(
+        self.manager._discovery_state.families["ether"].status.level, 500
+    )
+
   def test_load_config_reads_mqtt_configs_dir_fallback(self):
     """Verifies load_config merges overlays from mqtt.configs_dir."""
     with tempfile.TemporaryDirectory() as tmpdir:

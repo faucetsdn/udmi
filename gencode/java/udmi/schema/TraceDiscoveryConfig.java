@@ -38,12 +38,12 @@ public class TraceDiscoveryConfig {
     @JsonPropertyDescription("Maximum byte volume cap for trace collection to prevent exhaustion")
     public Integer max_bytes;
     /**
-     * Exclude packets to or from the capture host IP address from the capture filter
+     * Exclude packets to or from the capture host IP address from the capture filter (defaults to false)
      * 
      */
     @JsonProperty("exclude_capture_host")
-    @JsonPropertyDescription("Exclude packets to or from the capture host IP address from the capture filter")
-    public Boolean exclude_capture_host = false;
+    @JsonPropertyDescription("Exclude packets to or from the capture host IP address from the capture filter (defaults to false)")
+    public Boolean exclude_capture_host;
 
     @Override
     public int hashCode() {

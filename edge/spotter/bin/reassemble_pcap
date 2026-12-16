@@ -154,6 +154,7 @@ def reassemble_pcap(
   terminal_gen = terminal.get("generation")
   terminal_topic_full = terminal.get("_topic_full")
   terminal_topic_scan = terminal.get("_topic_scan")
+  terminal_family = terminal.get("family")
 
   # Validate all terminal markers for the selected stream are identical
   # (allowing QoS 1 duplicates while rejecting conflicting EOF/abort markers).
@@ -161,6 +162,12 @@ def reassemble_pcap(
     if terminal_gen and other.get("generation") != terminal_gen:
       continue
     if terminal_topic_full and other.get("_topic_full") != terminal_topic_full:
+      continue
+    if (
+        not terminal_topic_full
+        and terminal_family
+        and other.get("family") != terminal_family
+    ):
       continue
     if (
         other_evt_no != terminal_evt_no
@@ -195,6 +202,12 @@ def reassemble_pcap(
     if terminal_gen and msg.get("generation") != terminal_gen:
       continue
     if terminal_topic_full and msg.get("_topic_full") != terminal_topic_full:
+      continue
+    if (
+        not terminal_topic_full
+        and terminal_family
+        and msg.get("family") != terminal_family
+    ):
       continue
     if msg.get("data"):
       if evt_no in deduped_events:

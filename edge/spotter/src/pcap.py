@@ -273,10 +273,15 @@ def extract_bacnet_trace_observations(
             and int.from_bytes(buf[pos - 4 : pos - 2], "big") == bvlc_len + 8
         )
         if pos + bvlc_len > buf_len:
+          if udp_len_matches:
+            if not next_tail:
+              keep_from = max(0, pos - 28)
+              next_tail = buf[keep_from:]
+            break
           is_plausible_raw_bvll = pos < 28 and (
               pos + 4 >= buf_len or buf[pos + 4] == 0x01 or bvlc_func == 0x04
           )
-          if (udp_len_matches or is_plausible_raw_bvll) and not next_tail:
+          if is_plausible_raw_bvll and not next_tail:
             keep_from = max(0, pos - 28)
             next_tail = buf[keep_from:]
           idx = pos + 1
@@ -332,13 +337,11 @@ def run_bacnet_trace_whois_rounds(  # pylint: disable=too-many-arguments,too-man
     rounds: int = 3,
     router_wait_sec: float = 2.0,
     dnet_pace_sec: float = 1.0,
-    global_wait_sec: float = 0.0,
     monotonic_fn: Callable[[], float] = time.monotonic,
     error_out: Optional[List[BaseException]] = None,
     routed_networks_lock: Optional[threading.Lock] = None,
 ) -> None:
   """Executes broadcast Who-Is rounds spaced at t = 0, T/3, 2T/3."""
-  del global_wait_sec
   if rounds <= 0:
     return
   if stop_event is None:
