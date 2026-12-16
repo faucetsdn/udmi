@@ -85,6 +85,7 @@ cleanup() {
     echo "Stopping docker-compose services and cleaning runtime state..."
     "$UDMI_ROOT/bin/stop_bridgehead" --clean || docker compose down -v
     rm -rf "$SITE_MODEL_PATH" 2>/dev/null || true
+    rm -f "${PINNED_CA:-}" 2>/dev/null || true
     
     # Restore .env if backup exists
     if [ -f .env.bak ]; then
@@ -114,20 +115,36 @@ clone_site_model "$SITE_MODEL_PATH"
 
 # Verify Docker preflight fails fast without retries or creating bridgehead/var
 DOCKER_PREFLIGHT_OUT=$(DOCKER_HOST="unix:///nonexistent/bridgehead_test_docker.sock" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) && { echo "ERROR: start_bridgehead should fail when Docker daemon is unreachable"; exit 1; } || true
-echo "$DOCKER_PREFLIGHT_OUT" | grep -q "Cannot connect to the Docker daemon" || { echo "ERROR: start_bridgehead missing Docker daemon preflight error"; echo "$DOCKER_PREFLIGHT_OUT"; exit 1; }
-! echo "$DOCKER_PREFLIGHT_OUT" | grep -q "retrying in 2s" || { echo "ERROR: start_bridgehead retried instead of failing fast on Docker preflight"; echo "$DOCKER_PREFLIGHT_OUT"; exit 1; }
-[ ! -d "$BRIDGEHEAD_DIR/var" ] || { echo "ERROR: start_bridgehead created bridgehead/var before Docker preflight"; exit 1; }
+echo "$DOCKER_PREFLIGHT_OUT" | grep "Cannot connect to the Docker daemon" >/dev/null || fail "start_bridgehead missing Docker daemon preflight error: $DOCKER_PREFLIGHT_OUT"
+! echo "$DOCKER_PREFLIGHT_OUT" | grep "retrying in 2s" >/dev/null || fail "start_bridgehead retried instead of failing fast on Docker preflight: $DOCKER_PREFLIGHT_OUT"
+[ ! -d "$BRIDGEHEAD_DIR/var" ] || fail "start_bridgehead created bridgehead/var before Docker preflight"
+
+# Verify missing required host tool (sponge / moreutils) fails fast before creating bridgehead/var
+(
+    tmp_bin=$(mktemp -d)
+    trap 'rm -rf "$tmp_bin"' EXIT
+    for cmd in bash sh id dirname realpath basename mkdir awk grep sed tr cat cp mv rm hostname docker jq openssl; do
+        cmd_path=$(command -v "$cmd" 2>/dev/null || true)
+        [ -n "$cmd_path" ] && ln -s "$cmd_path" "$tmp_bin/$cmd"
+    done
+    SPONGE_PREFLIGHT_OUT=$(PATH="$tmp_bin" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) \
+        && fail "start_bridgehead should fail fast when sponge (moreutils) is missing" || true
+    grep "moreutils" <<< "$SPONGE_PREFLIGHT_OUT" >/dev/null \
+        || fail "start_bridgehead missing moreutils install hint: $SPONGE_PREFLIGHT_OUT"
+    [ ! -d "$BRIDGEHEAD_DIR/var" ] \
+        || fail "start_bridgehead created bridgehead/var when sponge was missing"
+)
 
 # Verify incompatible/stale UDMIS_BASE_IMAGE fails fast before creating bridgehead/var
 docker import /dev/null bridgehead-test-stale-udmis:local >/dev/null
 STALE_IMG_OUT=$(UDMIS_BASE_IMAGE="bridgehead-test-stale-udmis:local" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) && { docker rmi -f bridgehead-test-stale-udmis:local >/dev/null 2>&1 || true; fail "start_bridgehead should reject incompatible UDMIS_BASE_IMAGE"; } || true
 docker rmi -f bridgehead-test-stale-udmis:local >/dev/null 2>&1 || true
-echo "$STALE_IMG_OUT" | grep -q "is incompatible with this Bridgehead checkout" || fail "missing incompatible UDMIS image preflight error: $STALE_IMG_OUT"
+echo "$STALE_IMG_OUT" | grep "is incompatible with this Bridgehead checkout" >/dev/null || fail "missing incompatible UDMIS image preflight error: $STALE_IMG_OUT"
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || fail "start_bridgehead created bridgehead/var on incompatible UDMIS_BASE_IMAGE"
 
 # Verify incomplete BYO TLS configuration fails fast before creating bridgehead/var
 BYO_PARTIAL_OUT=$(PROXY_HOSTNAME="lab.example.com" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) && fail "partial BYO TLS config should fail fast" || true
-echo "$BYO_PARTIAL_OUT" | grep -q "Incomplete BYO TLS configuration" || fail "missing incomplete BYO TLS error: $BYO_PARTIAL_OUT"
+echo "$BYO_PARTIAL_OUT" | grep "Incomplete BYO TLS configuration" >/dev/null || fail "missing incomplete BYO TLS error: $BYO_PARTIAL_OUT"
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || fail "start_bridgehead created bridgehead/var on invalid BYO TLS config"
 
 # Verify bin/mosquctl_device refuses to overwrite existing public key / cert files when *_private.pkcs8 is absent
@@ -164,6 +181,61 @@ assert_mosquctl_refuses_overwrite() {
     assert_mosquctl_refuses_overwrite "$tmp_site" DUT-CERT rsa_cert.pem
 )
 
+# Verify bin/setup_ca fails fast on invalid existing CA, rotates with --force-ca,
+# syncs stale pkcs8, tightens key perms, and handles compressed IPv6 SAN idempotently.
+(
+    tmp_ca_work=$(mktemp -d)
+    trap 'rm -rf "$tmp_ca_work"' EXIT
+    tmp_ca_site="$tmp_ca_work/site"
+    tmp_mosq_etc="$tmp_ca_work/mosquitto_etc"
+    mkdir -p "$tmp_ca_site/reflector" "$tmp_mosq_etc"
+
+    # 1. Corrupt existing ca.crt must fail fast without overwriting it.
+    printf '%s\n' "CORRUPT-CA-SENTINEL" > "$tmp_ca_site/reflector/ca.crt"
+    corrupt_sha=$(sha256sum "$tmp_ca_site/reflector/ca.crt" | awk '{print $1}')
+    if out=$(MOSQUITTO_ETC_DIR="$tmp_mosq_etc" "$UDMI_ROOT/bin/setup_ca" "$tmp_ca_site" mosquitto 2>&1); then
+        fail "bin/setup_ca should fail fast on invalid existing ca.crt"
+    fi
+    grep -- "--force-ca" <<< "$out" >/dev/null || fail "bin/setup_ca missing --force-ca hint: $out"
+    [ "$(sha256sum "$tmp_ca_site/reflector/ca.crt" | awk '{print $1}')" = "$corrupt_sha" ] \
+        || fail "bin/setup_ca overwrote invalid ca.crt without --force-ca"
+
+    # 2. Explicit --force-ca initializes valid CA + server cert with compressed IPv6 HOST_IP.
+    MOSQUITTO_ETC_DIR="$tmp_mosq_etc" HOST_IP="2001:db8::1" \
+        "$UDMI_ROOT/bin/setup_ca" --force-ca "$tmp_ca_site" mosquitto >/dev/null
+    ca_sha1=$(sha256sum "$tmp_ca_site/reflector/ca.crt" | awk '{print $1}')
+    srv_sha1=$(sha256sum "$tmp_ca_site/reflector/rsa_private.crt" | awk '{print $1}')
+    [ "$(stat -c '%a' "$tmp_mosq_etc/certs/rsa_private.pem")" = "640" ] \
+        || fail "expected 0640 mode on synced rsa_private.pem"
+    [ ! -e "$tmp_mosq_etc/certs/ca.srl" ] && [ ! -e "$tmp_mosq_etc/certs/rsa_private.csr" ] \
+        || fail "bin/setup_ca synced CSR/serial debris into CERT_DIR"
+
+    # 3. Re-running with same compressed IPv6 HOST_IP preserves both ca.crt and rsa_private.crt
+    #    and repairs a stale/corrupted rsa_private.pkcs8.
+    printf 'stale' > "$tmp_ca_site/reflector/rsa_private.pkcs8"
+    MOSQUITTO_ETC_DIR="$tmp_mosq_etc" HOST_IP="2001:db8::1" \
+        "$UDMI_ROOT/bin/setup_ca" "$tmp_ca_site" mosquitto >/dev/null
+    [ "$(sha256sum "$tmp_ca_site/reflector/ca.crt" | awk '{print $1}')" = "$ca_sha1" ] \
+        || fail "bin/setup_ca regenerated ca.crt on IPv6 re-run"
+    [ "$(sha256sum "$tmp_ca_site/reflector/rsa_private.crt" | awk '{print $1}')" = "$srv_sha1" ] \
+        || fail "bin/setup_ca unnecessarily re-signed rsa_private.crt for compressed IPv6 HOST_IP"
+    cmp -s "$tmp_ca_site/reflector/rsa_private.pkcs8" "$tmp_mosq_etc/certs/rsa_private.pkcs8" \
+        || fail "bin/setup_ca did not sync repaired rsa_private.pkcs8"
+    [ "$(wc -c < "$tmp_ca_site/reflector/rsa_private.pkcs8")" -gt 100 ] \
+        || fail "bin/setup_ca did not repair stale rsa_private.pkcs8"
+
+    # 4. Re-signing rsa_private.crt under a valid existing CA succeeds even when rsa_private.pkcs8 is absent.
+    rm -f "$tmp_ca_site/reflector/rsa_private.pkcs8" "$tmp_ca_site/reflector/rsa_private.crt"
+    MOSQUITTO_ETC_DIR="$tmp_mosq_etc" HOST_IP="2001:db8::2" \
+        "$UDMI_ROOT/bin/setup_ca" "$tmp_ca_site" mosquitto >/dev/null
+    [ "$(sha256sum "$tmp_ca_site/reflector/ca.crt" | awk '{print $1}')" = "$ca_sha1" ] \
+        || fail "bin/setup_ca regenerated ca.crt when re-signing without rsa_private.pkcs8"
+    openssl verify -CAfile "$tmp_ca_site/reflector/ca.crt" "$tmp_ca_site/reflector/rsa_private.crt" >/dev/null \
+        || fail "re-signed rsa_private.crt without initial pkcs8 failed CA verification"
+    cmp -s "$tmp_ca_site/reflector/rsa_private.pkcs8" "$tmp_mosq_etc/certs/rsa_private.pkcs8" \
+        || fail "bin/setup_ca did not recreate and sync missing rsa_private.pkcs8"
+)
+
 mkdir -p "$SITE_MODEL_PATH/out"
 chmod a+rwx "$SITE_MODEL_PATH/out" 2>/dev/null || true
 
@@ -172,7 +244,7 @@ echo "Launching bridgehead services with local workspace build..."
 
 # Verify single canonical host ingress: proxy exposes :8883 and mosquitto exposes no host port.
 [ -z "$(docker port mosquitto)" ] || { echo "ERROR: mosquitto should not expose host ports"; docker port mosquitto; exit 1; }
-docker port proxy 8883 | grep -q ":8883" || { echo "ERROR: proxy is not bound to host port 8883"; exit 1; }
+docker port proxy 8883 | grep ":8883" >/dev/null || fail "proxy is not bound to host port 8883"
 
 # Verify .env persists PROJECT_ID, CLOUD_REGION, and PROXY_PASS for standalone docker compose runs.
 grep -Eq '^PROJECT_ID=.+' "$BRIDGEHEAD_DIR/.env" || { echo "ERROR: PROJECT_ID missing from bridgehead/.env"; exit 1; }
@@ -325,25 +397,113 @@ sleep 8
 docker stop pubber 2>/dev/null || true
 docker logs --since "$RESET_TS" proxy 2>&1 | grep "devices/GAT-123: authentication rejected:.*not registered" >/dev/null || { echo "ERROR: expected proxy to reject unregistered GAT-123 after reset"; docker logs --since "$RESET_TS" proxy 2>&1 || true; failed=1; }
 
-# 10. Verify reflector/ca.crt and rsa_private.crt persist across Mosquitto restarts
-echo "Step 10: Verifying persistent CA across Mosquitto restart..."
+# 10. Verify persistent CA across warm restart, HOST_IP re-sign + proxy hot-reload, and cold reset
+echo "Step 10: Verifying persistent CA across restart, HOST_IP change, proxy hot-reload, and cold reset..."
+PINNED_CA=$(mktemp /tmp/udmi_test_pinned_ca.XXXXXX.crt)
+cp "$SITE_MODEL_PATH/reflector/ca.crt" "$PINNED_CA"
 CA_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')
 SRV_SHA_BEFORE=$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')
+
+# 10a. Warm Mosquitto restart preserves ca.crt & rsa_private.crt and maintains TLS + JWT auth
+UDMIS_LOG_LINES=$(docker exec udmis sh -c 'wc -l < /tmp/udmis.log')
+[ -n "$UDMIS_LOG_LINES" ] || fail "failed to read /tmp/udmis.log line count"
+SCRUMPTIOUS_CLIENT=$(docker exec udmis sh -c "sed -n 's/.*Set MQTT basic auth username as scrumptious for client //p' /tmp/udmis.log | tail -n 1")
+[ -n "$SCRUMPTIOUS_CLIENT" ] || fail "could not determine UDMIS scrumptious MQTT client ID"
+MOSQ_LOG_LINES=$(docker logs mosquitto 2>&1 | wc -l)
 MOSQ_STARTED_BEFORE=$(docker inspect -f '{{.State.StartedAt}}' mosquitto 2>/dev/null || true)
 docker restart mosquitto >/dev/null || fail "failed to restart mosquitto"
 MOSQ_READY_AFTER=false
 for _ in $(seq 1 30); do
     MOSQ_STARTED_AFTER=$(docker inspect -f '{{.State.StartedAt}}' mosquitto 2>/dev/null || true)
     if [ -n "$MOSQ_STARTED_AFTER" ] && [ "$MOSQ_STARTED_AFTER" != "$MOSQ_STARTED_BEFORE" ] && \
-       [ "$(docker inspect -f '{{.State.Health.Status}}' mosquitto 2>/dev/null || true)" = "healthy" ]; then
+       [ "$(docker inspect -f '{{.State.Health.Status}}' mosquitto 2>/dev/null || true)" = "healthy" ] && \
+       docker logs mosquitto 2>&1 | tail -n +"$((MOSQ_LOG_LINES + 1))" | grep "Bridgehead mosquitto initialization complete." >/dev/null; then
         MOSQ_READY_AFTER=true
         break
     fi
     sleep 1
 done
-[ "$MOSQ_READY_AFTER" = "true" ] || fail "mosquitto did not become healthy after restart"
-[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] || fail "reflector/ca.crt was regenerated on mosquitto restart"
-[ "$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')" = "$SRV_SHA_BEFORE" ] || fail "reflector/rsa_private.crt was regenerated on mosquitto restart"
+[ "$MOSQ_READY_AFTER" = "true" ] || fail "mosquitto did not become healthy and finish reflector setup after restart"
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] \
+    || fail "reflector/ca.crt was regenerated on mosquitto restart"
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')" = "$SRV_SHA_BEFORE" ] \
+    || fail "reflector/rsa_private.crt was regenerated on mosquitto restart"
+
+# Wait for UDMIS's internal mTLS clients (reflect, dynsec, and Zanzara admin) to reconnect using the preserved CA
+UDMIS_RECONNECTED=false
+for _ in $(seq 1 30); do
+    UDMIS_NEW_LOGS=$(docker exec udmis sh -c "tail -n +$((UDMIS_LOG_LINES + 1)) /tmp/udmis.log" 2>/dev/null || true)
+    if grep -F "Established mqtt connection as $SCRUMPTIOUS_CLIENT" <<< "$UDMIS_NEW_LOGS" >/dev/null && \
+       grep "Subscribed .* to topic /r/+/d/+/reflect" <<< "$UDMIS_NEW_LOGS" >/dev/null && \
+       grep -F "MQTT connect completed. Reconnect: true" <<< "$UDMIS_NEW_LOGS" >/dev/null; then
+        UDMIS_RECONNECTED=true
+        break
+    fi
+    sleep 1
+done
+[ "$UDMIS_RECONNECTED" = "true" ] || fail "UDMIS mTLS clients did not reconnect after mosquitto restart"
+
+openssl s_client -connect 127.0.0.1:8883 -CAfile "$PINNED_CA" -verify_return_error </dev/null >/dev/null 2>&1 \
+    || fail "TLS verification against proxy:8883 failed using Run-1 pinned ca.crt after restart"
+"$UDMI_ROOT/bridgehead/bin/setup_device" GAT-123 || fail "post-restart setup_device GAT-123 failed"
+POST_RESTART_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker rm -f pubber 2>/dev/null || true
+docker run -d --rm --name pubber --network udminet -v "$SITE_MODEL_PATH":/root/site_model "${PUBBER_IMAGE:-pubber:latest}" /bin/bash -c "tail -f /dev/null" >/dev/null
+docker exec -d pubber /bin/bash -c "bin/pubber site_model/ //jwt/${JWT_PROJECT}@proxy GAT-123 852652"
+sleep 8
+docker stop pubber 2>/dev/null || true
+docker logs --since "$POST_RESTART_TS" proxy 2>&1 | grep "devices/GAT-123: JWT authentication succeeded" >/dev/null \
+    || fail "expected GAT-123 JWT authentication to succeed after mosquitto restart"
+
+# 10b. HOST_IP change preserves ca.crt, re-signs only rsa_private.crt, and hot-reloads proxy without restart
+PROXY_STARTED_BEFORE=$(docker inspect -f '{{.State.StartedAt}}' proxy 2>/dev/null || true)
+MOSQ_STARTED_BEFORE=$(docker inspect -f '{{.State.StartedAt}}' mosquitto 2>/dev/null || true)
+awk 'index($0, "HOST_IP=") == 1 { print "HOST_IP=127.0.0.2"; next } { print }' "$BRIDGEHEAD_DIR/.env" | sponge "$BRIDGEHEAD_DIR/.env"
+(cd "$BRIDGEHEAD_DIR" && UDMIS_BASE_IMAGE=udmis:latest docker compose up -d --no-deps mosquitto)
+MOSQ_READY_HOST_IP=false
+for _ in $(seq 1 30); do
+    MOSQ_STARTED_AFTER=$(docker inspect -f '{{.State.StartedAt}}' mosquitto 2>/dev/null || true)
+    if [ -n "$MOSQ_STARTED_AFTER" ] && [ "$MOSQ_STARTED_AFTER" != "$MOSQ_STARTED_BEFORE" ] && \
+       [ "$(docker inspect -f '{{.State.Health.Status}}' mosquitto 2>/dev/null || true)" = "healthy" ]; then
+        MOSQ_READY_HOST_IP=true
+        break
+    fi
+    sleep 1
+done
+[ "$MOSQ_READY_HOST_IP" = "true" ] || fail "mosquitto did not become healthy after HOST_IP change"
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] \
+    || fail "reflector/ca.crt changed on HOST_IP update"
+SRV_SHA_HOST_IP=$(sha256sum "$SITE_MODEL_PATH/reflector/rsa_private.crt" | awk '{print $1}')
+[ "$SRV_SHA_HOST_IP" != "$SRV_SHA_BEFORE" ] \
+    || fail "reflector/rsa_private.crt was not re-signed after HOST_IP update"
+openssl verify -CAfile "$PINNED_CA" "$SITE_MODEL_PATH/reflector/rsa_private.crt" >/dev/null \
+    || fail "re-signed rsa_private.crt failed verification against Run-1 pinned ca.crt"
+openssl x509 -in "$SITE_MODEL_PATH/reflector/rsa_private.crt" -noout -ext subjectAltName \
+    | grep "IP Address:127.0.0.2" >/dev/null \
+    || fail "re-signed rsa_private.crt missing IP Address:127.0.0.2 SAN"
+
+EXPECTED_FP=$(openssl x509 -in "$SITE_MODEL_PATH/reflector/rsa_private.crt" -noout -fingerprint -sha256)
+PROXY_HOT_RELOADED=false
+for _ in $(seq 1 15); do
+    SERVED_FP=$(openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_ip 127.0.0.2 -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)
+    if [ "$SERVED_FP" = "$EXPECTED_FP" ]; then
+        PROXY_HOT_RELOADED=true
+        break
+    fi
+    sleep 1
+done
+[ "$PROXY_HOT_RELOADED" = "true" ] || fail "proxy:8883 did not hot-reload re-signed certificate for HOST_IP=127.0.0.2"
+[ "$(docker inspect -f '{{.State.StartedAt}}' proxy 2>/dev/null || true)" = "$PROXY_STARTED_BEFORE" ] \
+    || fail "proxy restarted instead of hot-reloading re-signed certificate"
+
+# 10c. Cold reset (stop_bridgehead --clean + start_bridgehead) preserves Run-1 ca.crt
+"$UDMI_ROOT/bin/stop_bridgehead" --clean
+UDMI_NO_BUILD=1 "$UDMI_ROOT/bin/start_bridgehead" --local "$SITE_MODEL_PATH"
+[ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] \
+    || fail "reflector/ca.crt changed across cold reset (stop_bridgehead --clean + start_bridgehead)"
+openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_ip 127.0.0.2 -verify_return_error </dev/null >/dev/null 2>&1 \
+    || fail "TLS verification against proxy:8883 failed after cold reset using Run-1 pinned ca.crt"
+rm -f "$PINNED_CA"
 
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"
