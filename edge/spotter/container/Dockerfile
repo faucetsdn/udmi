@@ -32,13 +32,12 @@ RUN apt-get update && \
 # Copy virtual environment
 COPY --from=build-spotter /venv /venv
 ENV PATH="/venv/bin:$PATH"
-ENV PYTHONPATH="/app/spotter:/app/clientlib/src"
+ENV PYTHONPATH="/app/spotter"
 
 # Create application and logging directories
 RUN mkdir -p /app/spotter /var/log/spotter /config
 
 # Copy application files
-COPY clientlib/python /app/clientlib
 COPY edge/spotter/src /app/spotter
 
 # Set capabilities for raw socket packet captures
