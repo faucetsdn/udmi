@@ -50,10 +50,11 @@ clone_site_model() {
     popd >/dev/null
 }
 
-# Backup existing .env if it exists
-if [ -f .env ]; then
+# Isolate and back up existing .env if it exists so tests never inherit developer settings
+# (such as BYO TLS PROXY_* variables or custom HOST_IP values).
+if [ -f "$BRIDGEHEAD_DIR/.env" ]; then
     echo "Backing up existing .env"
-    cp .env .env.bak
+    mv "$BRIDGEHEAD_DIR/.env" "$BRIDGEHEAD_DIR/.env.bak"
 fi
 
 # Function to clean up on exit
@@ -87,10 +88,12 @@ cleanup() {
     rm -rf "$SITE_MODEL_PATH" 2>/dev/null || true
     rm -f "${PINNED_CA:-}" 2>/dev/null || true
     
-    # Restore .env if backup exists
-    if [ -f .env.bak ]; then
+    # Restore .env if backup exists, otherwise remove test-generated .env
+    if [ -f "$BRIDGEHEAD_DIR/.env.bak" ]; then
         echo "Restoring .env"
-        mv .env.bak .env
+        mv "$BRIDGEHEAD_DIR/.env.bak" "$BRIDGEHEAD_DIR/.env"
+    else
+        rm -f "$BRIDGEHEAD_DIR/.env"
     fi
 }
 trap cleanup EXIT

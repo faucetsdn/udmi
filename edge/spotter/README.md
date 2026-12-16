@@ -14,7 +14,7 @@ Spotter runs as a single unified process using the UDMI Python Client Library (`
    - **`PassiveFamilyProvider`**: Listens for passive broadcast network traffic, decodes BACnet/IP `BVLL` (`Forwarded-NPDU` real controller IP/port behind BBMDs) and `NPDU` (`SNET`/`SADR` routed `MS/TP` frames and `I-Am-Router-To-Network` `DNET` lists) across `0xBAC0`–`0xBACF` with `passive_sec` holdoff, and extracts discovered device metadata.
 2. **`SpotterDiscoveryManager`**:
    - Manages scheduled and on-demand discovery sweeps across `config.discovery.families.<family>` and named scans (`config.discovery.scans.<name>`), reporting per-scan state in `state.discovery.scans.<name>`, tagging events with `scan`, and enforcing process-wide per-family exclusivity locking for `bacnet`.
-   - Streams live remote packet capture traces (`events/streams`) buffered in volatile memory with circuit-breaker protection (zero-disk streaming).
+   - Streams live remote packet capture traces (`uploads/discovery/<subSetKey>`) incrementally in `DiscoveryUploads` chunks with raw-socket BACnet `Who-Is` rounds and circuit-breaker protection.
 3. **`SpotterSystemManager`**:
    - Collects host metrics (CPU load, memory, OS distribution) and emits periodic telemetry (`events/system`).
    - Evaluates memory usage against safety thresholds (`check_safety_circuit_breaker`), throttling active discovery and packet captures to protect edge devices from kernel OOM termination.
@@ -46,7 +46,7 @@ graph TD
     end
 
     SYS -->|"state.system / events/system"| MB
-    DISC -->|"events/discovery & events/streams"| MB
+    DISC -->|"events/discovery & uploads/discovery/<subSetKey>"| MB
     LOC -->|"Scans & Probes"| DEV
 ```
 
@@ -75,20 +75,20 @@ Spotter normalizes legacy `discovery_node` depth strings (`"ping"` -> `"entries"
 
 ## Ephemeral PCAP & Streaming MQTT Pipeline
 
-Spotter processes diagnostic packet capture triggers sent declaratively over the UDMI discovery configuration channel (`config.discovery.families` with `depth: "trace"`):
+Spotter processes diagnostic packet capture triggers sent declaratively over the UDMI discovery configuration channel (`config.discovery.families` or `config.discovery.scans` with `depth: "trace"`):
 
-1. **Capture Worker ([pcap.py](src/pcap.py))**: Spawns `tcpdump` with configurable interface filters, enforcing strict execution bounds (maximum duration and byte quotas).
-2. **Streaming MQTT Egress Transport**:
-   - **Zero-Disk Streaming**: Packets are buffered dynamically in volatile memory (RAM) and sequentially published as reliable base64 chunks (`StreamsEvents`) over the universal streaming MQTT event topic (`events/streams`).
+1. **Capture Worker ([pcap.py](src/pcap.py))**: Spawns `tcpdump` on an explicit host network interface (rejecting `"any"`), enforcing `scan_duration_sec` and `trace.max_bytes` quotas. For `bacnet` traces, Spotter releases cached BACnet providers, verifies raw-socket capability, and runs spaced raw-socket `Who-Is-Router-To-Network` + local/DNET/global `Who-Is` probes.
+2. **Streaming MQTT Egress Transport (`uploads/discovery/<subSetKey>`)**:
+   - **Zero-Disk Streaming**: Streams uncompressed RFC 4648 base64 `DiscoveryUploads` chunks (`event_no` `1..N`, terminal `-(N+1)` with `sha256` or abort `status`) incrementally over `uploads/discovery/<subSetKey>` (`QoS 1`, `retain=false`).
    - **Zero Secret Distribution**: Leverages the existing mTLS hardware key/certificate connection directly, avoiding external network credentials or outbound HTTP rules at the edge.
 3. **Ad-hoc PCAP Reassembly ([bin/reassemble_pcap](bin/reassemble_pcap))**:
-   Reassembles chunked `events/streams` messages (from JSON, JSONL, or `mosquitto_sub`) back into a valid `.pcap` binary capture file:
+   Reassembles chunked `uploads/discovery/<subSetKey>` messages (from JSON, JSONL, or `mosquitto_sub`) back into a SHA-256-verified `.pcap` binary capture file:
    ```bash
-   # Reassemble stream events file into a pcap file:
-   ./edge/spotter/bin/reassemble_pcap stream_events.json capture.pcap
+   # Reassemble uploads/discovery events file into a pcap file:
+   ./edge/spotter/bin/reassemble_pcap upload_events.json capture.pcap
 
    # Or stream directly from mosquitto subscriber:
-   mosquitto_sub -h $BROKER -t '/r/+/d/+/events/streams' | ./edge/spotter/bin/reassemble_pcap - live.pcap
+   mosquitto_sub -v -h $BROKER -t '/r/+/d/+/uploads/discovery/+' | ./edge/spotter/bin/reassemble_pcap - live.pcap
    ```
 
 ---
@@ -99,7 +99,7 @@ Spotter processes diagnostic packet capture triggers sent declaratively over the
 | :--- | :--- |
 | **[bin/spotter](../../bin/spotter)** | Unified CLI orchestrator for starting (local/container) and stopping instances |
 | **[bin/run_spotter_tests](bin/run_spotter_tests)** | Unified verification test runner for unit and integration suites |
-| **[bin/reassemble_pcap](bin/reassemble_pcap)** | Ad-hoc CLI utility to reassemble `events/streams` chunks into `.pcap` files |
+| **[bin/reassemble_pcap](bin/reassemble_pcap)** | Ad-hoc CLI utility to reassemble `uploads/discovery/<subSetKey>` chunks into SHA-256-verified `.pcap` files |
 | **[bin/compare_field_parity](bin/compare_field_parity)** | Automated CLI tool to verify functional parity between legacy node and Spotter |
 | **[src/agent.py](src/agent.py)** | Main Spotter agent entry point, manager wiring, and command dispatcher |
 | **[src/providers/](src/providers/)** | Modular protocol discovery providers (BACnet, Ether, Passive) |
@@ -191,7 +191,7 @@ sudo ./edge/spotter/bin/compare_field_parity --config /etc/udmi_discovery/config
 
 The following capabilities are tracked as future milestones:
 
-1. **UDMIS Native PCAP Ingestion Pipeline**: Native service-side ingestion and reassembly in UDMIS to automatically collect and persist `events/streams` PCAP chunks directly into Cloud Storage (GCS) or BigQuery blob storage.
+1. **Cloud-Side PCAP Ingestion Pipeline**: Cloud-side routing for `uploads/discovery/<subSetKey>` and stateless multi-pod GCS chunk reassembly and SHA-256 verification.
 2. **Ephemeral Secret Delivery**: Architectural mechanism for delivering transient, authenticated operational credentials (e.g., vendor device credentials, BACnet network encryption keys, or REST API bearer tokens) strictly in volatile RAM without disk persistence. A dedicated architectural discussion will finalize the delivery transport (such as non-persisted command channels e.g. `commands/secret` vs encrypted `config.blobset`), memory scrubbing lifecycles, and cryptographic envelope validation before implementation.
 3. **Key Rotation & Lifecycle**: End-to-end device private/public key rotation with automated cloud IoT registry coordination, backup verification, and zero-downtime reconnection.
 4. **Expanded Host Observability Metrics**: Network adapter error/drop counters, hardware temperature, storage/inode thresholds, and edge-to-cloud roundtrip latency.

@@ -36,8 +36,16 @@ class AbstractMessagingClient(ABC):
         """
 
     @abstractmethod
-    def publish(self, channel: str, payload: str,
-        device_id: Optional[str] = None, wait: bool = False) -> None:
+    def publish(  # pylint: disable=too-many-arguments
+        self,
+        channel: str,
+        payload: str,
+        device_id: Optional[str] = None,
+        wait: bool = False,
+        *,
+        raise_on_error: bool = False,
+        timeout: Optional[float] = None,
+    ) -> None:
         """
         Publishes a raw string payload to a generic channel.
 
@@ -47,6 +55,10 @@ class AbstractMessagingClient(ABC):
             device_id: (Optional) The device ID to publish on behalf of.
                        If None, uses the primary device ID.
             wait: (Optional) If True, blocks until the message is published.
+            raise_on_error: (Optional) If True, raises RuntimeError when the
+                transport returns a non-success error code.
+            timeout: (Optional) Maximum seconds to wait for publish
+                acknowledgement when ``wait=True``.
         """
 
     @abstractmethod
