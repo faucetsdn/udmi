@@ -1188,21 +1188,14 @@ class SpotterDiscoveryManager(DiscoveryManager):
         raw_interface = trace_cfg.get("interface")
         filter_str = trace_cfg.get("filter") or ""
         raw_max_bytes = trace_cfg.get("max_bytes")
-        exclude_capture_host = bool(
-            trace_cfg.get("exclude_capture_host", False)
-        )
       elif trace_cfg:
         raw_interface = getattr(trace_cfg, "interface", None)
         filter_str = getattr(trace_cfg, "filter", None) or ""
         raw_max_bytes = getattr(trace_cfg, "max_bytes", None)
-        exclude_capture_host = bool(
-            getattr(trace_cfg, "exclude_capture_host", False)
-        )
       else:
         raw_interface = None
         filter_str = ""
         raw_max_bytes = None
-        exclude_capture_host = False
 
       interface = validate_trace_interface(raw_interface)
 
@@ -1255,16 +1248,10 @@ class SpotterDiscoveryManager(DiscoveryManager):
             bacnet_prov.close()
         check_raw_socket_permission()
 
-      gateway_ip = resolve_gateway_ip(
-          interface, require_interface_ip=exclude_capture_host
-      )
+      gateway_ip = resolve_gateway_ip(interface)
       if not filter_str and family == "bacnet":
         filter_str = "udp port 47808"
-      effective_filter = build_trace_bpf_filter(
-          filter_str,
-          exclude_capture_host=exclude_capture_host,
-          gateway_ip=gateway_ip,
-      )
+      effective_filter = build_trace_bpf_filter(filter_str)
 
       with self._state_lock:
         if not self._is_active_owner(scan_key, run_token):

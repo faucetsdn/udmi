@@ -202,26 +202,17 @@ class TestPcapCapture(unittest.TestCase):
     mock_popen.assert_not_called()
 
   def test_validate_trace_interface_and_bpf_filter(self):
-    """Verifies trace interface validation and exclude_capture_host BPF."""
+    """Verifies trace interface validation and BPF filter normalization."""
     self.assertEqual(validate_trace_interface(" eth0 "), "eth0")
     for bad_iface in (None, "", "  ", "any", "ANY"):
       with self.assertRaises(ValueError):
         validate_trace_interface(bad_iface)
 
     self.assertEqual(
-        build_trace_bpf_filter("udp port 47808", exclude_capture_host=False),
+        build_trace_bpf_filter("  udp port 47808  "),
         "udp port 47808",
     )
-    self.assertEqual(
-        build_trace_bpf_filter(
-            "udp port 47808",
-            exclude_capture_host=True,
-            gateway_ip="10.0.1.5",
-        ),
-        "(udp port 47808) and not host 10.0.1.5",
-    )
-    with self.assertRaises(ValueError):
-      build_trace_bpf_filter("udp port 47808", exclude_capture_host=True)
+    self.assertEqual(build_trace_bpf_filter(""), "")
 
   def test_bvll_builders_and_observation_tail_carryover(self):
     """Verifies BVLL Who-Is frames and I-Am extraction across chunks."""
@@ -455,14 +446,9 @@ class TestPcapCapture(unittest.TestCase):
       self.assertEqual(wild_res["scan"], "bacnet")
       self.assertEqual(wild_res["sha256"], digest)
 
-  def test_resolve_gateway_ip_requires_interface_ip_when_requested(self):
-    """Verifies require_interface_ip raises ValueError instead of fallback."""
-    with self.assertRaises(ValueError):
-      resolve_gateway_ip("noiface0", require_interface_ip=True)
-
   def test_resolve_gateway_ip_returns_zero_on_explicit_iface_miss(self):
     """Verifies explicit interface SIOCGIFADDR failure returns 0.0.0.0."""
-    ip = resolve_gateway_ip("noiface0", require_interface_ip=False)
+    ip = resolve_gateway_ip("noiface0")
     self.assertEqual(ip, "0.0.0.0")
     self.assertEqual(_compute_udp_checksum(ip, "255.255.255.255", b"\x00" * 8), 0)
 

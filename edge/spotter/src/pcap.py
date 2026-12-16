@@ -58,34 +58,14 @@ def validate_trace_interface(interface: Optional[str]) -> str:
   return iface
 
 
-def build_trace_bpf_filter(
-    base_filter: str,
-    exclude_capture_host: bool = False,
-    gateway_ip: Optional[str] = None,
-) -> str:
-  """Builds the effective tcpdump BPF filter for trace captures."""
+def build_trace_bpf_filter(base_filter: str) -> str:
+  """Validates and normalizes the tcpdump BPF filter for trace captures."""
   base = (base_filter or "").strip()
   if base.startswith("-"):
     raise ValueError(
         f"Invalid trace BPF filter {base!r}: must not start with '-'"
     )
-  if not exclude_capture_host:
-    return base
-  if not gateway_ip:
-    raise ValueError(
-        "exclude_capture_host requires a resolved capture host IPv4 address"
-    )
-  try:
-    socket.inet_aton(gateway_ip)
-  except OSError as err:
-    raise ValueError(
-        "Invalid capture host IPv4 address for exclude_capture_host:"
-        f" {gateway_ip!r}"
-    ) from err
-  exclude_clause = f"not host {gateway_ip}"
-  if base:
-    return f"({base}) and {exclude_clause}"
-  return exclude_clause
+  return base
 
 
 def build_whois_router_to_network_bvll(unicast: bool = False) -> bytes:
@@ -144,10 +124,7 @@ def _compute_udp_checksum(
   return 0xFFFF if checksum == 0 else checksum
 
 
-def resolve_gateway_ip(
-    interface: Optional[str] = None,
-    require_interface_ip: bool = False,
-) -> str:
+def resolve_gateway_ip(interface: Optional[str] = None) -> str:
   """Resolves the local IPv4 address for the target capture interface."""
   if interface:
     iface = validate_trace_interface(interface)
@@ -158,21 +135,9 @@ def resolve_gateway_ip(
         ip = socket.inet_ntoa(res[20:24])
         if ip and ip != "0.0.0.0":
           return ip
-    except OSError as err:
-      if require_interface_ip:
-        raise ValueError(
-            f"Interface '{iface}' has no IPv4 address for capture host"
-            " exclusion"
-        ) from err
-    if require_interface_ip:
-      raise ValueError(
-          f"Interface '{iface}' has no IPv4 address for capture host exclusion"
-      )
+    except OSError:
+      pass
     return "0.0.0.0"
-  elif require_interface_ip:
-    raise ValueError(
-        "Explicit capture interface is required for capture host exclusion"
-    )
   try:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
       s.connect(("10.255.255.255", 1))

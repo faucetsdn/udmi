@@ -77,7 +77,7 @@ Spotter normalizes legacy `discovery_node` depth strings (`"ping"` -> `"entries"
 
 Spotter processes diagnostic packet capture triggers sent declaratively over the UDMI discovery configuration channel (`config.discovery.families` or `config.discovery.scans` with `depth: "trace"`):
 
-1. **Capture Worker ([pcap.py](src/pcap.py))**: Spawns `tcpdump` on an explicit host network interface (rejecting `"any"`), enforcing `scan_duration_sec` and `trace.max_bytes` quotas and optional `trace.exclude_capture_host` BPF filtering. For `bacnet` traces, Spotter releases cached BACnet providers, verifies raw-socket capability, and runs spaced raw-socket `Who-Is-Router-To-Network` + local/DNET/global `Who-Is` probes.
+1. **Capture Worker ([pcap.py](src/pcap.py))**: Spawns `tcpdump` on an explicit host network interface (rejecting `"any"`), enforcing `scan_duration_sec` and `trace.max_bytes` quotas. For `bacnet` traces, Spotter releases cached BACnet providers, verifies raw-socket capability, and runs spaced raw-socket `Who-Is-Router-To-Network` + local/DNET/global `Who-Is` probes.
 2. **Streaming MQTT Egress Transport (`uploads/discovery/<subSetKey>`)**:
    - **Zero-Disk Streaming**: Streams uncompressed RFC 4648 base64 `DiscoveryUploads` chunks (`event_no` `1..N`, terminal `-(N+1)` with `sha256` or abort `status`) incrementally over `uploads/discovery/<subSetKey>` (`QoS 1`, `retain=false`).
    - **Zero Secret Distribution**: Leverages the existing mTLS hardware key/certificate connection directly, avoiding external network credentials or outbound HTTP rules at the edge.
