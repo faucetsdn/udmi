@@ -28,7 +28,7 @@ class Setup(DataModel):
 @dataclass
 class UdmiConfig(DataModel):
     """
-    Config for a UDMI reflector client
+    Config for a UDMI reflector or UUFI client
     """
 
     timestamp: Optional[str] = None

@@ -216,6 +216,18 @@ public class DynamicIotAccessProvider extends IotAccessBase {
   }
 
   @Override
+  public ConfigUpdateResult modifyConfigWithVersion(Envelope envelope,
+      @org.jetbrains.annotations.Nullable Long expectedVersion,
+      Function<Entry<Long, String>, String> munger) {
+    return getProviderFor(envelope).modifyConfigWithVersion(envelope, expectedVersion, munger);
+  }
+
+  @Override
+  public boolean supportsStickyConfig(Envelope envelope) {
+    return getProviderFor(envelope).supportsStickyConfig(envelope);
+  }
+
+  @Override
   public void sendCommandBase(Envelope envelope, SubFolder folder,
       String message) {
     getProviderFor(envelope).sendCommandBase(envelope, folder, message);
@@ -293,7 +305,7 @@ public class DynamicIotAccessProvider extends IotAccessBase {
   }
 
   @Override
-  public String updateConfig(Envelope envelope, String config, Long version) {
+  public ConfigUpdateResult updateConfig(Envelope envelope, String config, Long version) {
     throw new RuntimeException("Shouldn't be called for dynamic provider");
   }
 

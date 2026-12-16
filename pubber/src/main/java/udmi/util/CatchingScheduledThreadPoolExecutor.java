@@ -2,6 +2,7 @@ package udmi.util;
 
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -30,11 +31,15 @@ public class CatchingScheduledThreadPoolExecutor extends ScheduledThreadPoolExec
     if (exception == null && r instanceof Future<?>) {
       try {
         Future<?> future = (Future<?>) r;
-        if (future.isDone()) {
+        if (future.isDone() && !future.isCancelled()) {
           future.get();
         }
+      } catch (CancellationException ignored) {
+        // Expected when scheduled tasks are cancelled (e.g. during periodic reconnects).
       } catch (ExecutionException ee) {
         exception = ee.getCause();
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
       } catch (Exception e) {
         exception = e;
       }

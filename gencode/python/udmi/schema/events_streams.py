@@ -12,7 +12,7 @@ from ._base import DataModel
 @dataclass
 class StreamsEvents(DataModel):
     """
-    Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).
+    Deprecated: superseded by `uploads_discovery.json` ([Uploads and Downloads Specification](../docs/specs/uploads_downloads.md)) for chunked binary transport over MQTT. Sequential data stream chunks for reliable transport over MQTT (e.g. PCAP traces, firmware blobs, reliable alarms, logs playback).
     """
 
     timestamp: Optional[str] = None
