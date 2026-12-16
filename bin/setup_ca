@@ -45,8 +45,8 @@ canonicalize_ip() {
     ip="${ip%%\%*}"
     if [[ "$ip" =~ ^(.*):([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
         local prefix="${BASH_REMATCH[1]}"
-        local hi=$(( (BASH_REMATCH[2] << 8) | BASH_REMATCH[3] ))
-        local lo=$(( (BASH_REMATCH[4] << 8) | BASH_REMATCH[5] ))
+        local hi=$(( (10#${BASH_REMATCH[2]} << 8) | 10#${BASH_REMATCH[3]} ))
+        local lo=$(( (10#${BASH_REMATCH[4]} << 8) | 10#${BASH_REMATCH[5]} ))
         ip=$(printf '%s:%X:%X' "$prefix" "$hi" "$lo")
     fi
     local left_part="$ip" right_part=""
@@ -206,6 +206,7 @@ mkdir -p "$reflector_dir"
 if [[ "$force_ca" != "true" && -e "$reflector_dir/ca.crt" ]]; then
     validate_existing_ca
     echo "Preserving existing persistent CA in $reflector_dir/ca.crt"
+    ensure_pkcs8_in_sync
     if ! is_valid_server_cert; then
         echo "Re-signing $reflector_dir/rsa_private.crt against existing CA for current SANs..."
         "$UDMI_ROOT/bin/keygen" "CERT/$target" "$reflector_dir"
@@ -216,14 +217,13 @@ else
     else
         echo "Initializing reflector CA and server certificates in $reflector_dir..."
     fi
-    if [[ ! -f "$reflector_dir/rsa_private.pem" ]]; then
+    if [[ ! -s "$reflector_dir/rsa_private.pem" ]]; then
         "$UDMI_ROOT/bin/keygen" RS256 "$reflector_dir"
     fi
     "$UDMI_ROOT/bin/keygen" "CA/$target" "$reflector_dir"
     "$UDMI_ROOT/bin/keygen" "CERT/$target" "$reflector_dir"
 fi
 
-ensure_pkcs8_in_sync
 restore_reflector_owner "$reflector_owner"
 
 echo "Syncing server certs from $site_model to $CERT_DIR..."

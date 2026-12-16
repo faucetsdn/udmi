@@ -29,7 +29,7 @@ echo "Starting initializing site $site_model"
 bin/mosquctl_site --reflector-only "$site_model"
 device_clients=$($MOSQUITTO_CTRL listClients 2>/dev/null | grep -E '^/r/[^/]+/d/' | grep -v '^/r/UDMI-REFLECT/' || true)
 for client in $device_clients; do
-    if $MOSQUITTO_CTRL getClient "$client" 2>/dev/null | grep -Eq 'Roles:.*[[:space:]]service([[:space:],]|$)|^[[:space:]]+service([[:space:],]|$)'; then
+    if $MOSQUITTO_CTRL getClient "$client" 2>/dev/null | grep -E 'Roles:.*[[:space:]]service([[:space:],]|$)|^[[:space:]]+service([[:space:],]|$)' >/dev/null; then
         $MOSQUITTO_CTRL removeClientRole "$client" service 2>/dev/null || true
     fi
 done

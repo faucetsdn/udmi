@@ -218,6 +218,17 @@ assert_mosquctl_refuses_overwrite() {
         || fail "bin/setup_ca did not sync repaired rsa_private.pkcs8"
     [ "$(wc -c < "$tmp_ca_site/reflector/rsa_private.pkcs8")" -gt 100 ] \
         || fail "bin/setup_ca did not repair stale rsa_private.pkcs8"
+
+    # 4. Re-signing rsa_private.crt under a valid existing CA succeeds even when rsa_private.pkcs8 is absent.
+    rm -f "$tmp_ca_site/reflector/rsa_private.pkcs8" "$tmp_ca_site/reflector/rsa_private.crt"
+    MOSQUITTO_ETC_DIR="$tmp_mosq_etc" HOST_IP="2001:db8::2" \
+        "$UDMI_ROOT/bin/setup_ca" "$tmp_ca_site" mosquitto >/dev/null
+    [ "$(sha256sum "$tmp_ca_site/reflector/ca.crt" | awk '{print $1}')" = "$ca_sha1" ] \
+        || fail "bin/setup_ca regenerated ca.crt when re-signing without rsa_private.pkcs8"
+    openssl verify -CAfile "$tmp_ca_site/reflector/ca.crt" "$tmp_ca_site/reflector/rsa_private.crt" >/dev/null \
+        || fail "re-signed rsa_private.crt without initial pkcs8 failed CA verification"
+    cmp -s "$tmp_ca_site/reflector/rsa_private.pkcs8" "$tmp_mosq_etc/certs/rsa_private.pkcs8" \
+        || fail "bin/setup_ca did not recreate and sync missing rsa_private.pkcs8"
 )
 
 mkdir -p "$SITE_MODEL_PATH/out"
@@ -469,7 +480,7 @@ openssl x509 -in "$SITE_MODEL_PATH/reflector/rsa_private.crt" -noout -ext subjec
 EXPECTED_FP=$(openssl x509 -in "$SITE_MODEL_PATH/reflector/rsa_private.crt" -noout -fingerprint -sha256)
 PROXY_HOT_RELOADED=false
 for _ in $(seq 1 15); do
-    SERVED_FP=$(openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)
+    SERVED_FP=$(openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_ip 127.0.0.2 -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)
     if [ "$SERVED_FP" = "$EXPECTED_FP" ]; then
         PROXY_HOT_RELOADED=true
         break
@@ -485,7 +496,7 @@ done
 UDMI_NO_BUILD=1 "$UDMI_ROOT/bin/start_bridgehead" --local "$SITE_MODEL_PATH"
 [ "$(sha256sum "$SITE_MODEL_PATH/reflector/ca.crt" | awk '{print $1}')" = "$CA_SHA_BEFORE" ] \
     || fail "reflector/ca.crt changed across cold reset (stop_bridgehead --clean + start_bridgehead)"
-openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_return_error </dev/null >/dev/null 2>&1 \
+openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_ip 127.0.0.2 -verify_return_error </dev/null >/dev/null 2>&1 \
     || fail "TLS verification against proxy:8883 failed after cold reset using Run-1 pinned ca.crt"
 rm -f "$PINNED_CA"
 

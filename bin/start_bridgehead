@@ -191,7 +191,7 @@ upsert_env_var() {
 
 if [[ ! -f .env ]]; then
     echo "Generating .env file..."
-    RESOLVED_HOST_IP="${HOST_IP:-$(hostname -I | awk '{print $1}')}"
+    RESOLVED_HOST_IP="${HOST_IP:-$(hostname -I 2>/dev/null | awk '{print $1}' || true)}"
     RESOLVED_PROJECT_ID="${PROJECT_ID:-${SITE_PROJECT_ID:-bridgehead}}"
     cat <<EOF > .env
 HOST_IP=${RESOLVED_HOST_IP:-127.0.0.1}
