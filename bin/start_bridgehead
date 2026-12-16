@@ -115,6 +115,15 @@ if ! docker compose version >/dev/null 2>&1; then
     fail "Docker Compose plugin ('docker compose') is not available. Install the Docker Compose plugin."
 fi
 
+for req_cmd in jq openssl sponge; do
+    if ! command -v "$req_cmd" >/dev/null 2>&1; then
+        if [[ "$req_cmd" == "sponge" ]]; then
+            fail "Required host tool 'sponge' (from package 'moreutils') is not installed or not in PATH. Install it (e.g., 'sudo apt-get install -y moreutils' on Debian/Ubuntu or 'brew install moreutils' on macOS) or run 'sudo bin/setup_base'."
+        fi
+        fail "Required host tool '$req_cmd' is not installed or not in PATH. Install '$req_cmd' (e.g., 'sudo apt-get install -y jq openssl moreutils' on Debian/Ubuntu) or run 'sudo bin/setup_base'."
+    fi
+done
+
 SITE_CONFIG="$SITE_MODEL_PATH/cloud_iot_config.json"
 [[ -f "$SITE_CONFIG" ]] || fail "Site config '$SITE_CONFIG' not found."
 CLOUD_REGION=$(jq -r '.cloud_region // empty' "$SITE_CONFIG")
@@ -147,14 +156,14 @@ else
     fi
 
     # Fail fast before creating bridgehead/var if the selected or cached UDMIS image predates
-    # MqttJwtProxy or bin/mosquctl_site --reflector-only.
+    # MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca.
     if ! docker run --rm --entrypoint sh "$ACTIVE_UDMIS_IMAGE" -c \
-        'test -f /root/udmi/bin/mosquctl_site && grep -q -- "--reflector-only" /root/udmi/bin/mosquctl_site && test -f /root/build/libs/udmis-1.0-SNAPSHOT-all.jar && (unzip -l /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null || jar tf /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null) | grep -q "com/google/bos/udmi/service/proxy/MqttJwtProxy.class"' \
+        'test -f /root/udmi/bin/mosquctl_site && grep -q -- "--reflector-only" /root/udmi/bin/mosquctl_site && test -f /root/udmi/bin/setup_ca && grep -q -- "--force-ca" /root/udmi/bin/setup_ca && test -f /root/build/libs/udmis-1.0-SNAPSHOT-all.jar && (unzip -l /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null || jar tf /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null) | grep -q "com/google/bos/udmi/service/proxy/MqttJwtProxy.class"' \
         >/dev/null 2>&1; then
         if [[ -n "$UDMI_VERSION" ]]; then
-            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' (from --version $UDMI_VERSION) is incompatible with this Bridgehead checkout (missing MqttJwtProxy or bin/mosquctl_site --reflector-only). Use a newer release tag or run with '--local'."
+            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' (from --version $UDMI_VERSION) is incompatible with this Bridgehead checkout (missing MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca). Use a newer release tag or run with '--local'."
         else
-            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' is incompatible with this Bridgehead checkout (missing MqttJwtProxy or bin/mosquctl_site --reflector-only). Run 'docker pull $ACTIVE_UDMIS_IMAGE' to refresh your local cache, or start with '--local'."
+            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' is incompatible with this Bridgehead checkout (missing MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca). Run 'docker pull $ACTIVE_UDMIS_IMAGE' to refresh your local cache, or start with '--local'."
         fi
     fi
 fi
@@ -167,20 +176,9 @@ echo "=== Setting up Bridgehead prerequisites ==="
 echo "Creating var directories..."
 mkdir -p var/mosquitto/data var/mosquitto/log var/mosquitto/certs var/etcd var/tmp var/sshKeys var/influxdb-storage
 
-# 2. Ensure reflector certificate exists if site model is available
-if [[ -d "$SITE_MODEL_PATH/reflector" ]]; then
-    if [[ ! -f "$SITE_MODEL_PATH/reflector/rsa_private.crt" && -f "$SITE_MODEL_PATH/reflector/rsa_private.pem" ]]; then
-        echo "Generating X.509 certificate for reflector client..."
-        openssl req -x509 -new -nodes -key "$SITE_MODEL_PATH/reflector/rsa_private.pem" -sha256 -days 3650 -out "$SITE_MODEL_PATH/reflector/rsa_private.crt" -subj "/CN=UDMI-reflector" || true
-    fi
-    if [[ ! -f "$SITE_MODEL_PATH/reflector/ca.crt" && -f "$SITE_MODEL_PATH/reflector/rsa_private.crt" ]]; then
-        cp "$SITE_MODEL_PATH/reflector/rsa_private.crt" "$SITE_MODEL_PATH/reflector/ca.crt"
-    fi
-fi
-
 mkdir -p "$SITE_MODEL_PATH/out"
 
-# 3. Setup .env if missing (and persist required proxy settings for direct docker compose runs)
+# 2. Setup .env if missing (and persist required proxy settings for direct docker compose runs)
 upsert_env_var() {
     local key="$1"
     local val="$2"
@@ -193,10 +191,10 @@ upsert_env_var() {
 
 if [[ ! -f .env ]]; then
     echo "Generating .env file..."
-    HOST_IP=$(hostname -I | awk '{print $1}')
+    RESOLVED_HOST_IP="${HOST_IP:-$(hostname -I 2>/dev/null | awk '{print $1}' || true)}"
     RESOLVED_PROJECT_ID="${PROJECT_ID:-${SITE_PROJECT_ID:-bridgehead}}"
     cat <<EOF > .env
-HOST_IP=${HOST_IP:-127.0.0.1}
+HOST_IP=${RESOLVED_HOST_IP:-127.0.0.1}
 SITE_MODEL_PATH=${SITE_MODEL_PATH}
 PROJECT_ID=${RESOLVED_PROJECT_ID}
 CLOUD_REGION=${CLOUD_REGION}
@@ -225,8 +223,11 @@ export PROJECT_ID
 upsert_env_var SITE_MODEL_PATH "$SITE_MODEL_PATH"
 upsert_env_var PROJECT_ID "$PROJECT_ID"
 upsert_env_var CLOUD_REGION "$CLOUD_REGION"
+if [[ -n "${HOST_IP:-}" ]]; then
+    upsert_env_var HOST_IP "$HOST_IP"
+fi
 
-# 4. Prepare images and bring up Docker compose
+# 3. Prepare images and bring up Docker compose
 echo "Preparing bridgehead container images..."
 if [[ "$LOCAL_BUILD" == "true" ]]; then
     retry_cmd docker compose pull --ignore-buildable --policy missing etcd postgres influxdb grafana
