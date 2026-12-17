@@ -122,6 +122,7 @@ services:
       - SERV_USER=${SERV_USER}
       - SERV_PASS=${SERV_PASS}
       - PROXY_PASS=${PROXY_PASS:-}
+      - UUFI_AUTH_KEY=${UUFI_AUTH_KEY:-}
       - ETCD_CLUSTER=etcd
       - MQTT_HOST=mosquitto
       - MQTT_PORT=8883

@@ -49,6 +49,15 @@ public class UdmiConfig {
      */
     @JsonProperty("setup")
     public SetupUdmiConfig setup;
+    /**
+     * Auth Udmi Config
+     * <p>
+     * Short-lived session authentication credential issued by the System for the handshake principal.
+     * 
+     */
+    @JsonProperty("auth")
+    @JsonPropertyDescription("Short-lived session authentication credential issued by the System for the handshake principal.")
+    public AuthUdmiConfig auth;
 
     @Override
     public int hashCode() {
@@ -57,6 +66,7 @@ public class UdmiConfig {
         result = ((result* 31)+((this.last_state == null)? 0 :this.last_state.hashCode()));
         result = ((result* 31)+((this.reply == null)? 0 :this.reply.hashCode()));
         result = ((result* 31)+((this.version == null)? 0 :this.version.hashCode()));
+        result = ((result* 31)+((this.auth == null)? 0 :this.auth.hashCode()));
         result = ((result* 31)+((this.timestamp == null)? 0 :this.timestamp.hashCode()));
         return result;
     }
@@ -70,7 +80,7 @@ public class UdmiConfig {
             return false;
         }
         UdmiConfig rhs = ((UdmiConfig) other);
-        return ((((((this.setup == rhs.setup)||((this.setup!= null)&&this.setup.equals(rhs.setup)))&&((this.last_state == rhs.last_state)||((this.last_state!= null)&&this.last_state.equals(rhs.last_state))))&&((this.reply == rhs.reply)||((this.reply!= null)&&this.reply.equals(rhs.reply))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))));
+        return (((((((this.setup == rhs.setup)||((this.setup!= null)&&this.setup.equals(rhs.setup)))&&((this.last_state == rhs.last_state)||((this.last_state!= null)&&this.last_state.equals(rhs.last_state))))&&((this.reply == rhs.reply)||((this.reply!= null)&&this.reply.equals(rhs.reply))))&&((this.version == rhs.version)||((this.version!= null)&&this.version.equals(rhs.version))))&&((this.auth == rhs.auth)||((this.auth!= null)&&this.auth.equals(rhs.auth))))&&((this.timestamp == rhs.timestamp)||((this.timestamp!= null)&&this.timestamp.equals(rhs.timestamp))));
     }
 
 }

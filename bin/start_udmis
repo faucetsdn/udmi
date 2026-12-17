@@ -180,6 +180,15 @@ fi
 
 echo Using UDMIS_CONFIG $UDMIS_CONFIG
 
+if [[ -z ${UUFI_AUTH_KEY:-} ]]; then
+    UUFI_KEY_FILE="${UDMI_RUN_DIR:-$UDMI_ROOT/var}/uufi_auth.key"
+    mkdir -p "$(dirname "$UUFI_KEY_FILE")"
+    if [[ ! -s "$UUFI_KEY_FILE" ]]; then
+        (umask 077 && head -c 32 /dev/urandom | base64 -w 0 > "$UUFI_KEY_FILE")
+    fi
+    export UUFI_AUTH_KEY="$(cat "$UUFI_KEY_FILE")"
+fi
+
 nohup $UDMIS_DIR/bin/run $UDMIS_CONFIG >> "$UDMIS_LOG" 2>&1 &
 
 PID=$!

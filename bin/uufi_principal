@@ -1,0 +1,802 @@
+#!/bin/bash -eu
+#
+# Manage UUFI principals (CRUD) and verify live authToken enforcement across
+# MQTT (Mosquitto dynamic security) and GCP Pub/Sub (subscriptions + IAM).
+#
+
+UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$UDMI_ROOT/etc/shell_common.sh"
+
+SNAKE_RE='^[a-z][a-z0-9]*(_[a-z0-9]+)*$'
+EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9.-]+\.gserviceaccount\.com$'
+IAM_MEMBER_RE='^(serviceAccount|user|group|principal|principalSet):.+$'
+MAX_PRINCIPAL_LEN=128
+UDMI_WIRE_VERSION="1.5.7"
+
+print_usage() {
+    cat >&2 <<EOF
+Usage: $0 <project_spec> <command> [args...]
+
+project_spec:
+  //mqtt/<host>[:<port>][/<prefix>]
+  //pubsub/<project_id>[/<namespace>]
+
+commands:
+  create <principal> [--password <pw>] [--member <iam_member>]
+  get    <principal>
+  list
+  update <principal> [--password <pw>] [--member <iam_member>]
+  delete <principal> [--member <iam_member>]
+  verify <principal> [--password <pw>] [--registry <reg>] [--device <dev>]
+                     [--cafile <path>] [--cert <path>] [--key <path>]
+                     [--timeout <sec>]
+
+Notes:
+  - <principal> must be a lowercase email (<local>@<domain>) or lowercase
+    snake_case identifier (max 128 chars). Its transport slug maps '@' to '~'.
+  - MQTT create/verify require --password.
+  - Pub/Sub create requires --member unless <principal> is a
+    *.gserviceaccount.com email (which binds serviceAccount:<principal>).
+EOF
+    exit 1
+}
+
+validate_principal() {
+    local p="$1"
+    if [[ -z "$p" || ${#p} -gt $MAX_PRINCIPAL_LEN ]]; then
+        fail "Invalid UUFI principal '$p': must be 1..${MAX_PRINCIPAL_LEN} characters."
+    fi
+    if [[ ! "$p" =~ $SNAKE_RE && ! "$p" =~ $EMAIL_RE ]]; then
+        fail "Invalid UUFI principal '$p': must be lowercase snake_case or lowercase <local>@<domain>."
+    fi
+}
+
+principal_to_slug() {
+    local p="$1"
+    validate_principal "$p"
+    printf '%s\n' "${p//@/\~}"
+}
+
+slug_to_principal() {
+    local s="$1"
+    printf '%s\n' "${s//\~/@}"
+}
+
+resolve_iam_member() {
+    local principal="$1"
+    local explicit_member="$2"
+    if [[ -n "$explicit_member" ]]; then
+        if [[ ! "$explicit_member" =~ $IAM_MEMBER_RE ]]; then
+            fail "Invalid IAM member '$explicit_member': expected <type>:<id> (e.g. serviceAccount:...)."
+        fi
+        printf '%s\n' "$explicit_member"
+        return 0
+    fi
+    if [[ "$principal" =~ $SA_EMAIL_RE ]]; then
+        printf 'serviceAccount:%s\n' "$principal"
+        return 0
+    fi
+    fail "Flag --member <iam_member> is required for non-service-account principal '$principal'."
+}
+
+make_txn_id() {
+    local label="$1"
+    printf 'UUFI-VERIFY-%s-%s-%s\n' "$label" "$(date -u +%s)" "$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+}
+
+now_utc() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+[[ $# -ge 2 ]] || print_usage
+PROJECT_SPEC="$1"
+COMMAND="$2"
+shift 2
+
+case "$COMMAND" in
+    create|get|list|update|delete|verify) ;;
+    *)
+        echo "ERROR: Unknown command '$COMMAND'." >&2
+        print_usage
+        ;;
+esac
+
+PRINCIPAL=""
+if [[ "$COMMAND" != "list" ]]; then
+    [[ $# -ge 1 && "$1" != --* ]] || fail "Command '$COMMAND' requires <principal>."
+    PRINCIPAL="$1"
+    shift
+    validate_principal "$PRINCIPAL"
+fi
+
+OPT_PASSWORD=""
+OPT_MEMBER=""
+OPT_REGISTRY="ZZ-TRI-FECTA"
+OPT_DEVICE="AHU-1"
+OPT_CAFILE=""
+OPT_CERT=""
+OPT_KEY=""
+OPT_TIMEOUT=15
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --password)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--password requires a non-empty value."
+            OPT_PASSWORD="$2"; shift 2 ;;
+        --member)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--member requires a non-empty value."
+            OPT_MEMBER="$2"; shift 2 ;;
+        --registry)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--registry requires a non-empty value."
+            OPT_REGISTRY="$2"; shift 2 ;;
+        --device)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--device requires a non-empty value."
+            OPT_DEVICE="$2"; shift 2 ;;
+        --cafile)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--cafile requires a non-empty value."
+            OPT_CAFILE="$2"; shift 2 ;;
+        --cert)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--cert requires a non-empty value."
+            OPT_CERT="$2"; shift 2 ;;
+        --key)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--key requires a non-empty value."
+            OPT_KEY="$2"; shift 2 ;;
+        --timeout)
+            [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || fail "--timeout requires a positive integer."
+            OPT_TIMEOUT="$2"; shift 2 ;;
+        *)
+            fail "Unknown argument '$1'." ;;
+    esac
+done
+
+TRANSPORT=""
+MQTT_PREFIX=""
+PS_PROJECT=""
+PS_NAMESPACE=""
+
+if [[ "$PROJECT_SPEC" =~ ^//mqtt/([^/:]+)(:([0-9]+))?(/(.+))?$ ]]; then
+    TRANSPORT="mqtt"
+    export MQTT_HOST="${BASH_REMATCH[1]}"
+    export MQTT_PORT="${BASH_REMATCH[3]:-8883}"
+    MQTT_PREFIX="${BASH_REMATCH[5]:-}"
+    MQTT_PREFIX="${MQTT_PREFIX#/}"
+    MQTT_PREFIX="${MQTT_PREFIX%/}"
+    if [[ "$MQTT_PREFIX" == *"//"* || "$MQTT_PREFIX" == *"+"* || "$MQTT_PREFIX" == *"#"* ]]; then
+        fail "Invalid MQTT prefix '$MQTT_PREFIX' in project_spec '$PROJECT_SPEC'."
+    fi
+elif [[ "$PROJECT_SPEC" =~ ^//pubsub/([^/:]+)(/([^/:]+))?$ ]]; then
+    TRANSPORT="pubsub"
+    PS_PROJECT="${BASH_REMATCH[1]}"
+    PS_NAMESPACE="${BASH_REMATCH[3]:-}"
+else
+    fail "Unsupported project_spec '$PROJECT_SPEC'. Expected //mqtt/<host>[:<port>][/<prefix>] or //pubsub/<project_id>[/<namespace>]."
+fi
+
+# ---------------------------------------------------------------------------
+# MQTT (Mosquitto dynamic security)
+# ---------------------------------------------------------------------------
+
+mqtt_init() {
+    [[ -z "$OPT_MEMBER" ]] || fail "--member is only valid for //pubsub/ project specs."
+    source "$UDMI_ROOT/etc/mosquitto_ctrl.sh"
+    if [[ -n "$MQTT_PREFIX" ]]; then
+        MQTT_TOPIC_ROOT="/${MQTT_PREFIX}/uufi"
+        MQTT_ROLE_PREFIX="uufi_p_${MQTT_PREFIX//\//_}__"
+    else
+        MQTT_TOPIC_ROOT="/uufi"
+        MQTT_ROLE_PREFIX="uufi_p_"
+    fi
+}
+
+mqtt_role_name() {
+    printf '%s%s\n' "$MQTT_ROLE_PREFIX" "$1"
+}
+
+mosq_ctrl() {
+    local out rc=0
+    out=$($MOSQUITTO_CTRL "$@" 2>&1) || rc=$?
+    # mosquitto_ctrl dynsec exits 0 on broker-side errors (e.g. "getClient: Error: Client not found.").
+    if [[ $rc -ne 0 ]] || grep -qE '(^|[[:space:]])Error:' <<<"$out"; then
+        [[ -z "$out" ]] || printf '%s\n' "$out" >&2
+        return 1
+    fi
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+}
+
+mqtt_client_exists() {
+    local slug="$1" out rc=0
+    out=$($MOSQUITTO_CTRL getClient "$slug" 2>&1) || rc=$?
+    if [[ $rc -eq 0 ]] && grep -q '^Username:' <<<"$out"; then
+        return 0
+    fi
+    if grep -qF 'Client not found' <<<"$out"; then
+        return 1
+    fi
+    fail "mosquitto_ctrl getClient '$slug' failed: $out"
+}
+
+mqtt_role_exists() {
+    local role="$1" out rc=0
+    out=$($MOSQUITTO_CTRL getRole "$role" 2>&1) || rc=$?
+    if [[ $rc -eq 0 ]] && grep -q '^Rolename:' <<<"$out"; then
+        return 0
+    fi
+    if grep -qF 'Role not found' <<<"$out"; then
+        return 1
+    fi
+    fail "mosquitto_ctrl getRole '$role' failed: $out"
+}
+
+mqtt_apply_role_acls() {
+    local role="$1"
+    local slug="$2"
+    local role_info
+    role_info=$(mosq_ctrl getRole "$role")
+    local spec acl_type topic
+    for spec in \
+        "subscribePattern ${MQTT_TOPIC_ROOT}/p/${slug}/#" \
+        "publishClientSend ${MQTT_TOPIC_ROOT}/p/${slug}/#" \
+        "subscribePattern ${MQTT_TOPIC_ROOT}/r/#" \
+        "subscribePattern ${MQTT_TOPIC_ROOT}/c/#"; do
+        acl_type="${spec%% *}"
+        topic="${spec#* }"
+        if ! grep -qF "$topic" <<<"$(grep -F "$acl_type" <<<"$role_info" || true)"; then
+            mosq_ctrl addRoleACL "$role" "$acl_type" "$topic" allow
+        fi
+    done
+}
+
+mqtt_create() {
+    [[ -n "$OPT_PASSWORD" ]] || fail "MQTT create requires --password <pw>."
+    local slug role
+    slug=$(principal_to_slug "$PRINCIPAL")
+    role=$(mqtt_role_name "$slug")
+    if mqtt_client_exists "$slug"; then
+        fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') already exists."
+    fi
+    if mqtt_role_exists "$role"; then
+        fail "MQTT role '$role' already exists for principal '$PRINCIPAL'."
+    fi
+    mosq_ctrl createRole "$role"
+    mqtt_apply_role_acls "$role" "$slug"
+    mosq_ctrl createClient "$slug" -p "$OPT_PASSWORD"
+    mosq_ctrl addClientRole "$slug" "$role"
+    echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}')."
+}
+
+mqtt_get() {
+    local slug role client_info role_info
+    slug=$(principal_to_slug "$PRINCIPAL")
+    role=$(mqtt_role_name "$slug")
+    client_info=$(mosq_ctrl getClient "$slug" 2>/dev/null) \
+        || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
+    role_info=$(mosq_ctrl getRole "$role" 2>/dev/null) \
+        || fail "MQTT role '$role' for principal '$PRINCIPAL' not found."
+    echo "principal: $PRINCIPAL"
+    echo "slug: $slug"
+    echo "private_topic: ${MQTT_TOPIC_ROOT}/p/${slug}/#"
+    echo "role: $role"
+    echo "--- client ---"
+    printf '%s\n' "$client_info"
+    echo "--- role ---"
+    printf '%s\n' "$role_info"
+}
+
+mqtt_list() {
+    local roles line slug
+    roles=$(mosq_ctrl listRoles 1000 0)
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        if [[ "$line" == "${MQTT_ROLE_PREFIX}"* ]]; then
+            slug="${line#"$MQTT_ROLE_PREFIX"}"
+            # Exclude prefixed-namespace roles when listing the unprefixed root.
+            if [[ -z "$MQTT_PREFIX" && "$slug" == *"__"* ]]; then
+                continue
+            fi
+            slug_to_principal "$slug"
+        fi
+    done <<<"$roles" | sort
+}
+
+mqtt_update() {
+    local slug role
+    slug=$(principal_to_slug "$PRINCIPAL")
+    role=$(mqtt_role_name "$slug")
+    mqtt_client_exists "$slug" \
+        || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
+    if [[ -n "$OPT_PASSWORD" ]]; then
+        mosq_ctrl setClientPassword "$slug" "$OPT_PASSWORD"
+    fi
+    if ! mqtt_role_exists "$role"; then
+        mosq_ctrl createRole "$role"
+    fi
+    mqtt_apply_role_acls "$role" "$slug"
+    if ! mosq_ctrl getClient "$slug" | grep -qF "$role"; then
+        mosq_ctrl addClientRole "$slug" "$role"
+    fi
+    echo "Updated MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
+}
+
+mqtt_delete() {
+    local slug role
+    slug=$(principal_to_slug "$PRINCIPAL")
+    role=$(mqtt_role_name "$slug")
+    mqtt_client_exists "$slug" \
+        || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
+    mosq_ctrl deleteClient "$slug"
+    if mqtt_role_exists "$role"; then
+        mosq_ctrl deleteRole "$role"
+    fi
+    echo "Deleted MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
+}
+
+mqtt_verify() {
+    [[ -n "$OPT_PASSWORD" ]] || fail "MQTT verify requires --password <pw>."
+    local slug role client_info role_info
+    slug=$(principal_to_slug "$PRINCIPAL")
+    role=$(mqtt_role_name "$slug")
+
+    client_info=$(mosq_ctrl getClient "$slug" 2>/dev/null) \
+        || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
+    role_info=$(mosq_ctrl getRole "$role" 2>/dev/null) \
+        || fail "MQTT role '$role' for principal '$PRINCIPAL' not found."
+
+    grep -qF "$role" <<<"$client_info" \
+        || fail "Client '$slug' is missing role '$role'."
+    if grep -vE '^(Username|Clientid|Connections|Textname|Textdescription|Disabled):' <<<"$client_info" \
+        | grep -qE '(^|[[:space:]])service([[:space:]]|$)'; then
+        fail "Client '$slug' has privileged 'service' role; UUFI principals must be isolated."
+    fi
+    if grep -qE "${MQTT_TOPIC_ROOT}/#([[:space:]]|$)" <<<"$role_info"; then
+        fail "Role '$role' grants blanket '${MQTT_TOPIC_ROOT}/#' ACL."
+    fi
+    if grep -F "publishClientSend" <<<"$role_info" | grep -qE "${MQTT_TOPIC_ROOT}/(r|c)/#"; then
+        fail "Role '$role' grants publishClientSend on shared broadcast topics."
+    fi
+    echo "PASS: MQTT dynsec client and scoped ACLs verified for '$PRINCIPAL'."
+
+    local cafile="${OPT_CAFILE:-$CA_CERT}"
+    local certfile="${OPT_CERT:-$CERT_DIR/rsa_private.crt}"
+    local keyfile="${OPT_KEY:-$CERT_DIR/rsa_private.pem}"
+    [[ -s "$cafile" ]] || fail "CA certificate not found or empty: $cafile"
+    [[ -s "$certfile" ]] || fail "Client certificate not found or empty: $certfile"
+    [[ -s "$keyfile" ]] || fail "Client key not found or empty: $keyfile"
+
+    local -a mqtt_args=(
+        -h "$MQTT_HOST" -p "$MQTT_PORT"
+        -u "$slug" -P "$OPT_PASSWORD"
+        --cafile "$cafile" --cert "$certfile" --key "$keyfile"
+    )
+
+    local tmpdir hs_out l2_out hs_pid="" l2_pid=""
+    tmpdir=$(mktemp -d)
+    _UUFI_VERIFY_TMPDIR="$tmpdir"
+    trap '[[ -z "${_UUFI_VERIFY_HS_PID:-}" ]] || kill "$_UUFI_VERIFY_HS_PID" 2>/dev/null || true; [[ -z "${_UUFI_VERIFY_L2_PID:-}" ]] || kill "$_UUFI_VERIFY_L2_PID" 2>/dev/null || true; [[ -z "${_UUFI_VERIFY_TMPDIR:-}" ]] || rm -rf "$_UUFI_VERIFY_TMPDIR"' EXIT
+    hs_out="$tmpdir/hs.jsonl"
+    l2_out="$tmpdir/l2.jsonl"
+    : > "$hs_out"
+    : > "$l2_out"
+
+    # 1. Layer 1 session query -> receive opaque auth.token (never logged)
+    local hs_topic="${MQTT_TOPIC_ROOT}/p/${slug}/c/config/udmi"
+    local hs_txn ts hs_msg
+    hs_txn=$(make_txn_id "hs")
+    "$MOSQUITTO_SUB" "${mqtt_args[@]}" -i "verify_${slug}_hs_$$" -t "$hs_topic" -F "%p" >> "$hs_out" &
+    hs_pid=$!
+    _UUFI_VERIFY_HS_PID="$hs_pid"
+    sleep 1
+
+    ts=$(now_utc)
+    hs_msg=$(jq -nc \
+        --arg txn "$hs_txn" --arg ts "$ts" --arg p "$PRINCIPAL" --arg ver "$UDMI_WIRE_VERSION" \
+        '{plane:"control",subType:"config",subFolder:"udmi",transactionId:$txn,publishTime:$ts,source:"uufi_principal",principal:$p,content:{version:$ver,timestamp:$ts,control:{action:"query"}}}')
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_hsp_$$" -t "$hs_topic" -m "$hs_msg"
+
+    local hs_reply="" i
+    for ((i = 0; i < OPT_TIMEOUT * 5; i++)); do
+        hs_reply=$(jq -c --arg txn "$hs_txn" 'select(.source == "udmis" and .transactionId == $txn)' "$hs_out" 2>/dev/null | head -n 1 || true)
+        [[ -z "$hs_reply" ]] || break
+        sleep 0.2
+    done
+    kill "$hs_pid" 2>/dev/null || true
+    wait "$hs_pid" 2>/dev/null || true
+    hs_pid=""
+    _UUFI_VERIFY_HS_PID=""
+    [[ -n "$hs_reply" ]] || fail "Timed out waiting for UUFI session query reply on $hs_topic."
+
+    local r_plane r_prin r_has_tok auth_token expires_at
+    r_plane=$(jq -r '.plane // empty' <<<"$hs_reply")
+    r_prin=$(jq -r '.principal // empty' <<<"$hs_reply")
+    r_has_tok=$(jq -r 'has("authToken")' <<<"$hs_reply")
+    auth_token=$(jq -r '.content.auth.token // empty' <<<"$hs_reply")
+    expires_at=$(jq -r '.content.auth.expires_at // empty' <<<"$hs_reply")
+    [[ "$r_plane" == "data" && "$r_prin" == "$PRINCIPAL" ]] \
+        || fail "Unexpected session reply headers (plane='$r_plane', principal='$r_prin')."
+    [[ "$r_has_tok" == "false" ]] \
+        || fail "Outbound session reply leaked envelope.authToken."
+    [[ -n "$auth_token" && -n "$expires_at" ]] \
+        || fail "Session reply missing content.auth.token or content.auth.expires_at."
+    echo "PASS: Layer 1 session query issued auth token (expires_at=$expires_at, token redacted)."
+
+    # 2. Layer 2 probes: missing, forged, mismatched-principal (must silent-drop), then valid
+    local l2_topic="${MQTT_TOPIC_ROOT}/p/${slug}/r/${OPT_REGISTRY}/d/${OPT_DEVICE}/c/config/pointset"
+    local txn_missing txn_forged txn_mismatch txn_valid other_principal
+    txn_missing=$(make_txn_id "missing")
+    txn_forged=$(make_txn_id "forged")
+    txn_mismatch=$(make_txn_id "mismatch")
+    txn_valid=$(make_txn_id "valid")
+    other_principal="uufi_verify_other"
+    [[ "$PRINCIPAL" != "$other_principal" ]] || other_principal="uufi_verify_alt"
+
+    "$MOSQUITTO_SUB" "${mqtt_args[@]}" -i "verify_${slug}_l2_$$" -t "$l2_topic" -F "%p" >> "$l2_out" &
+    l2_pid=$!
+    _UUFI_VERIFY_L2_PID="$l2_pid"
+    sleep 1
+
+    ts=$(now_utc)
+    local msg_missing msg_forged msg_mismatch msg_valid
+    msg_missing=$(jq -nc \
+        --arg txn "$txn_missing" --arg ts "$ts" --arg p "$PRINCIPAL" \
+        --arg reg "$OPT_REGISTRY" --arg dev "$OPT_DEVICE" --arg ver "$UDMI_WIRE_VERSION" \
+        '{plane:"control",subType:"config",subFolder:"pointset",deviceRegistryId:$reg,deviceId:$dev,transactionId:$txn,publishTime:$ts,source:"uufi_principal",principal:$p,content:{version:$ver,timestamp:$ts,control:{action:"query"}}}')
+    msg_forged=$(jq -nc --argjson base "$msg_missing" --arg txn "$txn_forged" \
+        '$base + {transactionId:$txn, authToken:"forged.invalid.token"}')
+    msg_mismatch=$(jq -nc --argjson base "$msg_missing" --arg txn "$txn_mismatch" \
+        --arg other "$other_principal" --arg tok "$auth_token" \
+        '$base + {transactionId:$txn, principal:$other, authToken:$tok}')
+    msg_valid=$(jq -nc --argjson base "$msg_missing" --arg txn "$txn_valid" --arg tok "$auth_token" \
+        '$base + {transactionId:$txn, authToken:$tok}')
+
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p1_$$" -t "$l2_topic" -m "$msg_missing"
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p2_$$" -t "$l2_topic" -m "$msg_forged"
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p3_$$" -t "$l2_topic" -m "$msg_mismatch"
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p4_$$" -t "$l2_topic" -m "$msg_valid"
+
+    local valid_reply=""
+    for ((i = 0; i < OPT_TIMEOUT * 5; i++)); do
+        valid_reply=$(jq -c --arg txn "$txn_valid" 'select(.source == "udmis" and .transactionId == $txn)' "$l2_out" 2>/dev/null | head -n 1 || true)
+        [[ -z "$valid_reply" ]] || break
+        sleep 0.2
+    done
+    [[ -n "$valid_reply" ]] || fail "Timed out waiting for authenticated Layer 2 reply on $l2_topic."
+
+    local v_has_tok v_cat
+    v_has_tok=$(jq -r 'has("authToken")' <<<"$valid_reply")
+    v_cat=$(jq -r '.content.control.status.category // empty' <<<"$valid_reply")
+    [[ "$v_has_tok" == "false" ]] || fail "Outbound Layer 2 reply leaked envelope.authToken."
+    [[ "$v_cat" != "system.auth.fail" ]] || fail "Valid authToken was rejected with system.auth.fail."
+    echo "PASS: Authenticated Layer 2 request accepted and authToken stripped from reply."
+
+    # Quiet window to ensure the three invalid probes were silently dropped.
+    sleep 2
+    kill "$l2_pid" 2>/dev/null || true
+    wait "$l2_pid" 2>/dev/null || true
+    l2_pid=""
+    _UUFI_VERIFY_L2_PID=""
+
+    local bad_label bad_txn bad_hit
+    for pair in "missing:$txn_missing" "forged:$txn_forged" "mismatched-principal:$txn_mismatch"; do
+        bad_label="${pair%%:*}"
+        bad_txn="${pair#*:}"
+        bad_hit=$(jq -c --arg txn "$bad_txn" 'select(.source == "udmis" and .transactionId == $txn)' "$l2_out" 2>/dev/null | head -n 1 || true)
+        [[ -z "$bad_hit" ]] || fail "Expected silent drop for $bad_label authToken probe, but got a reply."
+    done
+    echo "PASS: Missing, forged, and mismatched-principal Layer 2 probes were silently dropped."
+}
+
+# ---------------------------------------------------------------------------
+# GCP Pub/Sub (subscriptions + IAM)
+# ---------------------------------------------------------------------------
+
+ps_init() {
+    [[ -z "$OPT_PASSWORD" ]] || fail "--password is only valid for //mqtt/ project specs."
+    PS_PREFIX="${PS_NAMESPACE:+${PS_NAMESPACE}~}"
+    PS_IN_TOPIC="${PS_PREFIX}udmi_uufi"
+    PS_OUT_TOPIC="${PS_PREFIX}udmi_uufi_out"
+    PS_SUB_PREFIX="${PS_PREFIX}udmi_uufi+"
+}
+
+ps_sub_name() {
+    printf '%s%s\n' "$PS_SUB_PREFIX" "$1"
+}
+
+ps_filter() {
+    printf 'attributes.principal = "%s" OR NOT attributes:principal\n' "$1"
+}
+
+ps_member_used_by_other_sub() {
+    local member="$1"
+    local exclude_sub="$2"
+    local subs sub_full sub_short policy
+    subs=$(gcloud --project="$PS_PROJECT" pubsub subscriptions list --format=json)
+    while IFS= read -r sub_full; do
+        [[ -n "$sub_full" ]] || continue
+        sub_short="${sub_full##*/}"
+        [[ "$sub_short" == "${PS_SUB_PREFIX}"* && "$sub_short" != "$exclude_sub" ]] || continue
+        policy=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub_short" --format=json)
+        if jq -e --arg m "$member" \
+            '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]? | select(. == $m)' \
+            <<<"$policy" >/dev/null; then
+            return 0
+        fi
+    done < <(jq -r '.[].name // empty' <<<"$subs")
+    return 1
+}
+
+ps_create() {
+    local slug sub filter member
+    slug=$(principal_to_slug "$PRINCIPAL")
+    sub=$(ps_sub_name "$slug")
+    filter=$(ps_filter "$PRINCIPAL")
+    member=$(resolve_iam_member "$PRINCIPAL" "$OPT_MEMBER")
+
+    gcloud --project="$PS_PROJECT" pubsub topics describe "$PS_IN_TOPIC" >/dev/null \
+        || fail "Inbound Pub/Sub topic '$PS_IN_TOPIC' not found in project '$PS_PROJECT'."
+    gcloud --project="$PS_PROJECT" pubsub topics describe "$PS_OUT_TOPIC" >/dev/null \
+        || fail "Outbound Pub/Sub topic '$PS_OUT_TOPIC' not found in project '$PS_PROJECT'."
+    if gcloud --project="$PS_PROJECT" pubsub subscriptions describe "$sub" >/dev/null 2>&1; then
+        fail "Pub/Sub subscription '$sub' already exists in project '$PS_PROJECT'."
+    fi
+
+    gcloud --project="$PS_PROJECT" pubsub subscriptions create "$sub" \
+        --topic="$PS_OUT_TOPIC" \
+        --message-filter="$filter"
+    gcloud --project="$PS_PROJECT" pubsub topics add-iam-policy-binding "$PS_IN_TOPIC" \
+        --member="$member" \
+        --role="roles/pubsub.publisher" >/dev/null
+    gcloud --project="$PS_PROJECT" pubsub subscriptions add-iam-policy-binding "$sub" \
+        --member="$member" \
+        --role="roles/pubsub.subscriber" >/dev/null
+    echo "Created Pub/Sub UUFI principal '$PRINCIPAL' (subscription='$sub', topic='$PS_OUT_TOPIC', member='$member')."
+}
+
+ps_get() {
+    local slug sub sub_json iam_json
+    slug=$(principal_to_slug "$PRINCIPAL")
+    sub=$(ps_sub_name "$slug")
+    sub_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions describe "$sub" --format=json) \
+        || fail "Pub/Sub subscription '$sub' not found in project '$PS_PROJECT'."
+    iam_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
+    jq -n --arg p "$PRINCIPAL" --arg s "$slug" --argjson sub "$sub_json" --argjson iam "$iam_json" \
+        '{principal:$p, slug:$s, subscription:$sub, iam_policy:$iam}'
+}
+
+ps_list() {
+    local subs sub_full sub_short slug
+    subs=$(gcloud --project="$PS_PROJECT" pubsub subscriptions list --format=json)
+    while IFS= read -r sub_full; do
+        [[ -n "$sub_full" ]] || continue
+        sub_short="${sub_full##*/}"
+        if [[ "$sub_short" == "${PS_SUB_PREFIX}"* ]]; then
+            slug="${sub_short#"$PS_SUB_PREFIX"}"
+            slug_to_principal "$slug"
+        fi
+    done < <(jq -r '.[].name // empty' <<<"$subs") | sort
+}
+
+ps_check_sub_shape() {
+    local sub="$1"
+    local sub_json="$2"
+    local expected_topic="projects/${PS_PROJECT}/topics/${PS_OUT_TOPIC}"
+    local expected_filter
+    expected_filter=$(ps_filter "$PRINCIPAL")
+    local actual_topic actual_filter
+    actual_topic=$(jq -r '.topic // empty' <<<"$sub_json")
+    actual_filter=$(jq -r '.filter // empty' <<<"$sub_json")
+    if [[ "$actual_topic" != "$expected_topic" ]]; then
+        fail "Subscription '$sub' points to '$actual_topic', expected '$expected_topic'. Delete and recreate it."
+    fi
+    if [[ "$actual_filter" != "$expected_filter" ]]; then
+        fail "Subscription '$sub' has filter '$actual_filter', expected '$expected_filter'. Pub/Sub filters are immutable; delete and recreate it."
+    fi
+}
+
+ps_update() {
+    local slug sub sub_json member iam_json old_member
+    slug=$(principal_to_slug "$PRINCIPAL")
+    sub=$(ps_sub_name "$slug")
+    sub_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions describe "$sub" --format=json) \
+        || fail "Pub/Sub subscription '$sub' not found in project '$PS_PROJECT'."
+    ps_check_sub_shape "$sub" "$sub_json"
+
+    if [[ -n "$OPT_MEMBER" || "$PRINCIPAL" =~ $SA_EMAIL_RE ]]; then
+        member=$(resolve_iam_member "$PRINCIPAL" "$OPT_MEMBER")
+        iam_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
+        gcloud --project="$PS_PROJECT" pubsub topics add-iam-policy-binding "$PS_IN_TOPIC" \
+            --member="$member" \
+            --role="roles/pubsub.publisher" >/dev/null
+        gcloud --project="$PS_PROJECT" pubsub subscriptions add-iam-policy-binding "$sub" \
+            --member="$member" \
+            --role="roles/pubsub.subscriber" >/dev/null
+        while IFS= read -r old_member; do
+            [[ -n "$old_member" && "$old_member" != "$member" ]] || continue
+            gcloud --project="$PS_PROJECT" pubsub subscriptions remove-iam-policy-binding "$sub" \
+                --member="$old_member" \
+                --role="roles/pubsub.subscriber" >/dev/null
+            if ! ps_member_used_by_other_sub "$old_member" "$sub"; then
+                gcloud --project="$PS_PROJECT" pubsub topics remove-iam-policy-binding "$PS_IN_TOPIC" \
+                    --member="$old_member" \
+                    --role="roles/pubsub.publisher" >/dev/null || true
+            fi
+        done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$iam_json")
+        echo "Updated Pub/Sub UUFI principal '$PRINCIPAL' (subscription='$sub', member='$member')."
+    else
+        echo "Verified Pub/Sub UUFI principal '$PRINCIPAL' subscription '$sub' (no --member change)."
+    fi
+}
+
+ps_delete() {
+    local slug sub iam_json member
+    slug=$(principal_to_slug "$PRINCIPAL")
+    sub=$(ps_sub_name "$slug")
+    gcloud --project="$PS_PROJECT" pubsub subscriptions describe "$sub" >/dev/null \
+        || fail "Pub/Sub subscription '$sub' not found in project '$PS_PROJECT'."
+    iam_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
+
+    local -a members=()
+    while IFS= read -r member; do
+        [[ -n "$member" ]] && members+=("$member")
+    done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$iam_json")
+    if [[ -n "$OPT_MEMBER" ]]; then
+        members+=("$(resolve_iam_member "$PRINCIPAL" "$OPT_MEMBER")")
+    fi
+
+    gcloud --project="$PS_PROJECT" pubsub subscriptions delete "$sub" --quiet
+    local seen=" "
+    for member in "${members[@]+"${members[@]}"}"; do
+        [[ "$seen" == *" $member "* ]] && continue
+        seen+="$member "
+        if ! ps_member_used_by_other_sub "$member" "$sub"; then
+            gcloud --project="$PS_PROJECT" pubsub topics remove-iam-policy-binding "$PS_IN_TOPIC" \
+                --member="$member" \
+                --role="roles/pubsub.publisher" >/dev/null || true
+        fi
+    done
+    echo "Deleted Pub/Sub UUFI principal '$PRINCIPAL' (subscription='$sub')."
+}
+
+ps_pull_matching() {
+    local sub="$1"
+    local txn_prefix="$2"
+    local out_file="$3"
+    local pulled ack_ids
+    pulled=$(gcloud --project="$PS_PROJECT" pubsub subscriptions pull "$sub" --limit=50 --format=json 2>/dev/null || echo "[]")
+    [[ -n "$pulled" && "$pulled" != "[]" ]] || return 0
+    jq -c --arg pfx "$txn_prefix" \
+        '.[] | select(.message.attributes.source == "udmis" and ((.message.attributes.transactionId // "") | startswith($pfx))) | .message' \
+        <<<"$pulled" >> "$out_file"
+    ack_ids=$(jq -r --arg pfx "$txn_prefix" \
+        '[.[] | select((.message.attributes.transactionId // "") | startswith($pfx)) | .ackId] | join(",")' \
+        <<<"$pulled")
+    if [[ -n "$ack_ids" ]]; then
+        gcloud --project="$PS_PROJECT" pubsub subscriptions ack "$sub" --ack-ids="$ack_ids" >/dev/null 2>&1 || true
+    fi
+}
+
+ps_verify() {
+    local slug sub sub_json sub_iam in_iam out_iam member
+    slug=$(principal_to_slug "$PRINCIPAL")
+    sub=$(ps_sub_name "$slug")
+    sub_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions describe "$sub" --format=json) \
+        || fail "Pub/Sub subscription '$sub' not found in project '$PS_PROJECT'."
+    ps_check_sub_shape "$sub" "$sub_json"
+
+    sub_iam=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
+    in_iam=$(gcloud --project="$PS_PROJECT" pubsub topics get-iam-policy "$PS_IN_TOPIC" --format=json)
+    out_iam=$(gcloud --project="$PS_PROJECT" pubsub topics get-iam-policy "$PS_OUT_TOPIC" --format=json)
+
+    while IFS= read -r member; do
+        [[ -n "$member" ]] || continue
+        if jq -e --arg m "$member" \
+            '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]? | select(. == $m)' \
+            <<<"$in_iam" >/dev/null; then
+            fail "Member '$member' must not hold roles/pubsub.subscriber on inbound topic '$PS_IN_TOPIC'."
+        fi
+        if jq -e --arg m "$member" \
+            '.bindings[]? | .members[]? | select(. == $m)' \
+            <<<"$out_iam" >/dev/null; then
+            fail "Member '$member' must not hold direct IAM bindings on outbound topic '$PS_OUT_TOPIC'."
+        fi
+    done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$sub_iam")
+    echo "PASS: Pub/Sub subscription topic, filter, and IAM isolation verified for '$PRINCIPAL'."
+
+    local tmpdir out_file run_tag ts body
+    tmpdir=$(mktemp -d)
+    _UUFI_VERIFY_TMPDIR="$tmpdir"
+    trap '[[ -z "${_UUFI_VERIFY_TMPDIR:-}" ]] || rm -rf "$_UUFI_VERIFY_TMPDIR"' EXIT
+    out_file="$tmpdir/pulled.jsonl"
+    : > "$out_file"
+    run_tag=$(make_txn_id "ps")
+    ts=$(now_utc)
+    body=$(jq -nc --arg ts "$ts" --arg ver "$UDMI_WIRE_VERSION" \
+        '{version:$ver,timestamp:$ts,control:{action:"query"}}')
+
+    # 1. Layer 1 session query
+    local hs_txn="${run_tag}-hs"
+    gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" \
+        --message="$body" \
+        --attribute="plane=control,subType=config,subFolder=udmi,principal=${PRINCIPAL},source=uufi_principal,transactionId=${hs_txn},publishTime=${ts}" >/dev/null
+
+    local hs_msg="" deadline=$((SECONDS + OPT_TIMEOUT))
+    while (( SECONDS < deadline )); do
+        ps_pull_matching "$sub" "$run_tag" "$out_file"
+        hs_msg=$(jq -c --arg txn "$hs_txn" 'select(.attributes.transactionId == $txn)' "$out_file" | head -n 1 || true)
+        [[ -z "$hs_msg" ]] || break
+        sleep 1
+    done
+    [[ -n "$hs_msg" ]] || fail "Timed out waiting for UUFI session query reply on subscription '$sub'."
+
+    local hs_has_tok hs_data auth_token expires_at
+    hs_has_tok=$(jq -r '.attributes | has("authToken")' <<<"$hs_msg")
+    [[ "$hs_has_tok" == "false" ]] || fail "Outbound session reply leaked authToken attribute."
+    hs_data=$(jq -r '.data // empty' <<<"$hs_msg" | base64 -d)
+    auth_token=$(jq -r '.auth.token // empty' <<<"$hs_data")
+    expires_at=$(jq -r '.auth.expires_at // empty' <<<"$hs_data")
+    [[ -n "$auth_token" && -n "$expires_at" ]] \
+        || fail "Session reply missing auth.token or auth.expires_at."
+    echo "PASS: Layer 1 session query issued auth token (expires_at=$expires_at, token redacted)."
+
+    # 2. Layer 2 probes: missing, forged, mismatched-principal (silent drop), then valid
+    local txn_missing="${run_tag}-missing"
+    local txn_forged="${run_tag}-forged"
+    local txn_mismatch="${run_tag}-mismatch"
+    local txn_valid="${run_tag}-valid"
+    local other_principal="uufi_verify_other"
+    [[ "$PRINCIPAL" != "$other_principal" ]] || other_principal="uufi_verify_alt"
+    local base_attrs="plane=control,subType=config,subFolder=pointset,deviceRegistryId=${OPT_REGISTRY},deviceId=${OPT_DEVICE},source=uufi_principal,publishTime=${ts}"
+
+    gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
+        --attribute="${base_attrs},principal=${PRINCIPAL},transactionId=${txn_missing}" >/dev/null
+    gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
+        --attribute="${base_attrs},principal=${PRINCIPAL},transactionId=${txn_forged},authToken=forged.invalid.token" >/dev/null
+    gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
+        --attribute="${base_attrs},principal=${other_principal},transactionId=${txn_mismatch},authToken=${auth_token}" >/dev/null
+    gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
+        --attribute="${base_attrs},principal=${PRINCIPAL},transactionId=${txn_valid},authToken=${auth_token}" >/dev/null
+
+    local valid_msg=""
+    deadline=$((SECONDS + OPT_TIMEOUT))
+    while (( SECONDS < deadline )); do
+        ps_pull_matching "$sub" "$run_tag" "$out_file"
+        valid_msg=$(jq -c --arg txn "$txn_valid" 'select(.attributes.transactionId == $txn)' "$out_file" | head -n 1 || true)
+        [[ -z "$valid_msg" ]] || break
+        sleep 1
+    done
+    [[ -n "$valid_msg" ]] || fail "Timed out waiting for authenticated Layer 2 reply on subscription '$sub'."
+
+    local v_has_tok v_cat
+    v_has_tok=$(jq -r '.attributes | has("authToken")' <<<"$valid_msg")
+    v_cat=$(jq -r '.data // empty' <<<"$valid_msg" | base64 -d | jq -r '.control.status.category // empty')
+    [[ "$v_has_tok" == "false" ]] || fail "Outbound Layer 2 reply leaked authToken attribute."
+    [[ "$v_cat" != "system.auth.fail" ]] || fail "Valid authToken was rejected with system.auth.fail."
+    echo "PASS: Authenticated Layer 2 request accepted and authToken stripped from reply."
+
+    sleep 2
+    ps_pull_matching "$sub" "$run_tag" "$out_file"
+    local pair bad_label bad_txn bad_hit
+    for pair in "missing:$txn_missing" "forged:$txn_forged" "mismatched-principal:$txn_mismatch"; do
+        bad_label="${pair%%:*}"
+        bad_txn="${pair#*:}"
+        bad_hit=$(jq -c --arg txn "$bad_txn" 'select(.attributes.transactionId == $txn)' "$out_file" | head -n 1 || true)
+        [[ -z "$bad_hit" ]] || fail "Expected silent drop for $bad_label authToken probe, but got a reply."
+    done
+    echo "PASS: Missing, forged, and mismatched-principal Layer 2 probes were silently dropped."
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+if [[ "$TRANSPORT" == "mqtt" ]]; then
+    mqtt_init
+    "mqtt_${COMMAND}"
+else
+    ps_init
+    "ps_${COMMAND}"
+fi

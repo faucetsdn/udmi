@@ -26,6 +26,16 @@ class Setup(DataModel):
 
 
 @dataclass
+class Auth(DataModel):
+    """
+    Short-lived session authentication credential issued by the System for the handshake principal.
+    """
+
+    token: Optional[str] = None
+    expires_at: Optional[str] = None
+
+
+@dataclass
 class UdmiConfig(DataModel):
     """
     Config for a UDMI reflector or UUFI client
@@ -36,3 +46,4 @@ class UdmiConfig(DataModel):
     last_state: Optional[str] = None
     reply: Optional[Setup_1] = None
     setup: Optional[Setup] = None
+    auth: Optional[Auth] = None

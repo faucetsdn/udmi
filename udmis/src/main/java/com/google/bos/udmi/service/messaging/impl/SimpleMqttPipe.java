@@ -3,7 +3,6 @@ package com.google.bos.udmi.service.messaging.impl;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.udmi.util.Common.PLANE_KEY;
-import static com.google.udmi.util.Common.PRINCIPAL_KEY;
 import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.SOURCE_KEY;
 import static com.google.udmi.util.Common.TRANSACTION_KEY;
@@ -25,6 +24,7 @@ import static java.util.Optional.ofNullable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.bos.udmi.service.core.UufiAuthenticator;
 import com.google.bos.udmi.service.messaging.MessagePipe;
 import com.google.common.base.Strings;
 import com.google.udmi.util.CertManager;
@@ -224,9 +224,15 @@ public class SimpleMqttPipe extends MessageBase {
     checkState(uufiIdx >= 0, "not a UUFI topic: " + topic);
     Envelope envelope = new Envelope();
 
-    // UUFI topic: [/{prefix}]/uufi/[r/REG/[d/DEV/]]c/TYPE/FOLDER[/SUBSET_KEY]
+    // UUFI topic: [/{prefix}]/uufi/[p/SLUG/][r/REG/[d/DEV/]]c/TYPE/FOLDER[/SUBSET_KEY]
     int base = uufiIdx + 1;
     checkState(parts.length > base, "unexpected UUFI topic length: " + topic);
+    if ("p".equals(parts[base])) {
+      checkState(parts.length > base + 2, "unexpected UUFI topic length: " + topic);
+      checkState(!parts[base + 1].isEmpty(), "empty principal slug in topic: " + topic);
+      envelope.principal = UufiAuthenticator.fromSlug(parts[base + 1]);
+      base += 2;
+    }
     if ("r".equals(parts[base])) {
       checkState(parts.length > base + 2, "unexpected UUFI topic length: " + topic);
       checkState(!parts[base + 1].isEmpty(), "empty deviceRegistryId in topic: " + topic);
@@ -468,6 +474,11 @@ public class SimpleMqttPipe extends MessageBase {
       }
     }
     topic.append("/uufi");
+    if (envelope.principal != null) {
+      String slug = UufiAuthenticator.toSlug(envelope.principal);
+      validateUufiSegment("principal", slug);
+      topic.append("/p/").append(slug);
+    }
     if (envelope.deviceId != null) {
       checkState(isNotEmpty(envelope.deviceRegistryId),
           "UUFI topic deviceId requires deviceRegistryId");
@@ -623,8 +634,12 @@ public class SimpleMqttPipe extends MessageBase {
       captureMessage(topic, payload, true);
       try {
         debug("MQTT message arrived on %s", topic);
-        trace("MQTT arrived payload: %s", payload);
         boolean isUufi = isUufiTopic(topic);
+        if (isUufi) {
+          trace("MQTT arrived UUFI payload (%d bytes)", payload.length());
+        } else {
+          trace("MQTT arrived payload: %s", payload);
+        }
         if (isUufi) {
           String expectedPrefix = normalizeUufiPrefix(namespace);
           String actualPrefix = extractUufiPrefix(topic);
@@ -651,8 +666,8 @@ public class SimpleMqttPipe extends MessageBase {
               v -> envelopeMap.put(TRANSACTION_KEY, v));
           ifNotNullThen(textField(parsedBody, TRANSACTION_PARTS_KEY),
               v -> envelopeMap.put(TRANSACTION_PARTS_KEY, v));
-          ifNotNullThen(textField(parsedBody, PRINCIPAL_KEY),
-              v -> envelopeMap.put(PRINCIPAL_KEY, v));
+          // Keep envelopeMap's principal strictly from the /uufi/p/{slug}/ topic segment so
+          // UufiIngressProcessor can verify topic-to-envelope principal consistency.
           ifNotNullThen(textField(parsedBody, SOURCE_KEY),
               v -> envelopeMap.put(SOURCE_KEY, v));
           ifNotNullThen(textField(parsedBody, UPDATE_FROM_KEY),

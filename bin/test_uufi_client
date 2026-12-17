@@ -4,7 +4,7 @@
 # Performs: Handshake -> Config Update (+ Same-Channel Ack & State Reply) ->
 #           Single-Channel UufiControl Query -> Control Error Reply -> System Model Write Rejection
 
-CLIENT_ID="uufi-test-client"
+CLIENT_ID="uufi_test_client"
 source "$(dirname "$0")/test_uufi_setup" "$@"
 
 METADATA_FILE="$SITE_MODEL/devices/$DUT_ID/metadata.json"
@@ -29,9 +29,10 @@ CFG_ACK_FILE=$(mktemp)
 STATE_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$CFG_ACK_FILE" "$STATE_REPLY_FILE")
 
-echo "Subscribing to /uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset for Success Ack..."
+CFG_TOPIC="${UUFI_PRIV_ROOT}/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset"
+echo "Subscribing to $CFG_TOPIC for Success Ack..."
 create_fifo ACK_FIFO
-mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_ack_sub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -F "%p" > "$ACK_FIFO" &
+mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_ack_sub" -t "$CFG_TOPIC" -F "%p" > "$ACK_FIFO" &
 ACK_MOSQ_PID=$!
 BG_PIDS+=("$ACK_MOSQ_PID")
 (
@@ -54,6 +55,10 @@ BG_PIDS+=("$ACK_MOSQ_PID")
             fi
             if [[ "$ACK_SETVAL" != "42" ]]; then
                 echo "ERROR: Expected set_value 42 in config ack but got $ACK_SETVAL" >&2
+                exit 1
+            fi
+            if [[ "$(jq -r 'has("authToken")' < "$CFG_ACK_FILE")" != "false" ]]; then
+                echo "ERROR: Config ack leaked envelope.authToken" >&2
                 exit 1
             fi
             echo "Received same-channel Config Success Ack from udmis!"
@@ -101,8 +106,9 @@ sleep 2
 echo "Sending UUFI-wrapped Config Update for $DUT_ID..."
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 NEW_CONFIG="{\"plane\":\"data\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$CFG_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"points\":{\"filter_differential_pressure_setpoint\":{\"set_value\":42}}}}"
-echo "Config update payload: $NEW_CONFIG"
-mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_pub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" -m "$NEW_CONFIG"
+echo "Config update payload (authToken omitted from log): $NEW_CONFIG"
+NEW_CONFIG_AUTH=$(jq -c --arg tok "$AUTH_TOKEN" '. + {authToken: $tok}' <<<"$NEW_CONFIG")
+mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_pub" -t "$CFG_TOPIC" -m "$NEW_CONFIG_AUTH"
 
 echo "Waiting for Config Success Ack and State Update reply from $DUT_ID through UUFI..."
 TIMEOUT=60
@@ -140,7 +146,7 @@ QUERY_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$QUERY_REPLY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 QUERY_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$QUERY_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
-uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$QUERY_TXN_ID" "$QUERY_MSG" "$QUERY_REPLY_FILE"
+uufi_config_rpc "${UUFI_PRIV_ROOT}/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$QUERY_TXN_ID" "$QUERY_MSG" "$QUERY_REPLY_FILE"
 Q_PLANE=$(jq -r '.plane // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
 Q_UPDATE_FROM=$(jq -r '.updateFrom // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
 Q_SETVAL=$(jq -r '.content.points.filter_differential_pressure_setpoint.set_value // empty' < "$QUERY_REPLY_FILE" 2>/dev/null || true)
@@ -157,7 +163,7 @@ STATE_QRY_FILE=$(mktemp)
 TEMP_FILES+=("$STATE_QRY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 STATE_QRY_MSG="{\"plane\":\"control\",\"subType\":\"state\",\"subFolder\":\"pointset\",\"subSetKey\":\"filter_differential_pressure_setpoint\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$STATE_QRY_TXN\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"query\"}}}"
-uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/state/pointset/filter_differential_pressure_setpoint" "$STATE_QRY_TXN" "$STATE_QRY_MSG" "$STATE_QRY_FILE"
+uufi_config_rpc "${UUFI_PRIV_ROOT}/r/$REGISTRY_ID/d/$DUT_ID/c/state/pointset/filter_differential_pressure_setpoint" "$STATE_QRY_TXN" "$STATE_QRY_MSG" "$STATE_QRY_FILE"
 SQ_PLANE=$(jq -r '.plane // empty' < "$STATE_QRY_FILE" 2>/dev/null || true)
 SQ_STATE=$(jq -r '.content.value_state // empty' < "$STATE_QRY_FILE" 2>/dev/null || true)
 SQ_VER=$(jq -r '.content.version // empty' < "$STATE_QRY_FILE" 2>/dev/null || true)
@@ -174,7 +180,7 @@ ERR_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$ERR_REPLY_FILE")
 NOW_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 BAD_CTRL_MSG="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"pointset\",\"deviceId\":\"$DUT_ID\",\"deviceRegistryId\":\"$REGISTRY_ID\",\"transactionId\":\"$ERR_TXN_ID\",\"publishTime\":\"$NOW_TS\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$NOW_TS\",\"control\":{\"action\":\"unsupported_action\"}}}"
-uufi_config_rpc "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$ERR_TXN_ID" "$BAD_CTRL_MSG" "$ERR_REPLY_FILE"
+uufi_config_rpc "${UUFI_PRIV_ROOT}/r/$REGISTRY_ID/d/$DUT_ID/c/config/pointset" "$ERR_TXN_ID" "$BAD_CTRL_MSG" "$ERR_REPLY_FILE"
 E_PLANE=$(jq -r '.plane // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
 E_RESULT=$(jq -r '.content.control.result // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
 E_LEVEL=$(jq -r '.content.control.status.level // empty' < "$ERR_REPLY_FILE" 2>/dev/null || true)
@@ -190,9 +196,13 @@ cp "$METADATA_FILE" "${METADATA_FILE}.bak"
 
 MODEL_REPLY_FILE=$(mktemp)
 TEMP_FILES+=("$MODEL_REPLY_FILE")
-echo "Subscribing to /uufi/r/$REGISTRY_ID/d/$DUT_ID/c/model/system..."
+ST_USER="${SITE_TRIGGER_USER:-$USER}"
+ST_PASS="${SITE_TRIGGER_PASS:-$PASS}"
+ST_MQTT_ARGS="-h $HOST -p $PORT -u $ST_USER -P $ST_PASS --cafile $CA_CERT --cert $SITE_MODEL/reflector/rsa_private.crt --key $SITE_MODEL/reflector/rsa_private.pem"
+MODEL_TOPIC="/uufi/p/site_trigger/r/$REGISTRY_ID/d/$DUT_ID/c/model/system"
+echo "Subscribing to $MODEL_TOPIC..."
 create_fifo MODEL_FIFO
-mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_model_sub" -t "/uufi/r/$REGISTRY_ID/d/$DUT_ID/c/model/system" -F "%p" > "$MODEL_FIFO" &
+mosquitto_sub $ST_MQTT_ARGS -i "site_trigger_model_sub" -t "$MODEL_TOPIC" -F "%p" > "$MODEL_FIFO" &
 MODEL_MOSQ_PID=$!
 BG_PIDS+=("$MODEL_MOSQ_PID")
 (
@@ -223,7 +233,7 @@ trap "GOT_MODEL=1" USR1
 sleep 2
 
 echo "Triggering System Model write using site_trigger..."
-$UDMI_ROOT/bin/site_trigger update "$SITE_MODEL" "$DUT_ID" "system_firmware" "v3" "mqtt://$USER:$PASS@$HOST:$PORT"
+$UDMI_ROOT/bin/site_trigger update "$SITE_MODEL" "$DUT_ID" "system_firmware" "v3" "mqtt://$ST_USER:$ST_PASS@$HOST:$PORT"
 
 echo "Waiting for System Model Write Control Ack on the bus..."
 TIMEOUT=30

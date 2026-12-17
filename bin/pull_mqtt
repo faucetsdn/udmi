@@ -83,6 +83,9 @@ mosquitto_sub $SERVER_OPTS -R -F "%j" -t $topic_filter_udmi -t $topic_filter_uuf
 
         if [[ $uufi_idx -ge 0 ]]; then
             base=$((uufi_idx + 1))
+            if [[ ${array[base]:-} == "p" ]]; then
+                base=$((base + 2))
+            fi
             if [[ ${array[base]:-} == "r" ]]; then
                 registryId=${array[base+1]:-}
                 base=$((base + 2))

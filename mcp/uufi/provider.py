@@ -36,6 +36,36 @@ VALID_PLANES = frozenset({"data", "control"})
 VALID_CONTROL_RESULTS = frozenset({"deleted", "missing", "conflict", "error"})
 SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 SUBSET_KEY_STRICT_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
+MAX_PRINCIPAL_LENGTH = 128
+PRINCIPAL_SNAKE_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
+PRINCIPAL_EMAIL_PATTERN = re.compile(
+    r"^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+)
+TOKEN_RENEWAL_FRACTION = 0.75
+
+
+def validate_principal(principal: str) -> str:
+    """Validates a canonical UUFI principal (lowercase email or snake_case, <= 128 chars)."""
+    if (
+        not isinstance(principal, str)
+        or not principal
+        or len(principal) > MAX_PRINCIPAL_LENGTH
+        or (
+            not PRINCIPAL_SNAKE_PATTERN.match(principal)
+            and not PRINCIPAL_EMAIL_PATTERN.match(principal)
+        )
+    ):
+        raise ValueError(
+            f"Invalid canonical UUFI principal {principal!r}; expected lowercase "
+            "snake_case or lowercase <local>@<domain> (max 128 chars)"
+        )
+    return principal
+
+
+def principal_to_slug(principal: str) -> str:
+    """Maps a canonical UUFI principal to its path-safe transport slug ('@' -> '~')."""
+    return validate_principal(principal).replace("@", "~")
 SCOPED_FOLDER_PATTERNS = {
     "pointset": SUBSET_KEY_STRICT_PATTERN,
     "discovery": SUBSET_KEY_STRICT_PATTERN,
@@ -88,6 +118,10 @@ class UUFIProvider:
         self.version: Optional[str] = None
         self.functions_min: Optional[int] = None
         self.functions_max: Optional[int] = None
+        self._auth_token: Optional[str] = None
+        self._auth_issued_at: Optional[float] = None
+        self._auth_expires_at: Optional[float] = None
+        self.auth_expires_at: Optional[str] = None
         self.offline_capture = offline_capture
 
         self.transport = "mqtt"
@@ -159,10 +193,11 @@ class UUFIProvider:
                 if parsed.username
                 else (client_id or "unknown")
             )
+            self.principal = validate_principal(user)
+            self.principal_slug = principal_to_slug(self.principal)
             self.pubsub_topic = path_segs[0] if path_segs else DEFAULT_PUBSUB_TOPIC
-            self.pubsub_subscription = f"{self.pubsub_topic}+{user}"
-            self.client_id = user
-            self.principal = f"{user}@"
+            self.pubsub_subscription = f"{self.pubsub_topic}+{self.principal_slug}"
+            self.client_id = self.principal_slug
             return
 
         if scheme not in ("mqtt", "mqtts"):
@@ -194,11 +229,17 @@ class UUFIProvider:
         self.prefix = raw_prefix.strip("/")
 
         nonce = uuid.uuid4().hex[:6]
-        base_name = client_id or f"uufi_mcp_{nonce}"
+        if client_id:
+            raw_principal = client_id
+        elif parsed.username:
+            raw_principal = urllib.parse.unquote(parsed.username).replace("~", "@")
+        else:
+            raw_principal = f"uufi_mcp_{nonce}"
+        self.principal = validate_principal(raw_principal)
+        self.principal_slug = principal_to_slug(self.principal)
         prefix_part = f"/{self.prefix}" if self.prefix else ""
         reg_part = f"/{self.active_registry}" if self.active_registry else ""
-        self.client_id = f"{prefix_part}{reg_part}/{base_name}"
-        self.principal = self.client_id
+        self.client_id = f"{prefix_part}{reg_part}/{self.principal_slug}"
 
     @staticmethod
     def _is_system_source(source: Optional[str]) -> bool:
@@ -271,6 +312,10 @@ class UUFIProvider:
             return None, None, None, None, None
 
         base = uufi_idx + 1
+        if base + 1 < len(parts) and parts[base] == "p":
+            if not parts[base + 1]:
+                return None, None, None, None, None
+            base += 2
         reg_id: Optional[str] = None
         dev_id: Optional[str] = None
         if base + 1 < len(parts) and parts[base] == "r":
@@ -301,15 +346,20 @@ class UUFIProvider:
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
         sub_set_key: Optional[str] = None,
+        private: bool = False,
     ) -> str:
         """Formats a UUFI topic label without rejecting invalid inbound segments."""
         prefix_seg = f"/{self.prefix}" if self.prefix else ""
+        priv_seg = f"/p/{self.principal_slug}" if private else ""
         suffix = f"/{sub_set_key}" if sub_set_key else ""
         if registry_id and device_id:
-            return f"{prefix_seg}/uufi/r/{registry_id}/d/{device_id}/c/{sub_type}/{sub_folder}{suffix}"
+            return (
+                f"{prefix_seg}/uufi{priv_seg}/r/{registry_id}/d/{device_id}"
+                f"/c/{sub_type}/{sub_folder}{suffix}"
+            )
         if registry_id:
-            return f"{prefix_seg}/uufi/r/{registry_id}/c/{sub_type}/{sub_folder}{suffix}"
-        return f"{prefix_seg}/uufi/c/{sub_type}/{sub_folder}{suffix}"
+            return f"{prefix_seg}/uufi{priv_seg}/r/{registry_id}/c/{sub_type}/{sub_folder}{suffix}"
+        return f"{prefix_seg}/uufi{priv_seg}/c/{sub_type}/{sub_folder}{suffix}"
 
     def get_topic(
         self,
@@ -318,6 +368,7 @@ class UUFIProvider:
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
         sub_set_key: Optional[str] = None,
+        private: bool = True,
     ) -> str:
         """Constructs a canonical leading-slash UUFI topic path."""
         self._validate_sub_folder(sub_folder)
@@ -330,6 +381,7 @@ class UUFIProvider:
             registry_id=registry_id,
             device_id=device_id,
             sub_set_key=sub_set_key,
+            private=private,
         )
 
     def create_envelope(
@@ -393,8 +445,30 @@ class UUFIProvider:
             envelope["subSetKey"] = sub_set_key
         if update_from is not None:
             envelope["updateFrom"] = update_from
+        is_session_query = (
+            plane == "control"
+            and sub_type == "config"
+            and sub_folder == "udmi"
+            and isinstance(content.get("control"), dict)
+            and content["control"].get("action") == "query"
+        )
+        if not is_session_query:
+            if self.is_connected and self.needs_token_renewal():
+                self.handshake()
+            if self._auth_token:
+                envelope["authToken"] = self._auth_token
 
         return envelope
+
+    def needs_token_renewal(self, now: Optional[float] = None) -> bool:
+        """Returns True when no token is held or >= 75% of its lifetime has elapsed."""
+        if not self._auth_token or self._auth_expires_at is None or self._auth_issued_at is None:
+            return True
+        current = time.time() if now is None else now
+        lifetime = self._auth_expires_at - self._auth_issued_at
+        if lifetime <= 0:
+            return True
+        return (current - self._auth_issued_at) >= lifetime * TOKEN_RENEWAL_FRACTION
 
     # --------------------------------------------------------------------------
     # Connection Lifecycle
@@ -492,8 +566,10 @@ class UUFIProvider:
             def _on_connect(c, userdata, flags, rc):
                 if rc == 0:
                     self.is_connected = True
-                    sub_filter = f"/{self.prefix}/uufi/#" if self.prefix else "/uufi/#"
-                    c.subscribe(sub_filter, qos=1)
+                    root = f"/{self.prefix}/uufi" if self.prefix else "/uufi"
+                    c.subscribe(f"{root}/p/{self.principal_slug}/#", qos=1)
+                    c.subscribe(f"{root}/r/#", qos=1)
+                    c.subscribe(f"{root}/c/#", qos=1)
                 else:
                     self.is_connected = False
 
@@ -656,6 +732,11 @@ class UUFIProvider:
         expected_prefix = f"/{self.prefix}/uufi/" if self.prefix else "/uufi/"
         if not isinstance(topic, str) or not topic.startswith(expected_prefix):
             return
+        rel = topic[len(expected_prefix):]
+        if rel.startswith("p/"):
+            rel_parts = rel.split("/", 2)
+            if len(rel_parts) < 3 or rel_parts[1] != self.principal_slug:
+                return
         (
             topic_reg,
             topic_dev,
@@ -926,6 +1007,30 @@ class UUFIProvider:
                         raise RuntimeError(
                             f"Invalid UUFI session reply payload: {resp_content!r}"
                         )
+                    auth = resp_content.get("auth")
+                    auth_token = auth.get("token") if isinstance(auth, dict) else None
+                    expires_at = auth.get("expires_at") if isinstance(auth, dict) else None
+                    if (
+                        not isinstance(auth_token, str)
+                        or not auth_token
+                        or not isinstance(expires_at, str)
+                        or not expires_at
+                    ):
+                        raise RuntimeError(
+                            "Invalid UUFI session reply: missing auth.token or auth.expires_at"
+                        )
+                    try:
+                        exp_ts = datetime.fromisoformat(
+                            expires_at.replace("Z", "+00:00")
+                        ).timestamp()
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"Invalid UUFI session reply auth.expires_at: {expires_at!r}"
+                        ) from exc
+                    self._auth_token = auth_token
+                    self._auth_issued_at = time.time()
+                    self._auth_expires_at = exp_ts
+                    self.auth_expires_at = expires_at
                     self.version = version
                     self.functions_min = functions_min
                     self.functions_max = functions_max
@@ -935,6 +1040,7 @@ class UUFIProvider:
                         "version": version,
                         "functions_min": functions_min,
                         "functions_max": functions_max,
+                        "auth_expires_at": expires_at,
                         "transaction_id": tx_id,
                         "reply_topic": topic,
                     }
@@ -1474,7 +1580,7 @@ class UUFIProvider:
                 raise ConnectionError("UUFI PubSub transport is not connected")
         elif self._mqtt_client and self.is_connected:
             raw_data = json.dumps(envelope)
-            inf = self._mqtt_client.publish(topic, raw_data, qos=1)
+            inf = self._mqtt_client.publish(topic, raw_data, qos=1, retain=False)
             inf.wait_for_publish(timeout=5.0)
         elif not self.offline_capture:
             raise ConnectionError(
