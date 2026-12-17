@@ -4,10 +4,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Dict, Optional
 
 from ._base import DataModel
 
 
 @dataclass
 class FamilyLocalnetConfig(DataModel):
-    pass
+    """
+    Local network configuration parameters for a family or named network
+    """
+
+    family: Optional[str] = None
+    addr: Optional[str] = None
+    network: Optional[str] = None
+    adjunct: Optional[Dict[str, str]] = None

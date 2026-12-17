@@ -12,7 +12,7 @@ import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 /**
  * Localnet Config
  * <p>
- * Currently unused: request local network configuration
+ * Local network configuration
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -40,11 +40,11 @@ public class LocalnetConfig {
     @JsonPropertyDescription("Address family config for reporting.")
     public HashMap<String, FamilyLocalnetConfig> families;
     /**
-     * Network address family config for reporting.
+     * Named local network configurations.
      * 
      */
     @JsonProperty("networks")
-    @JsonPropertyDescription("Network address family config for reporting.")
+    @JsonPropertyDescription("Named local network configurations.")
     public HashMap<String, FamilyLocalnetConfig> networks;
 
     @Override

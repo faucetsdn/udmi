@@ -73,6 +73,14 @@ specifies any information necessary either for the initial (manual) configuratio
 ongoing validation of operation. E.g., if a gateway device has a unique MAC address used for local
 communications, it would be indicated here.
 
+Additionally, a gateway's [🧬`localnet.networks`](../../gencode/docs/metadata.html#localnet) map
+declares the named local networks and leading-dot domain suffixes available to its proxied child
+devices:
+* **Single-label keys** (e.g., `modbus_rtu_1` or `localhost`) match single-label `<addr>` authorities by exact string equality (`addr.equals(key)`). Single-label entries must declare a `family` (and for `modbus`, `adjunct.protocol` such as `RTU`, `ASCII`, or `TCP`); empty single-label entries are rejected.
+* **Leading-dot domain suffix keys** (e.g., `.google.com` or `.local`) match canonical lowercase multi-label FQDN `<addr>` authorities by strict suffix match (`addr.endsWith(key)`).
+* Each `metadata.localnet.networks` entry (including `family`, `addr`, `network`, and `adjunct`) is delivered to the gateway in `config.localnet.networks`.
+* See [Family Providers](family_providers.md) for the complete `<addr>` classification and network-matching rules.
+
 ## Proxy Device Operation
 
 Proxy devices are those that have a logical cloud device entry (in a registry),
@@ -119,6 +127,6 @@ The [🧬`localnet` block](../../gencode/docs/metadata.html#localnet) within the
 describes a device's local network topology and parameters—including optional protocol address
 `families`, an upstream physical `parent` connection (such as a `hardwired` controller link where
 no fieldbus protocol address applies), and/or named local `networks`. This information is used for
-initial programming, validation, and config generation (generating `config.localnet` only when
-`families` is specified); the gateway implementation itself does not directly consume this metadata
-block.
+initial programming, validation, and config generation (generating `config.localnet` when
+`families` or `networks` is specified); the gateway implementation itself does not directly consume
+this metadata block.

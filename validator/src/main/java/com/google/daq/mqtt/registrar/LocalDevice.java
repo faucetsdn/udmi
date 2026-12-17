@@ -93,6 +93,7 @@ import udmi.schema.Credential;
 import udmi.schema.Envelope;
 import udmi.schema.Envelope.SubFolder;
 import udmi.schema.Envelope.SubType;
+import udmi.schema.FamilyLocalnetModel;
 import udmi.schema.GatewayModel;
 import udmi.schema.Metadata;
 import udmi.schema.PointPointsetModel;
@@ -282,6 +283,10 @@ class LocalDevice implements SiteDevice {
         && metadata.gateway.target != null
         && Boolean.TRUE.equals(metadata.gateway.target.vendor_ref);
 
+    String gatewayId = catchToNull(() -> metadata.gateway.gateway_id);
+    Map<String, FamilyLocalnetModel> gatewayNetworks = catchToNull(() ->
+        siteModel.loadDeviceMetadata(gatewayId).localnet.networks);
+
     for (Map.Entry<String, PointPointsetModel> entry : metadata.pointset.points.entrySet()) {
       PointPointsetModel pointModel = entry.getValue();
       if (pointModel == null) {
@@ -312,6 +317,9 @@ class LocalDevice implements SiteDevice {
             namedFamilies.get(targetFamily).validateUrl(fullUrl);
           } else {
             throw new RuntimeException("Unknown protocol family in URL: " + targetFamily);
+          }
+          if (siteModel != null && gatewayId != null) {
+            FamilyProvider.validateUrlNetwork(fullUrl, gatewayNetworks);
           }
         } catch (Exception e) {
           validationErrors.add(new RuntimeException(
@@ -427,6 +435,10 @@ class LocalDevice implements SiteDevice {
           FamilyProvider.NAMED_FAMILIES.get(family).validateModel(familyModel);
         }
       });
+    }
+    if (metadataObject != null && metadataObject.localnet != null
+        && metadataObject.localnet.networks != null) {
+      metadataObject.localnet.networks.forEach(FamilyProvider::validateGatewayNetwork);
     }
   }
 
