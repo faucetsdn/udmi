@@ -100,8 +100,7 @@
         "pointset",
         "validation",
         "blobset",
-        "monitoring",
-        "streams"
+        "monitoring"
       ]
     },
     "subType": {
