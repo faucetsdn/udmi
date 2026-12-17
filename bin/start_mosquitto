@@ -240,8 +240,8 @@ $MOSQUITTO_CTRL addRoleACL service publishClientSend 'reflect' allow || true
 $MOSQUITTO_CTRL addClientRole $AUTH_USER service || true
 
 $MOSQUITTO_CTRL createRole uufi || true
-$MOSQUITTO_CTRL addRoleACL uufi subscribePattern '/uufi/#' allow || true
-$MOSQUITTO_CTRL addRoleACL uufi publishClientSend '/uufi/#' allow || true
+$MOSQUITTO_CTRL addRoleACL uufi subscribePattern '/uufi/r/#' allow || true
+$MOSQUITTO_CTRL addRoleACL uufi subscribePattern '/uufi/c/#' allow || true
 
 $MOSQUITTO_CTRL createClient rocket -p monkey 2>/dev/null || true
 $MOSQUITTO_CTRL addClientRole rocket service 2>/dev/null || true

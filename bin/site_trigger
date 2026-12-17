@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from urllib.parse import urlparse
 
 # Usage: bin/site_trigger <action> <site_path> <device_id> <blob_id> <version>
@@ -129,30 +131,21 @@ payload = {
     }
 }
 
-# Publish the registry and device-scoped model/system message over the UUFI bus
-topic = f"/uufi/r/{registry_id}/d/{device_id}/c/model/system"
-if url.path and url.path != "/":
-  prefix = url.path.strip("/")
-  topic = f"/{prefix}/uufi/r/{registry_id}/d/{device_id}/c/model/system"
+# Build shared MQTT auth/TLS arguments for handshake and publish
+principal = "site_trigger"
+prefix = url.path.strip("/") if (url.path and url.path != "/") else ""
+uufi_root = f"/{prefix}/uufi" if prefix else "/uufi"
+hs_topic = f"{uufi_root}/p/{principal}/c/config/udmi"
+topic = f"{uufi_root}/p/{principal}/r/{registry_id}/d/{device_id}/c/model/system"
 
-# Use mosquitto_pub to publish the message
-cmd = [
-    "mosquitto_pub",
-    "-h", host,
-    "-p", str(port),
-    "-t", topic,
-    "-m", json.dumps(payload)
-]
-
-if registry_id:
-  cmd.extend(["-i", f"/uufi/{registry_id}/client"])
+common_args = ["-h", host, "-p", str(port)]
 
 # Add credentials if username/password are in conn_spec,
 # otherwise derive from key if available.
 if url.username:
-  cmd.extend(["-u", url.username])
+  common_args.extend(["-u", url.username])
   if url.password:
-    cmd.extend(["-P", url.password])
+    common_args.extend(["-P", url.password])
 else:
   # Check if reflector/rsa_private.pkcs8 exists
   key_path = os.path.join(site_path, "reflector", "rsa_private.pkcs8")
@@ -167,8 +160,7 @@ else:
       registry_id_with_suffix = registry_id + suffix
       derived_username = f"/r/UDMI-REFLECT/d/{registry_id_with_suffix}"
       print(f"Using derived credentials for user: {derived_username}")
-      cmd.extend(["-u", derived_username])
-      cmd.extend(["-P", derived_password])
+      common_args.extend(["-u", derived_username, "-P", derived_password])
     except OSError as e:
       print(
           f"Warning: Failed to derive credentials from key: {e}",
@@ -178,13 +170,74 @@ else:
 # Attach mTLS certificates and keys directly from site model if available.
 ca_cert = os.path.join(site_path, "reflector", "ca.crt")
 if os.path.exists(ca_cert):
-  cmd.extend(["--cafile", ca_cert])
+  common_args.extend(["--cafile", ca_cert])
 client_cert = os.path.join(site_path, "reflector", "rsa_private.crt")
 if os.path.exists(client_cert):
-  cmd.extend(["--cert", client_cert])
+  common_args.extend(["--cert", client_cert])
 client_key = os.path.join(site_path, "reflector", "rsa_private.pem")
 if os.path.exists(client_key):
-  cmd.extend(["--key", client_key])
+  common_args.extend(["--key", client_key])
+
+# Acquire a short-lived UUFI authToken via the config/udmi session query.
+hs_txn = f"TXN-HS-{os.urandom(4).hex()}"
+hs_msg = {
+    "plane": "control",
+    "subType": "config",
+    "subFolder": "udmi",
+    "transactionId": hs_txn,
+    "publishTime": now_utc_str,
+    "source": principal,
+    "principal": principal,
+    "content": {
+        "version": "1.5.7",
+        "timestamp": now_utc_str,
+        "control": {"action": "query"},
+    },
+}
+auth_token = None
+with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as hs_file:
+  sub_proc = subprocess.Popen(
+      ["mosquitto_sub", *common_args, "-i", f"site_trigger_hs_{os.getpid()}",
+       "-t", hs_topic, "-F", "%p"],
+      stdout=hs_file,
+  )
+  try:
+    time.sleep(1)
+    subprocess.run(
+        ["mosquitto_pub", *common_args, "-i", f"site_trigger_hsp_{os.getpid()}",
+         "-t", hs_topic, "-m", json.dumps(hs_msg)],
+        check=True,
+    )
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline and not auth_token:
+      hs_file.seek(0)
+      for line in hs_file:
+        try:
+          frame = json.loads(line)
+        except json.JSONDecodeError:
+          continue
+        if frame.get("source") == "udmis" and frame.get("transactionId") == hs_txn:
+          auth_token = (frame.get("content") or {}).get("auth", {}).get("token")
+          break
+      if not auth_token:
+        time.sleep(0.2)
+  finally:
+    sub_proc.terminate()
+    try:
+      sub_proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+      sub_proc.kill()
+
+if not auth_token:
+  print(f"Error: Timed out acquiring UUFI authToken on {hs_topic}", file=sys.stderr)
+  sys.exit(1)
+
+payload["authToken"] = auth_token
+
+# Use mosquitto_pub to publish the message
+cmd = ["mosquitto_pub", *common_args, "-t", topic, "-m", json.dumps(payload)]
+if registry_id:
+  cmd.extend(["-i", f"/uufi/{registry_id}/client"])
 
 print(f"Publishing model/system update to {topic}...")
 try:

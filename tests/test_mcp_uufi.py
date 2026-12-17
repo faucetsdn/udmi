@@ -70,7 +70,17 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(p_ps.project_id, "my-gcp-project")
         self.assertEqual(p_ps.pubsub_topic, "custom_uufi")
         self.assertEqual(p_ps.pubsub_subscription, "custom_uufi+app_ctrl")
-        self.assertEqual(p_ps.principal, "app_ctrl@")
+        self.assertEqual(p_ps.principal, "app_ctrl")
+
+        p_ps_sa = UUFIProvider(
+            project_spec="pubsub://app%40proj.iam.gserviceaccount.com@my-gcp-project/udmi_uufi",
+            auto_connect=False,
+        )
+        self.assertEqual(p_ps_sa.principal, "app@proj.iam.gserviceaccount.com")
+        self.assertEqual(p_ps_sa.principal_slug, "app~proj.iam.gserviceaccount.com")
+        self.assertEqual(
+            p_ps_sa.pubsub_subscription, "udmi_uufi+app~proj.iam.gserviceaccount.com"
+        )
 
         for bad_spec in (
             "//mqtt/localhost:18833",
@@ -125,18 +135,23 @@ class TestUUFIProvider(unittest.TestCase):
 
     def test_topic_formatting_and_subfolder_allowlist(self):
         """Verifies canonical topic formatting and rejection of nonexistent 'status' subFolder."""
-        self.assertEqual(self.provider.get_topic("config", "udmi"), "/uufi/c/config/udmi")
+        self.assertEqual(
+            self.provider.get_topic("config", "udmi"), "/uufi/p/test_client/c/config/udmi"
+        )
+        self.assertEqual(
+            self.provider.get_topic("config", "udmi", private=False), "/uufi/c/config/udmi"
+        )
         self.assertEqual(
             self.provider.get_topic(
                 "config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="zone_temp"
             ),
-            "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+            "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
         )
         self.assertEqual(
             self.provider.get_topic(
                 "state", "blobset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="_iot_endpoint_config"
             ),
-            "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/state/blobset/_iot_endpoint_config",
+            "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/state/blobset/_iot_endpoint_config",
         )
         with self.assertRaises(ValueError):
             self.provider.get_topic("events", "status", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
@@ -148,13 +163,16 @@ class TestUUFIProvider(unittest.TestCase):
             )
 
         p_multi = UUFIProvider(
-            project_spec="mqtt://localhost:18833/org/env/team/", auto_connect=False
+            project_spec="mqtt://localhost:18833/org/env/team/",
+            client_id="multi_client",
+            auto_connect=False,
         )
         t_multi = p_multi.get_topic(
             "config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="zone_temp"
         )
         self.assertEqual(
-            t_multi, "/org/env/team/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp"
+            t_multi,
+            "/org/env/team/uufi/p/multi_client/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
         )
         self.assertEqual(
             UUFIProvider._parse_uufi_topic_segments(t_multi),
@@ -214,7 +232,7 @@ class TestUUFIProvider(unittest.TestCase):
         def _reply():
             time.sleep(0.05)
             sent = self.provider.get_published_messages()[-1]
-            self.assertEqual(sent["topic"], "/uufi/c/config/udmi")
+            self.assertEqual(sent["topic"], "/uufi/p/test_client/c/config/udmi")
             req = sent["envelope"]
             self.assertEqual(req["plane"], "control")
             self.assertEqual(req["subType"], "config")
@@ -241,6 +259,10 @@ class TestUUFIProvider(unittest.TestCase):
                             "functions_min": 9,
                             "functions_max": 12,
                         },
+                        "auth": {
+                            "token": "opaque-test-token-123",
+                            "expires_at": "2030-01-01T00:00:00Z",
+                        },
                     },
                 },
             )
@@ -257,7 +279,26 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(res["functions_max"], 12)
         self.assertEqual(self.provider.health()["version"], "1.5.7")
         self.assertNotIn("uufi_version", self.provider.health())
-        self.assertEqual(res["reply_topic"], "/uufi/c/config/udmi")
+        self.assertEqual(res["reply_topic"], "/uufi/p/test_client/c/config/udmi")
+        self.assertEqual(res["auth_expires_at"], "2030-01-01T00:00:00Z")
+        self.assertNotIn("token", res)
+        self.assertNotIn("authToken", res)
+        l2_env = self.provider.create_envelope(
+            sub_type="config",
+            sub_folder="pointset",
+            registry_id="ZZ-TRI-FECTA",
+            device_id="AHU-1",
+            inner_payload={"control": {"action": "query"}},
+            plane="control",
+        )
+        self.assertEqual(l2_env["authToken"], "opaque-test-token-123")
+        hs_env = self.provider.create_envelope(
+            sub_type="config",
+            sub_folder="udmi",
+            inner_payload={"control": {"action": "query"}},
+            plane="control",
+        )
+        self.assertNotIn("authToken", hs_env)
         self.assertIn("transaction_id", res)
         self.assertEqual(self.provider.poll_events()["events"], [])
 
@@ -453,7 +494,9 @@ class TestUUFIProvider(unittest.TestCase):
             time.sleep(0.05)
             sent = self.provider.get_published_messages()[-1]
             req = sent["envelope"]
-            self.assertEqual(sent["topic"], "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/localnet")
+            self.assertEqual(
+                sent["topic"], "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/config/localnet"
+            )
             self.assertEqual(req["plane"], "control")
             self.assertNotIn("subSetKey", req)
             self.provider.inject_inbound_message(
@@ -493,7 +536,8 @@ class TestUUFIProvider(unittest.TestCase):
             sent = self.provider.get_published_messages()[-1]
             req = sent["envelope"]
             self.assertEqual(
-                sent["topic"], "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/state/pointset/zone_temp"
+                sent["topic"],
+                "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/state/pointset/zone_temp",
             )
             self.provider.inject_inbound_message(
                 sent["topic"],
@@ -546,7 +590,7 @@ class TestUUFIProvider(unittest.TestCase):
                     "transactionId": attrs["transactionId"],
                     "updateFrom": "0",
                     "source": "udmis",
-                    "principal": "app@",
+                    "principal": "app",
                     "publishTime": "2026-12-05T00:00:05Z",
                 },
                 {

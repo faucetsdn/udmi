@@ -70,18 +70,19 @@ UUFI clients use RFC 3986 URIs with scheme `mqtt://`, `mqtts://`, or `pubsub://`
 
 #### PubSub (`pubsub://`)
 - **Host:** GCP Project ID.
-- **User:** Maps to subscription suffix and `principal` (`{user}@`, default `unknown@`).
-- **Path:** Optional single segment naming the root topic (default: `udmi_uufi`).
-- **Subscription:** `{topic}+{user}`. Subscriptions should filter for messages where `principal` matches the caller or is absent.
+- **User:** Canonical UUFI `principal` (lowercase `<local>@<domain>` or `snake_case`, default `unknown`). Its transport slug `{slug}` replaces `@` with `~`.
+- **Path:** Optional single segment naming the inbound root topic (default: `udmi_uufi`, client publish-only). Outbound System replies and broadcasts are published exclusively to `{topic}_out` (default: `udmi_uufi_out`, no direct client IAM).
+- **Subscription:** `{topic}+{slug}` attached to `{topic}_out`, filtered with `attributes.principal = "<principal>" OR NOT attributes:principal`.
 - **Verbatim Attributes:** The UUFI PubSub ingress pipe does not rewrite `source` (no `pubsub+` prefix) and does not synthesize missing `publishTime` or `transactionId` attributes. Required envelope fields are identical to MQTT.
-- **Authentication:** Managed out-of-band via Cloud IAM and Application Default Credentials (ADC).
+- **Authentication:** Subscription access is provisioned out-of-band via Cloud IAM and Application Default Credentials (ADC) (see `bin/uufi_principal`), and bootstraps per-message `authToken` proof-of-read authentication (Section 3).
 
 #### MQTT and MQTTS (`mqtt://`, `mqtts://`)
 - **TLS:** `mqtts://` (and TLS-enabled ports such as `8883`) MUST enforce server certificate verification (`CERT_REQUIRED`) against the configured CA certificate (`ca.crt` or system trust store), with mutual TLS client certificates where provisioned. Disabling certificate or hostname verification is prohibited.
-- **Topic Structure:** `[/{prefix}]/uufi/[r/{deviceRegistryId}/[d/{deviceId}/]]c/{subType}/{subFolder}[/{subSetKey}]`
+- **Topic Structure:**
+  - **Principal-private (bidirectional):** `[/{prefix}]/uufi/p/{slug}/[r/{deviceRegistryId}/[d/{deviceId}/]]c/{subType}/{subFolder}[/{subSetKey}]` for all client requests (session queries, Layer 2 queries/writes) and unicast System replies (`principal` set). Each client's broker ACL grants publish and subscribe only to its own `{slug}` topic hierarchy; `{slug}` MUST match `envelope.principal` with `@` replaced by `~`.
+  - **Shared broadcast (outbound only):** `[/{prefix}]/uufi/[r/{deviceRegistryId}/[d/{deviceId}/]]c/{subType}/{subFolder}[/{subSetKey}]` for unsolicited System broadcasts (`principal` absent). Client broadcast ACLs MUST subscribe to `[/{prefix}]/uufi/r/#` and `[/{prefix}]/uufi/c/#` (never blanket `/uufi/#`).
   - Every topic MUST begin with `/` and include both a valid `subType` and a valid `subFolder` enum value, with an optional non-empty trailing `subSetKey`.
   - Unrecognized `subType` or `subFolder` segments (and malformed topic paths) are dropped at ingress without reply.
-  - Principal-scoped topic hierarchies (such as `/uufi/p/{principal}/...`) are prohibited.
 - **Prefix Isolation:** When a prefix is configured (single or multi-segment), all subscriptions and publications MUST stay strictly inside `/{prefix}/uufi/#`. Messages outside the configured prefix are dropped.
 - **Client ID Format:** `[/{prefix}]/{registry_id}/{client_id}` (or `[/{prefix}]/{client_id}` when registry-less). Clients MAY append a random alphanumeric suffix to ensure broker-level uniqueness.
 - **Retention Prohibition:** UUFI `config/*` requests, Success Acks, and Control Acks MUST NOT set the MQTT `retain` flag.
@@ -92,30 +93,35 @@ All identifiers MUST satisfy `schema/envelope.json` and exclude `/`, `\`, `+`, `
 - **`deviceId`:** `^[A-Z]{2,6}-[1-9][0-9]*$` (e.g., `AHU-1`, `GAT-12`).
 - **`deviceRegistryId`:** `^[a-zA-Z][-a-zA-Z0-9._+~%]*[a-zA-Z0-9]$` (with `+` disallowed on UUFI segments; e.g., `ZZ-TRI-FECTA`).
 - **`subSetKey`:** `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` for `pointset` and `discovery`; `^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$` for `blobset` (permitting system keys such as `_iot_endpoint_config`).
-- **`principal`:** `^/?[a-zA-Z0-9][a-zA-Z0-9._/@:~-]{0,127}$` (supports bare IDs, `user@`, `user@domain`, IAM prefixes, and `/`-delimited MQTT client paths; rejects white space, `+`, `#`, `\`, and control characters).
+- **`principal`:** On UUFI, MUST be a canonical lowercase email (`<local>@<domain>`, such as a GCP service account) or lowercase `snake_case` identifier (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`), at most 128 characters. Its transport slug `{slug}` replaces `@` with `~`. (`schema/envelope.json` retains the broader pattern `^/?[a-zA-Z0-9][a-zA-Z0-9._/@:~-]{0,127}$` for non-UUFI reflector envelopes.)
 
 ## 3. Session & Readiness Query
 
-UUFI uses a single-channel control query on `[/{prefix}]/uufi/c/config/udmi` (replacing any legacy multi-channel `state/udmi` handshake):
+UUFI uses a single-channel control query on `[/{prefix}]/uufi/p/{slug}/c/config/udmi` (or `udmi_uufi` on PubSub, replacing any legacy multi-channel `state/udmi` handshake) to verify readiness and obtain a short-lived opaque `authToken`:
 
 ```
  [ Client ]                                                   [ System (udmis) ]
      │                                                                │
      │─── (1) plane: "control", control.action: "query" ─────────────►│
-     │    Channel: [/{prefix}]/uufi/c/config/udmi                     │
+     │    Channel: [/{prefix}]/uufi/p/{slug}/c/config/udmi            │
      │    Required: plane, subType, subFolder, principal,             │
      │              transactionId, source, publishTime                │
      │                                                                │
      │◄── (2) plane: "data", schema/config_udmi.json ─────────────────│
-     │    Channel: [/{prefix}]/uufi/c/config/udmi                     │
+     │    Channel: [/{prefix}]/uufi/p/{slug}/c/config/udmi            │
      │    Envelope: source="udmis", matching principal & transactionId│
-     │    Body: { timestamp, version, setup: { functions_min, max } } │
+     │    Body: { timestamp, version, setup: { functions_min, max },  │
+     │            auth: { token, expires_at } }                       │
      ▼                                                                ▼
 ```
 
 - Session queries MUST omit `deviceRegistryId`, `deviceId`, and `subSetKey`.
 - `principal` and `transactionId` are mandatory; there is no fallback from `principal` to `source`.
 - Only the central System responds to session queries. Clients correlate replies strictly by `source == "udmis"`, `principal`, and `transactionId`, and verify compatibility against `[setup.functions_min, setup.functions_max]`.
+- **Principal Authentication (`authToken`):** Enforcement is always on when UUFI is enabled (UDMIS requires the `UUFI_AUTH_KEY` environment variable, standard Base64 decoding to at least 32 bytes, and fails fast if missing; `bin/start_udmis` generates a local key under `var/uufi_auth.key`). The session query reply returns a 24-hour opaque bearer token in `auth.token` (at most 1024 bytes) and its RFC 3339 UTC `auth.expires_at`. Clients keep the token in memory, never parse or log it, renew proactively at 75% of its lifetime (18 hours), and attach it verbatim as `envelope.authToken` on every Layer 2 request.
+  - Missing, malformed, forged, or mismatched-`principal`/topic tokens (and MQTT client messages on shared broadcast topics) are **silently dropped** without reply.
+  - Authentic tokens past `expires_at + 30s` are rejected with `plane: "control"`, `control.result: "error"`, `status.level: 500`, and `status.category: "system.auth.fail"`.
+  - Use `bin/uufi_principal <project_spec> <create|get|list|update|delete|verify> [principal] [options]` to manage principals and verify live `authToken` enforcement on `//mqtt/...` and `//pubsub/...`.
 
 ## 4. Message Encapsulation & Scoped Semantics
 
@@ -126,9 +132,9 @@ UUFI uses a single-channel control query on `[/{prefix}]/uufi/c/config/udmi` (re
 | **PubSub** | `PubsubMessage.attributes` | `PubsubMessage.data` (`UTF-8` JSON object) |
 | **MQTT** | Root JSON wrapper object | `content` key (JSON object; mutually exclusive with Base64 `payload`) |
 
-- **Identical Required Client Envelope Fields (MQTT and PubSub):** `plane`, `subType`, `subFolder`, `principal`, `transactionId`, `source`, and `publishTime` (strict RFC 3339 UTC ending with `Z`), plus `deviceRegistryId` on all channels except `subFolder: "udmi"`, and `deviceId` / `subSetKey` whenever addressing a device or scoped entry. `projectId` is optional on MQTT (no default value is required or injected). `transactionParts` is optional on both transports (see [Section 7](#7-reliability--delivery-semantics)).
+- **Identical Required Client Envelope Fields (MQTT and PubSub):** `plane`, `subType`, `subFolder`, `principal`, `transactionId`, `source`, and `publishTime` (strict RFC 3339 UTC ending with `Z`), plus `authToken` on all Layer 2 requests (omitted on the `config/udmi` session query), `deviceRegistryId` on all channels except `subFolder: "udmi"`, and `deviceId` / `subSetKey` whenever addressing a device or scoped entry. `projectId` is optional on MQTT (no default value is required or injected). `transactionParts` is optional on both transports (see [Section 7](#7-reliability--delivery-semantics)).
 - **MQTT Header Duplication:** On MQTT, `subType`, `subFolder`, `deviceRegistryId`, `deviceId`, and `subSetKey` in the JSON wrapper MUST match the MQTT topic path exactly (neither omitted nor extra). Using `payload` instead of `content` on MQTT is rejected.
-- **Outbound System Envelopes:** Always set `plane` (`"data"` or `"control"`), `source: "udmis"`, and UTC `Z` `publishTime`. Request replies copy the caller's `principal` and `transactionId`; unsolicited broadcasts omit `principal`.
+- **Outbound System Envelopes:** Always set `plane` (`"data"` or `"control"`), `source: "udmis"`, and UTC `Z` `publishTime`, and never include `authToken`. Request replies copy the caller's `principal` and `transactionId`; unsolicited broadcasts omit `principal`.
 
 ### 4.2. Scoped Full-Replacement Configuration Semantics
 

@@ -73,6 +73,11 @@
       "type": "string",
       "pattern": "^/?[a-zA-Z0-9][a-zA-Z0-9._/@:~-]{0,127}$"
     },
+    "authToken": {
+      "description": "Short-lived opaque bearer token authenticating the envelope principal on inbound Layer 2 UUFI messages. Must never appear on outbound messages.",
+      "type": "string",
+      "maxLength": 1024
+    },
     "publishTime": {
       "type": "string",
       "format": "date-time"

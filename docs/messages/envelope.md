@@ -43,6 +43,9 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
     optional leading underscore accommodates system blob keys (such as `_iot_endpoint_config`);
     `pointset` and `discovery` keys must start with a lowercase letter
     (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`).
+* **`authToken`**: Optional opaque bearer token string (at most 1024 characters) authenticating
+  `principal` on inbound Layer 2 UUFI messages. Issued in `config_udmi.auth.token` during the
+  `config/udmi` session query; stripped on ingress and never emitted on outbound envelopes.
 * **`transactionParts`**: Optional positive decimal integer string matching `^[1-9][0-9]*$` (for
   example, `"2"`) declaring the total number of distinct parts grouped under the same immutable
   `transactionId` as a single atomic unit (shared across multi-part discovery scans and UUFI

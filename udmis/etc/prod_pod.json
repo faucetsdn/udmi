@@ -65,12 +65,12 @@
     "uufi": {
       "recv_id": "${UDMI_PREFIX}udmi_uufi-udmis",
       "send_id": "${UDMI_PREFIX}udmi_target",
-      "side_id": "${UDMI_PREFIX}udmi_uufi",
+      "side_id": "${UDMI_PREFIX}udmi_uufi_out",
       "enabled": "${UDMI_UUFI}"
     },
     "uufi_stream": {
       "recv_id": "${UDMI_PREFIX}udmi_target-uufi",
-      "send_id": "${UDMI_PREFIX}udmi_uufi",
+      "send_id": "${UDMI_PREFIX}udmi_uufi_out",
       "enabled": "${UDMI_UUFI}"
     },
     "distributor": {

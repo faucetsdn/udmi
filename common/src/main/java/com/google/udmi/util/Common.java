@@ -63,6 +63,7 @@ public abstract class Common {
   public static final String PLANE_DATA = "data";
   public static final String PLANE_CONTROL = "control";
   public static final String UPDATE_FROM_KEY = "updateFrom";
+  public static final String AUTH_TOKEN_KEY = "authToken";
   public static final String PRINCIPAL_KEY = "principal";
   public static final String DEVICE_GUID_KEY = "deviceGuid";
   public static final String DEVICE_NUM_KEY = "deviceNumId";

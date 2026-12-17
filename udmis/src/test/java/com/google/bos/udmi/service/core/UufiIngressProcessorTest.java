@@ -24,6 +24,11 @@ import com.google.bos.udmi.service.messaging.impl.MessageDispatcherImpl;
 import com.google.bos.udmi.service.pod.ContainerBase;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.udmi.util.JsonUtil;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,8 +59,19 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
   private static final String REG = "ZZ-TRI-FECTA";
   private static final String DEV = "AHU-1";
   private static final String TS = "2026-12-05T10:00:00Z";
-  private static final String CLIENT_PRINCIPAL = "/org/ZZ-TRI-FECTA/client_1";
+  private static final String CLIENT_PRINCIPAL = "client_1";
   private static final String PS_PRINCIPAL = "app_ctrl@example.com";
+  private static final byte[] TEST_KEY =
+      "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
+  private static final Instant TEST_NOW = Instant.parse("2026-12-05T10:00:00Z");
+  private static final UufiAuthenticator TEST_AUTH =
+      new UufiAuthenticator(TEST_KEY, Clock.fixed(TEST_NOW, ZoneOffset.UTC));
+
+  @Override
+  protected ProcessorBase getProcessor(EndpointConfiguration config,
+      Class<? extends ProcessorBase> clazz) {
+    return new UufiIngressProcessor(config, UufiAuthorizer.DEFAULT, TEST_AUTH);
+  }
 
   /**
    * Initialize test processor instance before each test.
@@ -91,12 +107,18 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
 
   private static Envelope topicEnv(SubType type, SubFolder folder, String reg, String dev,
       String subSetKey) {
+    return topicEnv(type, folder, reg, dev, subSetKey, CLIENT_PRINCIPAL);
+  }
+
+  private static Envelope topicEnv(SubType type, SubFolder folder, String reg, String dev,
+      String subSetKey, String topicPrincipal) {
     Envelope env = new Envelope();
     env.subType = type;
     env.subFolder = folder;
     env.deviceRegistryId = reg;
     env.deviceId = dev;
     env.subSetKey = subSetKey;
+    env.principal = topicPrincipal;
     return env;
   }
 
@@ -127,6 +149,12 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     }
     if (principal != null) {
       frame.put("principal", principal);
+      boolean isSessionQuery = "control".equals(plane)
+          && "config".equals(type) && "udmi".equals(folder);
+      if (!isSessionQuery && !"udmis".equals(source)
+          && UufiAuthenticator.isCanonicalPrincipal(principal)) {
+        frame.put("authToken", TEST_AUTH.mint(principal).token());
+      }
     }
     if (source != null) {
       frame.put("source", source);
@@ -234,6 +262,15 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertFalse(setup.containsKey("hostname"));
     assertFalse(setup.containsKey("deployed_by"));
     assertNotNull(body.get("timestamp"));
+    assertNull(ok.getKey().authToken);
+    assertFalse(ok.getValue().containsKey("authToken"));
+    Map<String, Object> auth = (Map<String, Object>) body.get("auth");
+    assertNotNull(auth, "Session query reply must include auth block");
+    String issuedToken = (String) auth.get("token");
+    assertNotNull(issuedToken);
+    assertNotNull(auth.get("expires_at"));
+    assertEquals(UufiAuthenticator.Status.VALID,
+        TEST_AUTH.verify(issuedToken, CLIENT_PRINCIPAL).status());
 
     Map<String, Object> badRegCtrl =
         (Map<String, Object>) ((Map<String, Object>) replies.get("UUFI:sess-bad-reg")
@@ -285,6 +322,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
               + "\"deviceRegistryId\":\"ZZ-TRI-FECTA\",\"deviceId\":\"AHU-1\","
               + "\"subSetKey\":\"zone_temp\",\"transactionId\":\"UUFI:w4-null\","
               + "\"principal\":\"" + CLIENT_PRINCIPAL + "\",\"source\":\"c1\","
+              + "\"authToken\":\"" + TEST_AUTH.mint(CLIENT_PRINCIPAL).token() + "\","
               + "\"publishTime\":\"" + TS + "\",\"content\":{\"set_value\":null}}",
           "UUFI:w4-null");
 
@@ -359,6 +397,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
       assertFalse(envMap.containsKey("updateFrom"));
       assertFalse(envMap.containsKey("content"));
       assertFalse(envMap.containsKey("subSetKey"));
+      assertFalse(envMap.containsKey("authToken"));
     }
   }
 
@@ -489,7 +528,8 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     cfg.recv_id = inTopic;
     cfg.send_id = busTopic;
     cfg.side_id = sideTopic;
-    UufiIngressProcessor psProc = new UufiIngressProcessor(cfg, (principal, env, action) -> { });
+    UufiIngressProcessor psProc =
+        new UufiIngressProcessor(cfg, (principal, env, action) -> { }, TEST_AUTH);
     psProc.setPubSubProtocolForTest(true);
 
     EndpointConfiguration busCfg = new EndpointConfiguration();
@@ -527,6 +567,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
       evEnv.deviceRegistryId = REG;
       evEnv.deviceId = DEV;
       evEnv.principal = PS_PRINCIPAL;
+      evEnv.authToken = TEST_AUTH.mint(PS_PRINCIPAL).token();
       evEnv.source = "app-ctrl";
       evEnv.transactionId = "UUFI:ps-ev-1";
       evEnv.publishTime = JsonUtil.getDate(TS);
@@ -552,12 +593,14 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
 
     assertEquals(1, busEnvs.size());
     assertNull(busEnvs.get(0).plane, "Internal bus event must not carry UUFI plane");
+    assertNull(busEnvs.get(0).authToken, "Internal bus event must strip authToken");
     assertEquals(2, sideEnvs.size());
     Envelope ackEnv = sideEnvs.stream()
         .filter(e -> "UUFI:ps-ev-1".equals(e.transactionId)).findFirst().orElseThrow();
     assertEquals("data", ackEnv.plane);
     assertEquals("udmis", ackEnv.source);
     assertEquals(PS_PRINCIPAL, ackEnv.principal);
+    assertNull(ackEnv.authToken, "Outbound PubSub reply must never include authToken");
 
     Envelope noTsErr = sideEnvs.stream()
         .filter(e -> "UUFI:ps-no-ts".equals(e.transactionId)).findFirst().orElseThrow();
@@ -655,5 +698,89 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertEquals("error", zeroCtrl.get("result"));
     Map<String, Object> zeroStatus = (Map<String, Object>) zeroCtrl.get("status");
     assertEquals(Category.VALIDATION_DEVICE_SCHEMA, zeroStatus.get("category"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void authTokenEnforcementSilentDropsAndExpiredReply() {
+    AtomicReference<String> stored = new AtomicReference<>(null);
+    wireStickyConfigStore(stored, 0L);
+
+    UufiAuthenticator oldMinter = new UufiAuthenticator(
+        TEST_KEY, Clock.fixed(TEST_NOW.minus(Duration.ofHours(25)), ZoneOffset.UTC));
+    final String expiredToken = oldMinter.mint(CLIENT_PRINCIPAL).token();
+    String otherPrincipalToken = TEST_AUTH.mint("other_client").token();
+
+    Map<String, Object> missingTok = mqttFrame("control", "config", "pointset", REG, DEV, null,
+        "UUFI:auth-missing", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    missingTok.remove("authToken");
+
+    Map<String, Object> forgedTok = mqttFrame("control", "config", "pointset", REG, DEV, null,
+        "UUFI:auth-forged", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    forgedTok.put("authToken", "forged.token.value");
+
+    Map<String, Object> wrongSub = mqttFrame("control", "config", "pointset", REG, DEV, null,
+        "UUFI:auth-wrong-sub", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    wrongSub.put("authToken", otherPrincipalToken);
+
+    Map<String, Object> expired = mqttFrame("control", "config", "pointset", REG, DEV, null,
+        "UUFI:auth-expired", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    expired.put("authToken", expiredToken);
+
+    Map<String, Object> valid = mqttFrame("control", "config", "pointset", REG, DEV, null,
+        "UUFI:auth-ok", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+
+    // Non-canonical principal (legacy slash path) and shared-topic / mismatched-slug MQTT frames
+    Map<String, Object> nonCanonical = mqttFrame("control", "config", "udmi", null, null, null,
+        "UUFI:auth-noncanon", "/org/ZZ-TRI-FECTA/client_1", "c1", controlAction("query"));
+    Map<String, Object> sharedTopic = mqttFrame("control", "config", "udmi", null, null, null,
+        "UUFI:auth-shared", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    Map<String, Object> slugMismatch = mqttFrame("control", "config", "udmi", null, null, null,
+        "UUFI:auth-mismatch", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+
+    activeTestInstance(() -> {
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(missingTok));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(forgedTok));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(wrongSub));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(expired));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null, null),
+          stringify(sharedTopic));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null, "other_client"),
+          stringify(slugMismatch));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null, CLIENT_PRINCIPAL),
+          stringify(nonCanonical));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(valid));
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    assertFalse(r.containsKey("UUFI:auth-missing"));
+    assertFalse(r.containsKey("UUFI:auth-forged"));
+    assertFalse(r.containsKey("UUFI:auth-wrong-sub"));
+    assertFalse(r.containsKey("UUFI:auth-shared"));
+    assertFalse(r.containsKey("UUFI:auth-mismatch"));
+    assertFalse(r.containsKey("UUFI:auth-noncanon"));
+
+    Entry<Envelope, Map<String, Object>> expReply = r.get("UUFI:auth-expired");
+    assertNotNull(expReply, "Expired authentic token must receive system.auth.fail reply");
+    assertEquals("control", expReply.getKey().plane);
+    assertNull(expReply.getKey().authToken);
+    assertFalse(expReply.getValue().containsKey("authToken"));
+    Map<String, Object> expCtrl =
+        (Map<String, Object>) ((Map<String, Object>) expReply.getValue().get("content"))
+            .get("control");
+    assertEquals("error", expCtrl.get("result"));
+    Map<String, Object> expStatus = (Map<String, Object>) expCtrl.get("status");
+    assertEquals(Category.SYSTEM_AUTH_FAIL, expStatus.get("category"));
+    assertEquals(Level.ERROR.value(), expStatus.get("level"));
+
+    Entry<Envelope, Map<String, Object>> okReply = r.get("UUFI:auth-ok");
+    assertNotNull(okReply, "Valid token must receive reply");
+    assertNull(okReply.getKey().authToken);
+    assertFalse(okReply.getValue().containsKey("authToken"));
   }
 }

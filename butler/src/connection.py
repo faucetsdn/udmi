@@ -1,10 +1,12 @@
 """Connection and messaging module for Butler services."""
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import ssl
 import sys
+import threading
 import time
 import uuid
 from cryptography.hazmat.primitives import serialization
@@ -212,41 +214,99 @@ class ButlerConnection:
         else:
             raise ValueError(f"Unsupported iot_provider: {self.provider}")
 
-    def get_discovery_topics(self, device_id):
+    def get_discovery_topics(self, device_id, principal="butler"):
         """Returns list of topics to publish discovery config for target device."""
+        slug = principal.replace("@", "~")
         if self.provider == "jwt":
             return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
+                f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
                 f"/devices/{device_id}/config",
             ]
-        uufi_topic = f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery"
+        uufi_topic = f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/config/discovery"
         if self.prefix:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
 
-    def get_model_topics(self, device_id):
+    def get_model_topics(self, device_id, principal="butler"):
         """Returns list of topics to publish model update for target device."""
+        slug = principal.replace("@", "~")
         if self.provider == "jwt":
             return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system",
+                f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/model/system",
                 f"/devices/{device_id}/model",
             ]
-        uufi_topic = f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system"
+        uufi_topic = f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/model/system"
         if self.prefix:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
 
-    def get_propose_topics(self, device_id, sub_folder="system"):
+    def get_propose_topics(self, device_id, sub_folder="system", principal="butler"):
         """Returns list of topics to publish propose update for target device."""
+        slug = principal.replace("@", "~")
         if self.provider == "jwt":
             return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",
+                f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",
                 f"/devices/{device_id}/propose",
             ]
-        uufi_topic = f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}"
+        uufi_topic = f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}"
         if self.prefix:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
+
+    def _acquire_uufi_token(self, client, principal, timeout=15.0):
+        """Performs a UUFI config/udmi session query to obtain a short-lived authToken."""
+        slug = principal.replace("@", "~")
+        prefix_seg = f"/{self.prefix}" if self.prefix else ""
+        hs_topic = f"{prefix_seg}/uufi/p/{slug}/c/config/udmi"
+        hs_txn = f"TXN-HS-{uuid.uuid4().hex[:8]}"
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        done = threading.Event()
+        holder = {}
+
+        def _on_msg(_client, _userdata, message):
+            try:
+                frame = json.loads(message.payload.decode("utf-8"))
+            except Exception:
+                return
+            if (
+                isinstance(frame, dict)
+                and frame.get("source") == "udmis"
+                and frame.get("transactionId") == hs_txn
+                and frame.get("principal") == principal
+            ):
+                tok = (frame.get("content") or {}).get("auth", {}).get("token")
+                if tok:
+                    holder["token"] = tok
+                    done.set()
+
+        client.message_callback_add(hs_topic, _on_msg)
+        try:
+            client.subscribe(hs_topic, qos=1)
+            time.sleep(0.2)
+            req = {
+                "plane": "control",
+                "subType": "config",
+                "subFolder": "udmi",
+                "transactionId": hs_txn,
+                "publishTime": now,
+                "source": principal,
+                "principal": principal,
+                "content": {
+                    "version": "1.5.7",
+                    "timestamp": now,
+                    "control": {"action": "query"},
+                },
+            }
+            inf = client.publish(hs_topic, json.dumps(req), qos=1)
+            inf.wait_for_publish(timeout=10)
+            if not done.wait(timeout=timeout) or "token" not in holder:
+                raise TimeoutError(
+                    f"Timed out acquiring UUFI authToken for principal '{principal}' on {hs_topic}"
+                )
+            return holder["token"]
+        finally:
+            client.message_callback_remove(hs_topic)
+            client.unsubscribe(hs_topic)
 
     def publish_messages(self, topic_message_pairs):
         """Connects once and publishes multiple (topic, message_dict) pairs."""
@@ -299,10 +359,34 @@ class ButlerConnection:
         )
         client.connect(self.host, self.port, 60)
         client.loop_start()
+        tokens = {}
         try:
             for topic, msg in topic_message_pairs:
-                print(f"Publishing message to {topic}: {msg}", file=sys.stderr)
-                inf = client.publish(topic, json.dumps(msg), qos=1)
+                out_msg = msg
+                if (
+                    isinstance(msg, dict)
+                    and "/uufi/p/" in topic
+                    and not topic.startswith("/devices/")
+                    and msg.get("principal")
+                    and "authToken" not in msg
+                    and not (
+                        msg.get("subType") == "config"
+                        and msg.get("subFolder") == "udmi"
+                        and msg.get("plane") == "control"
+                    )
+                ):
+                    principal = msg["principal"]
+                    if principal not in tokens:
+                        tokens[principal] = self._acquire_uufi_token(client, principal)
+                    out_msg = dict(msg)
+                    out_msg["authToken"] = tokens[principal]
+                log_msg = (
+                    {**out_msg, "authToken": "<redacted>"}
+                    if isinstance(out_msg, dict) and "authToken" in out_msg
+                    else out_msg
+                )
+                print(f"Publishing message to {topic}: {log_msg}", file=sys.stderr)
+                inf = client.publish(topic, json.dumps(out_msg), qos=1)
                 inf.wait_for_publish(timeout=10)
         finally:
             client.loop_stop()
