@@ -4,7 +4,6 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.daq.mqtt.util.ConfigUtil.readExeConfig;
 import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
-import static com.google.udmi.util.GeneralUtils.ifTrueThen;
 import static com.google.udmi.util.GeneralUtils.mergeObject;
 import static com.google.udmi.util.GeneralUtils.toJsonString;
 import static com.google.udmi.util.JsonUtil.isoConvert;
@@ -16,6 +15,7 @@ import static udmi.schema.IotAccess.IotProvider.GREF;
 import static udmi.schema.IotAccess.IotProvider.MQTT;
 import static udmi.schema.IotAccess.IotProvider.PUBSUB;
 
+import com.google.common.base.Utf8;
 import com.google.common.collect.ImmutableList;
 import com.google.udmi.util.ExceptionMap;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
@@ -47,7 +47,7 @@ import udmi.schema.SiteMetadata;
 public class CloudIotManager {
 
   public static final String CLOUD_IOT_CONFIG_JSON = "cloud_iot_config.json";
-  public static final int METADATA_SIZE_LIMIT = 32767;
+  public static final int METADATA_SIZE_LIMIT = 262144;
   public static final String REDACTED_MESSAGE = "REDACTED DUE TO SIZE LIMIT";
   public static final String EMPTY_CONFIG = "{}";
   private static final String PRIVATE_KEY_BYTES_FMT = "devices/%s/%s_private.pkcs8";
@@ -305,7 +305,7 @@ public class CloudIotManager {
 
   private void createDevice(String deviceId, CloudDeviceSettings settings) {
     CloudModel newDevice = makeDevice(settings, null);
-    limitValueSizes(newDevice.metadata);
+    limitValueSizes(deviceId, newDevice.metadata);
     getIotProvider().createResource(deviceId, newDevice);
     deviceMap.put(deviceId, newDevice);
   }
@@ -323,15 +323,29 @@ public class CloudIotManager {
    * Update a device using the given operation parameter.
    */
   public void updateDevice(String deviceId, CloudModel device, ModelOperation operation) {
-    limitValueSizes(device.metadata);
+    limitValueSizes(deviceId, device.metadata);
     device.operation = operation;
     getIotProvider().updateDevice(deviceId, device);
   }
 
-  private void limitValueSizes(Map<String, String> metadata) {
-    metadata.keySet().forEach(key -> ifNotNullThen(metadata.get(key),
-        value -> ifTrueThen(value.length() > METADATA_SIZE_LIMIT,
-            () -> metadata.put(key, REDACTED_MESSAGE))));
+  static void limitValueSizes(Map<String, String> metadata) {
+    limitValueSizes(null, metadata);
+  }
+
+  static void limitValueSizes(String deviceId, Map<String, String> metadata) {
+    if (metadata == null) {
+      return;
+    }
+    String target = deviceId != null ? " for device " + deviceId : "";
+    metadata.keySet().forEach(key -> ifNotNullThen(metadata.get(key), value -> {
+      int encodedBytes = Utf8.encodedLength(value);
+      if (encodedBytes > METADATA_SIZE_LIMIT) {
+        System.err.printf(
+            "WARNING: Redacting metadata key '%s'%s (%d UTF-8 bytes exceeds %d byte limit)%n",
+            key, target, encodedBytes, METADATA_SIZE_LIMIT);
+        metadata.put(key, REDACTED_MESSAGE);
+      }
+    }));
   }
 
   public SetupUdmiConfig getVersionInformation() {
