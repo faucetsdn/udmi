@@ -1,18 +1,34 @@
-FROM python:3.11-slim
+FROM python:3.11-slim AS assets
 
 WORKDIR /root
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     bash \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-ADD gummi /root/gummi
-ADD mcp /root/mcp
-ADD common /root/common
+RUN mkdir -p /root/gummi/src/static
 ADD bin/setup_web_assets /root/bin/setup_web_assets
 RUN /root/bin/setup_web_assets gummi
+
+FROM python:3.11-slim
+
+WORKDIR /root
+
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ADD gummi /root/gummi
+COPY --from=assets /root/gummi/src/static/ext /root/gummi/src/static/ext
+ADD mcp /root/mcp
+ADD common /root/common
 
 ENV PYTHONPATH=/root:/root/gummi:/root/common/src/main/python
 ENV GUMMI_PORT=8080

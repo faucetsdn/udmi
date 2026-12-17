@@ -43,6 +43,11 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
     optional leading underscore accommodates system blob keys (such as `_iot_endpoint_config`);
     `pointset` and `discovery` keys must start with a lowercase letter
     (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`).
+* **`transactionParts`**: Optional positive decimal integer string matching `^[1-9][0-9]*$` (for
+  example, `"2"`) declaring the total number of distinct parts grouped under the same immutable
+  `transactionId` as a single atomic unit (shared across multi-part discovery scans and UUFI
+  transactions). Encoded as a string for parity with Pub/Sub message attributes. When omitted,
+  `transactionParts` defaults to `1`.
 * **`updateFrom`**: Optional string used as the base model timestamp for `propose` messages, or as
   an opaque optimistic-concurrency (compare-and-swap) version token exchanged bidirectionally on
   UUFI `config` messages.

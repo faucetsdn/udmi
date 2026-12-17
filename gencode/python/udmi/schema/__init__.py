@@ -47,7 +47,6 @@ from .events_notifs_alarm import *
 from .events_notifs_notif import *
 from .events_pointset import *
 from .events_pointset_point import *
-from .events_streams import *
 from .events_system import *
 from .events_udmi import *
 from .events_validation import *

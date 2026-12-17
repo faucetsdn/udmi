@@ -16,7 +16,7 @@ Spotter runs as a single unified process using the UDMI Python Client Library (`
    - **`PassiveFamilyProvider`**: Listens for passive broadcast network traffic, decodes BACnet/IP `BVLL` (`Forwarded-NPDU` controller IP/port behind `BBMD` routers) and `NPDU` (`SNET`/`SADR` routed `MS/TP` frames and `I-Am-Router-To-Network` `DNET` lists) across ports `0xBAC0`–`0xBACF` with `passive_sec` suppression, and extracts discovered device metadata.
 2. **`SpotterDiscoveryManager`**:
    - Manages scheduled and on-demand discovery sweeps across `config.discovery.families.<family>` and named scans (`config.discovery.scans.<name>`), reporting per-scan status in `state.discovery.scans.<name>`, tagging emitted `events/discovery` payloads with `scan`, and enforcing process-wide non-blocking exclusivity locking for `bacnet`.
-   - Streams live remote packet capture traces (`events/streams`) buffered in volatile memory with circuit-breaker protection (zero-disk streaming).
+   - Streams live remote packet capture traces (`uploads/discovery/<subSetKey>`) incrementally in `DiscoveryUploads` chunks (`event_no` `1..N`, terminal `-(N+1)` with `sha256` or abort `status` with `level >= 500`) with raw-socket BACnet `Who-Is` rounds and circuit-breaker protection.
 3. **`SpotterSystemManager`**:
    - Collects host metrics (CPU load, memory, OS distribution) and emits periodic telemetry (`events/system`).
    - Evaluates memory usage against safety thresholds (`check_safety_circuit_breaker`), throttling active discovery and packet captures to protect edge devices from kernel OOM termination.
@@ -48,7 +48,7 @@ graph TD
     end
 
     SYS -->|"state.system / events/system"| MB
-    DISC -->|"events/discovery & events/streams"| MB
+    DISC -->|"events/discovery & uploads/discovery/<subSetKey>"| MB
     LOC -->|"Scans & Probes"| DEV
 ```
 
@@ -56,20 +56,20 @@ graph TD
 
 ## Ephemeral PCAP & Streaming MQTT Pipeline
 
-Spotter processes diagnostic packet capture triggers sent declaratively over the UDMI discovery configuration channel (`config.discovery.families.<family>` with `depth: "trace"`):
+Spotter processes diagnostic packet capture triggers sent declaratively over the UDMI discovery configuration channel (`config.discovery.families.<family>` or `config.discovery.scans.<name>` with `depth: "trace"`):
 
-1. **Capture Worker ([pcap.py](../../edge/spotter/src/pcap.py))**: Spawns `tcpdump` with configurable interface filters, enforcing strict execution bounds (maximum duration and byte quotas).
-2. **Streaming MQTT Egress Transport**:
-   - **Zero-Disk Streaming**: Packets are buffered dynamically in volatile memory (RAM) and sequentially published as reliable base64 chunks (`StreamsEvents`) over the universal streaming MQTT event topic (`events/streams`).
+1. **Capture Worker ([pcap.py](../../edge/spotter/src/pcap.py))**: Spawns `tcpdump` on an explicit host network interface (rejecting `"any"`). Trace configs require `trace.interface`, `trace.max_bytes > 0`, and `scan_duration_sec > 0` (failing fast with status `500` if omitted or non-positive), and run raw-socket BACnet `Who-Is` rounds. Setting `udmi.discovery.mode` to `"capture_only"` (default `"full"`) skips active protocol provider registration (so `enumerations` does not advertise disabled families), permits `depth: "trace"` captures, and rejects non-trace scans with status `500`. Config overlays are loaded from `configs_dir` (top-level or under `mqtt.configs_dir`).
+2. **Streaming MQTT Egress Transport (`uploads/discovery/<subSetKey>`)**:
+   - **Zero-Disk Streaming**: Captured PCAP bytes are streamed incrementally in uncompressed base64 `DiscoveryUploads` chunks (`event_no` `1..N`, terminal `-(N+1)` with `sha256` or abort `status`) over `uploads/discovery/<subSetKey>` (`QoS 1`, `retain=false`).
    - **Zero Secret Distribution**: Leverages the existing mTLS hardware key/certificate connection directly, avoiding external network credentials or outbound HTTP rules at the edge.
 3. **Ad-hoc PCAP Reassembly ([bin/reassemble_pcap](../../edge/spotter/bin/reassemble_pcap))**:
-   Reassembles chunked `events/streams` messages (from JSON, JSONL, or `mosquitto_sub`) back into a valid `.pcap` binary capture file:
+   Reassembles chunked `uploads/discovery/<subSetKey>` messages (from JSON, JSONL, or `mosquitto_sub`) back into a SHA-256-verified `.pcap` binary capture file:
    ```bash
-   # Reassemble stream events file into a pcap file:
-   ./edge/spotter/bin/reassemble_pcap stream_events.json capture.pcap
+   # Reassemble uploads/discovery events file into a pcap file:
+   ./edge/spotter/bin/reassemble_pcap upload_events.json capture.pcap
 
    # Or stream directly from mosquitto subscriber:
-   mosquitto_sub -h $BROKER -t '/r/+/d/+/events/streams' | ./edge/spotter/bin/reassemble_pcap - live.pcap
+   mosquitto_sub -v -h $BROKER -t '/r/+/d/+/uploads/discovery/+' | ./edge/spotter/bin/reassemble_pcap - live.pcap
    ```
 
 ---

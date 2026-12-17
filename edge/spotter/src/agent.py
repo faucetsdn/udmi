@@ -89,7 +89,10 @@ def load_config(config_file: str) -> Dict[str, Any]:
     config = json.load(f)
 
   base_dir = os.path.dirname(os.path.abspath(config_file))
-  configs_dir = config.get("configs_dir")
+  mqtt_cfg = config.get("mqtt")
+  configs_dir = config.get("configs_dir") or (
+      mqtt_cfg.get("configs_dir") if isinstance(mqtt_cfg, dict) else None
+  )
   if configs_dir:
     if not os.path.isdir(configs_dir):
       candidate = resolve_config_path(base_dir, configs_dir)
@@ -520,10 +523,26 @@ def main():
       return val.lower() not in ("false", "0", "no", "off")
     return bool(val)
 
-  discovery_cfg = config.get("udmi", {}).get("discovery", {})
-  bacnet_enabled = is_truthy(discovery_cfg.get("bacnet", True))
-  ether_enabled = is_truthy(discovery_cfg.get("ether", True))
-  ipv4_enabled = is_truthy(discovery_cfg.get("ipv4", True))
+  udmi_cfg = config.get("udmi")
+  raw_disc_cfg = (
+      udmi_cfg.get("discovery") if isinstance(udmi_cfg, dict) else None
+  )
+  discovery_cfg = raw_disc_cfg if isinstance(raw_disc_cfg, dict) else {}
+  raw_mode = discovery_cfg.get("mode")
+  discovery_mode = "full" if raw_mode is None else raw_mode
+  is_capture_only = (
+      isinstance(discovery_mode, str)
+      and discovery_mode.strip().lower() == "capture_only"
+  )
+  bacnet_enabled = (
+      False if is_capture_only else is_truthy(discovery_cfg.get("bacnet", True))
+  )
+  ether_enabled = (
+      False if is_capture_only else is_truthy(discovery_cfg.get("ether", True))
+  )
+  ipv4_enabled = (
+      False if is_capture_only else is_truthy(discovery_cfg.get("ipv4", True))
+  )
 
   localnet_manager = LocalnetManager()
   provider_factories: Dict[str, Any] = {}
@@ -559,6 +578,7 @@ def main():
   discovery_manager = SpotterDiscoveryManager(
       max_mem_pct=circuit_breaker_mem_pct,
       provider_factories=provider_factories,
+      discovery_mode=discovery_mode,
   )
 
   # Create Unified Device

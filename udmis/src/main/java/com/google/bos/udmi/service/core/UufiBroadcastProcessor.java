@@ -45,8 +45,7 @@ public class UufiBroadcastProcessor extends ProcessorBase {
       SubFolder.POINTSET,
       SubFolder.VALIDATION,
       SubFolder.MAPPING,
-      SubFolder.MONITORING,
-      SubFolder.STREAMS
+      SubFolder.MONITORING
   );
 
   private boolean pubSubProtocol;
