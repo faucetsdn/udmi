@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Utility to reassemble UDMI events/streams chunks into a valid PCAP file.
+"""Utility to reassemble UDMI uploads/discovery chunks into a valid PCAP file.
 
 Usage:
     bin/reassemble_pcap <input_file_or_stdin> <output_pcap_path>
 
 Supported input formats:
-    - Raw JSON array of StreamsEvents: [ {"event_no": 0, "data": "..."}, ... ]
-    - JSON Lines (JSONL): One StreamsEvents JSON object per line
+    - Raw JSON array of DiscoveryUploads messages:
+      [{"event_no": 1, "data": "..."}, {"event_no": -2, "sha256": "..."}]
+    - JSON Lines (JSONL): One DiscoveryUploads JSON object per line
     - mosquitto_sub output: "<topic> <json_payload>"
     - Standard input (specify "-" as input file)
 """
 
 import argparse
 import base64
+import binascii
+import hashlib
 import json
 import os
 import sys
+from typing import Any, Dict, List, Optional
 
 PCAP_MAGIC_NUMBERS = [
     b"\xa1\xb2\xc3\xd4",  # Standard pcap (same-endian)
@@ -25,51 +29,105 @@ PCAP_MAGIC_NUMBERS = [
 ]
 
 
-def parse_stream_events(raw_text: str):
-  """Parse StreamsEvents objects from JSON array, JSONL, or mosquitto_sub."""
+def _extract_topic_subset_key(topic: str) -> Optional[str]:
+  """Extracts <subSetKey> from an uploads/discovery/<subSetKey> MQTT topic."""
+  parts = [p for p in topic.strip().split("/") if p]
+  for idx in range(len(parts) - 2):
+    if parts[idx] == "uploads" and parts[idx + 1] == "discovery":
+      return parts[idx + 2]
+  return None
+
+
+def _parse_event_no(msg: Dict[str, Any]) -> int:
+  """Parses and strictly validates a non-zero integer event_no."""
+  raw = msg.get("event_no")
+  if isinstance(raw, bool) or not isinstance(raw, int):
+    sys.exit(
+        f"Error: Invalid event_no {raw!r} in uploads/discovery input; "
+        "event_no must be a non-zero integer."
+    )
+  if raw == 0:
+    sys.exit(
+        "Error: Invalid event_no=0 in uploads/discovery input; event_no must be"
+        " non-zero."
+    )
+  return raw
+
+
+def parse_upload_messages(raw_text: str) -> List[Dict[str, Any]]:
+  """Parses DiscoveryUploads from JSON array, JSONL, or mosquitto_sub."""
   raw_text = raw_text.strip()
   if not raw_text:
     return []
 
-  # Case 1: Standard JSON array or single object
   if raw_text.startswith("[") or raw_text.startswith("{"):
     try:
       data = json.loads(raw_text)
       if isinstance(data, list):
-        return [item.get("payload", item) if (isinstance(item, dict) and "payload" in item and isinstance(item["payload"], dict)) else item for item in data]
+        return [
+            item.get("payload", item)
+            if (
+                isinstance(item, dict)
+                and "payload" in item
+                and isinstance(item["payload"], dict)
+            )
+            else item
+            for item in data
+            if isinstance(item, dict)
+        ]
       if isinstance(data, dict):
-        if "payload" in data and isinstance(data["payload"], dict) and "data" in data["payload"]:
+        if "payload" in data and isinstance(data["payload"], dict):
           return [data["payload"]]
         return [data]
     except json.JSONDecodeError:
       pass
 
-  # Case 2: Line by line (JSONL or mosquitto_sub format: "<topic> <payload>")
-  events = []
+  messages: List[Dict[str, Any]] = []
   for line in raw_text.splitlines():
     line = line.strip()
     if not line:
       continue
-    # Strip topic prefix if present
+    topic_full: Optional[str] = None
+    topic_scan: Optional[str] = None
     if " " in line and not line.startswith("{"):
-      _, _, payload = line.partition(" ")
+      topic, _, payload = line.partition(" ")
+      topic_scan = _extract_topic_subset_key(topic)
+      if not topic_scan:
+        continue
+      topic_full = topic.strip()
     else:
       payload = line
 
     try:
       obj = json.loads(payload)
       if isinstance(obj, dict):
-        inner = obj.get("payload") if (isinstance(obj.get("payload"), dict) and "data" in obj["payload"]) else obj
-        if "data" in inner:
-          events.append(inner)
+        inner = (
+            obj.get("payload")
+            if isinstance(obj.get("payload"), dict)
+            else obj
+        )
+        if "event_no" in inner or "data" in inner:
+          if topic_scan:
+            inner = dict(inner)
+            inner["_topic_scan"] = topic_scan
+            inner["_topic_full"] = topic_full
+          messages.append(inner)
     except json.JSONDecodeError:
       continue
 
-  return events
+  return messages
 
 
-def reassemble_pcap(input_source: str, output_path: str) -> None:
-  """Reassembles chunked events into a binary pcap capture file."""
+def decode_chunk_bytes(b64_str: str) -> bytes:
+  """Strictly decodes an RFC 4648 base64 PCAP chunk payload."""
+  return base64.b64decode(b64_str, validate=True)
+
+
+def reassemble_pcap(
+    input_source: str,
+    output_path: str,
+) -> Dict[str, Any]:
+  """Reassembles uploads/discovery chunks into a binary .pcap and checks sha."""
   if input_source == "-":
     raw_content = sys.stdin.read()
   else:
@@ -78,45 +136,134 @@ def reassemble_pcap(input_source: str, output_path: str) -> None:
     with open(input_source, "r", encoding="utf-8", errors="replace") as f:
       raw_content = f.read()
 
-  events = parse_stream_events(raw_content)
-  if not events:
-    sys.exit("Error: No valid StreamsEvents records with 'data' found in input.")
+  messages = parse_upload_messages(raw_content)
+  if not messages:
+    sys.exit("Error: No valid uploads/discovery records found in input.")
 
-  # Filter out records missing data
-  valid_events = [e for e in events if e.get("data")]
-  if not valid_events:
-    sys.exit("Error: Found stream records but none contained base64 'data'.")
-
-  # Sort primarily by chunk_index, fallback to event_no
-  def sort_key(e):
-    return (
-        e.get("chunk_index", 0)
-        if e.get("chunk_index") is not None
-        else e.get("event_no", 0)
+  validated: List[tuple[int, Dict[str, Any]]] = [
+      (_parse_event_no(m), m) for m in messages
+  ]
+  eof_events = [(evt_no, m) for evt_no, m in validated if evt_no < 0]
+  if not eof_events:
+    sys.exit(
+        "Error: Missing terminal EOF message (event_no < 0) in"
+        " uploads/discovery input."
     )
 
-  sorted_events = sorted(valid_events, key=sort_key)
-  session_id = sorted_events[0].get("session_id", "unknown")
+  terminal_evt_no, terminal = eof_events[-1]
+  terminal_gen = terminal.get("generation")
+  terminal_topic_full = terminal.get("_topic_full")
+  terminal_topic_scan = terminal.get("_topic_scan")
+  terminal_family = terminal.get("family")
+
+  # Validate all terminal markers for the selected stream are identical
+  # (allowing QoS 1 duplicates while rejecting conflicting EOF/abort markers).
+  for other_evt_no, other in eof_events:
+    if terminal_gen and other.get("generation") != terminal_gen:
+      continue
+    if terminal_topic_full and other.get("_topic_full") != terminal_topic_full:
+      continue
+    if (
+        not terminal_topic_full
+        and terminal_family
+        and other.get("family") != terminal_family
+    ):
+      continue
+    if (
+        other_evt_no != terminal_evt_no
+        or other.get("sha256") != terminal.get("sha256")
+        or other.get("status") != terminal.get("status")
+    ):
+      stream_label = terminal_topic_full or terminal_topic_scan or "default"
+      sys.exit(
+          "Error: Conflicting terminal markers found for stream"
+          f" ({stream_label}, generation={terminal_gen})."
+      )
+
+  if terminal.get("status") is not None:
+    status_msg = (
+        terminal["status"].get("message")
+        if isinstance(terminal["status"], dict)
+        else str(terminal["status"])
+    )
+    sys.exit(f"Error: Upload aborted by sender: {status_msg}")
+  expected_sha256 = terminal.get("sha256")
+  if not expected_sha256:
+    sys.exit(
+        "Error: Terminal EOF message (event_no < 0) is missing required"
+        " 'sha256' digest."
+    )
+  expected_chunks = (-terminal_evt_no) - 1
+
+  deduped_events: Dict[int, Dict[str, Any]] = {}
+  for evt_no, msg in validated:
+    if evt_no <= 0:
+      continue
+    if terminal_gen and msg.get("generation") != terminal_gen:
+      continue
+    if terminal_topic_full and msg.get("_topic_full") != terminal_topic_full:
+      continue
+    if (
+        not terminal_topic_full
+        and terminal_family
+        and msg.get("family") != terminal_family
+    ):
+      continue
+    if msg.get("data"):
+      if evt_no in deduped_events:
+        if deduped_events[evt_no]["data"] != msg["data"]:
+          sys.exit(
+              f"Error: Conflicting duplicate chunk for event_no={evt_no}."
+          )
+      else:
+        deduped_events[evt_no] = msg
+
+  sorted_pairs = sorted(deduped_events.items(), key=lambda pair: pair[0])
+  sorted_events = [msg for _, msg in sorted_pairs]
+  if not sorted_events and expected_chunks != 0:
+    sys.exit("Error: Found upload records but none contained base64 'data'.")
+
+  ref_msg = sorted_events[0] if sorted_events else terminal
+  generation = terminal_gen or ref_msg.get("generation") or "unknown"
+  family = terminal.get("family") or ref_msg.get("family") or "bacnet"
+  scan = terminal_topic_scan or ref_msg.get("_topic_scan") or family
   total_chunks = len(sorted_events)
 
-  # Reconstruct binary payload
+  if total_chunks != expected_chunks:
+    sys.exit(
+        f"Error: Chunk count mismatch (received {total_chunks}, expected"
+        f" {expected_chunks} from terminal event_no)."
+    )
+  actual_seq = [evt_no for evt_no, _ in sorted_pairs]
+  expected_seq = list(range(1, expected_chunks + 1))
+  if actual_seq != expected_seq:
+    sys.exit(
+        f"Error: Non-contiguous chunk sequence (received {actual_seq},"
+        f" expected 1..{expected_chunks})."
+    )
+
   pcap_data = bytearray()
   for idx, evt in enumerate(sorted_events):
     b64_str = evt["data"]
     try:
-      chunk_bytes = base64.b64decode(b64_str)
+      chunk_bytes = decode_chunk_bytes(b64_str)
       pcap_data.extend(chunk_bytes)
-    except Exception as err:  # pylint: disable=broad-exception-caught
+    except (binascii.Error, ValueError, TypeError) as err:
       sys.exit(f"Error: Failed to decode base64 chunk at index {idx}: {err}")
 
-  # Validate output
-  if not pcap_data:
+  if not pcap_data and expected_chunks != 0:
     sys.exit("Error: Reassembled PCAP payload is empty (0 bytes).")
+
+  actual_sha256 = hashlib.sha256(pcap_data).hexdigest()
+  if expected_sha256 and actual_sha256 != expected_sha256:
+    sys.exit(
+        f"Error: SHA-256 digest mismatch! Expected {expected_sha256}, got"
+        f" {actual_sha256}."
+    )
 
   magic = bytes(pcap_data[:4])
   is_valid_magic = any(magic == m for m in PCAP_MAGIC_NUMBERS)
 
-  # Write to destination file
   os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
   with open(output_path, "wb") as f:
     f.write(pcap_data)
@@ -125,21 +272,34 @@ def reassemble_pcap(input_source: str, output_path: str) -> None:
   print("========================================")
   print("PCAP Reassembly Completed Successfully")
   print("========================================")
-  print(f"Session ID     : {session_id}")
+  print(f"Generation     : {generation}")
+  print(f"Family         : {family}")
+  print(f"Scan           : {scan}")
   print(f"Chunks Decoded : {total_chunks}")
   print(f"Total Bytes    : {len(pcap_data)}")
+  print(f"SHA-256 Digest : {actual_sha256}")
   print(f"Magic Bytes    : {magic.hex()} ({magic_status})")
   print(f"Output File    : {output_path}")
+
+  return {
+      "generation": generation,
+      "family": family,
+      "scan": scan,
+      "chunks": total_chunks,
+      "bytes": len(pcap_data),
+      "sha256": actual_sha256,
+      "output_path": output_path,
+  }
 
 
 def main():
   """CLI entry point for PCAP reassembly."""
   parser = argparse.ArgumentParser(
-      description="Reassemble UDMI stream events into PCAP file"
+      description="Reassemble UDMI uploads/discovery chunks into PCAP file"
   )
   parser.add_argument(
       "input",
-      help="Input file containing stream event data (or '-' for stdin)",
+      help="Input file containing uploads/discovery data (or '-' for stdin)",
   )
   parser.add_argument(
       "output", help="Destination file path for reassembled .pcap"
@@ -151,4 +311,3 @@ def main():
 
 if __name__ == "__main__":
   main()
-

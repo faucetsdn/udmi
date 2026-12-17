@@ -22,6 +22,19 @@ from udmi.schema import DataModel
 LOGGER = logging.getLogger(__name__)
 
 
+def _strip_none_fields(obj: Any) -> Any:
+    """Recursively strips dictionary keys whose values are None."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_none_fields(v)
+            for k, v in obj.items()
+            if v is not None
+        }
+    if isinstance(obj, list):
+        return [_strip_none_fields(item) for item in obj]
+    return obj
+
+
 class MessageDispatcher(AbstractMessageDispatcher):
     """
     Dispatches incoming messages to registered handlers based on channel
@@ -127,6 +140,26 @@ class MessageDispatcher(AbstractMessageDispatcher):
             self._client.publish(channel, payload, device_id)
         except Exception as e: # pylint: disable=broad-exception-caught
             LOGGER.error("Failed to publish event %s: %s", channel, e)
+
+    def publish_upload(  # pylint: disable=too-many-arguments
+        self,
+        channel: str,
+        upload: DataModel,
+        device_id: Optional[str] = None,
+        *,
+        wait: bool = False,
+        timeout: Optional[float] = 10.0,
+    ) -> None:
+        LOGGER.debug("Publishing upload to '%s'...", channel)
+        payload = json.dumps(_strip_none_fields(json.loads(upload.to_json())))
+        self._client.publish(
+            channel,
+            payload,
+            device_id,
+            wait=wait,
+            raise_on_error=True,
+            timeout=timeout,
+        )
 
     def is_connected(self) -> bool:
         return self._client.is_connected()

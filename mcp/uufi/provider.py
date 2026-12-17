@@ -61,7 +61,6 @@ VALID_SUB_FOLDERS = frozenset(
         "validation",
         "blobset",
         "monitoring",
-        "streams",
     }
 )
 

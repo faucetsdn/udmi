@@ -8,6 +8,7 @@ implement to be orchestrated by the main Device class.
 
 import abc
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
         AbstractMessageDispatcher
 
 LOGGER = logging.getLogger(__name__)
+_SUBFOLDER_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+_SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 
 
 class BaseManager(abc.ABC):
@@ -101,6 +104,59 @@ class BaseManager(abc.ABC):
 
         self._dispatcher.publish_event(f"events/{subfolder}", event_model,
                                        device_id)
+
+    def publish_upload(  # pylint: disable=too-many-arguments
+        self,
+        upload_model: DataModel,
+        subfolder: str,
+        subset_key: str,
+        device_id: Optional[str] = None,
+        *,
+        wait: bool = False,
+        timeout: Optional[float] = 10.0,
+    ) -> None:
+        """
+        Helper method for managers to publish chunked upload messages.
+
+        Args:
+            upload_model: The UDMI upload data model to publish.
+            subfolder: The upload subfolder (e.g., 'discovery'), matching
+                ``^[a-z][a-z0-9_]*$``.
+            subset_key: The stream discriminator mapped to Envelope.subSetKey
+                (must match ``^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$``).
+            device_id: (Optional) The device ID to publish for.
+            wait: (Optional) If True, blocks until QoS 1 acknowledgement.
+            timeout: (Optional) Maximum seconds to wait when ``wait=True``.
+
+        Raises:
+            ValueError: If ``subfolder`` or ``subset_key`` is missing or
+                malformed.
+            RuntimeError: If the dispatcher is not set or publishing fails.
+        """
+        if not isinstance(subfolder, str) or not _SUBFOLDER_PATTERN.fullmatch(
+            subfolder
+        ):
+            raise ValueError(
+                f"Invalid upload subfolder {subfolder!r}: must match"
+                f" {_SUBFOLDER_PATTERN.pattern}"
+            )
+        if not isinstance(subset_key, str) or not _SUBSET_KEY_PATTERN.fullmatch(
+            subset_key
+        ):
+            raise ValueError(
+                f"Invalid upload subset_key {subset_key!r}: must match"
+                f" {_SUBSET_KEY_PATTERN.pattern}"
+            )
+        if not self._dispatcher:
+            raise RuntimeError(
+                f"Manager {self.__class__.__name__} cannot publish upload:"
+                " dispatcher not set."
+            )
+
+        topic = f"uploads/{subfolder}/{subset_key}"
+        self._dispatcher.publish_upload(
+            topic, upload_model, device_id, wait=wait, timeout=timeout
+        )
 
     def trigger_state_update(self, immediate: bool = False) -> None:
         """

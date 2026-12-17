@@ -101,7 +101,6 @@ final class DeviceConfigService {
   private static final Map<SubFolder, String> EVENT_WRITE_SCHEMAS = Map.of(
       SubFolder.DISCOVERY, "events_discovery",
       SubFolder.POINTSET, "events_pointset",
-      SubFolder.STREAMS, "events_streams",
       SubFolder.SYSTEM, "events_system",
       SubFolder.VALIDATION, "events_validation"
   );

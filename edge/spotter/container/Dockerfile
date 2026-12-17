@@ -18,8 +18,10 @@ RUN /venv/bin/pip install --disable-pip-version-check /app/clientlib
 
 # --- Stage 2: Final Runtime ---
 FROM debian:12-slim
-RUN apt-get update && \
-    apt-get install --no-install-suggests --no-install-recommends --yes \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-suggests --no-install-recommends --yes \
     python3 \
     coreutils \
     nmap \
@@ -32,13 +34,12 @@ RUN apt-get update && \
 # Copy virtual environment
 COPY --from=build-spotter /venv /venv
 ENV PATH="/venv/bin:$PATH"
-ENV PYTHONPATH="/app/spotter:/app/clientlib/src"
+ENV PYTHONPATH="/app/spotter"
 
 # Create application and logging directories
 RUN mkdir -p /app/spotter /var/log/spotter /config
 
 # Copy application files
-COPY clientlib/python /app/clientlib
 COPY edge/spotter/src /app/spotter
 
 # Set capabilities for raw socket packet captures
