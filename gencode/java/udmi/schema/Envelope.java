@@ -75,6 +75,13 @@ public class Envelope {
     @JsonProperty("transactionId")
     public java.lang.String transactionId;
     /**
+     * Optional total number of distinct parts composing the atomic transaction identified by transactionId, encoded as a positive decimal integer string. Defaults to 1 when omitted.
+     * 
+     */
+    @JsonProperty("transactionParts")
+    @JsonPropertyDescription("Optional total number of distinct parts composing the atomic transaction identified by transactionId, encoded as a positive decimal integer string. Defaults to 1 when omitted.")
+    public java.lang.String transactionParts;
+    /**
      * Caller or endpoint principal identifier (supports bare IDs, user@, user@domain, IAM prefixes, and /-delimited MQTT client paths)
      * 
      */
@@ -116,6 +123,7 @@ public class Envelope {
         result = ((result* 31)+((this.deviceGuid == null)? 0 :this.deviceGuid.hashCode()));
         result = ((result* 31)+((this.payload == null)? 0 :this.payload.hashCode()));
         result = ((result* 31)+((this.providerId == null)? 0 :this.providerId.hashCode()));
+        result = ((result* 31)+((this.transactionParts == null)? 0 :this.transactionParts.hashCode()));
         result = ((result* 31)+((this.deviceRegistryId == null)? 0 :this.deviceRegistryId.hashCode()));
         result = ((result* 31)+((this.subType == null)? 0 :this.subType.hashCode()));
         result = ((result* 31)+((this.projectId == null)? 0 :this.projectId.hashCode()));
@@ -132,7 +140,7 @@ public class Envelope {
             return false;
         }
         Envelope rhs = ((Envelope) other);
-        return (((((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.plane == rhs.plane)||((this.plane!= null)&&this.plane.equals(rhs.plane))))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.content == rhs.content)||((this.content!= null)&&this.content.equals(rhs.content))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
+        return ((((((((((((((((((((((this.deviceRegistryLocation == rhs.deviceRegistryLocation)||((this.deviceRegistryLocation!= null)&&this.deviceRegistryLocation.equals(rhs.deviceRegistryLocation)))&&((this.plane == rhs.plane)||((this.plane!= null)&&this.plane.equals(rhs.plane))))&&((this.publishTime == rhs.publishTime)||((this.publishTime!= null)&&this.publishTime.equals(rhs.publishTime))))&&((this.subFolder == rhs.subFolder)||((this.subFolder!= null)&&this.subFolder.equals(rhs.subFolder))))&&((this.updateFrom == rhs.updateFrom)||((this.updateFrom!= null)&&this.updateFrom.equals(rhs.updateFrom))))&&((this.rawFolder == rhs.rawFolder)||((this.rawFolder!= null)&&this.rawFolder.equals(rhs.rawFolder))))&&((this.source == rhs.source)||((this.source!= null)&&this.source.equals(rhs.source))))&&((this.subSetKey == rhs.subSetKey)||((this.subSetKey!= null)&&this.subSetKey.equals(rhs.subSetKey))))&&((this.deviceId == rhs.deviceId)||((this.deviceId!= null)&&this.deviceId.equals(rhs.deviceId))))&&((this.content == rhs.content)||((this.content!= null)&&this.content.equals(rhs.content))))&&((this.transactionId == rhs.transactionId)||((this.transactionId!= null)&&this.transactionId.equals(rhs.transactionId))))&&((this.principal == rhs.principal)||((this.principal!= null)&&this.principal.equals(rhs.principal))))&&((this.deviceNumId == rhs.deviceNumId)||((this.deviceNumId!= null)&&this.deviceNumId.equals(rhs.deviceNumId))))&&((this.deviceGuid == rhs.deviceGuid)||((this.deviceGuid!= null)&&this.deviceGuid.equals(rhs.deviceGuid))))&&((this.payload == rhs.payload)||((this.payload!= null)&&this.payload.equals(rhs.payload))))&&((this.providerId == rhs.providerId)||((this.providerId!= null)&&this.providerId.equals(rhs.providerId))))&&((this.transactionParts == rhs.transactionParts)||((this.transactionParts!= null)&&this.transactionParts.equals(rhs.transactionParts))))&&((this.deviceRegistryId == rhs.deviceRegistryId)||((this.deviceRegistryId!= null)&&this.deviceRegistryId.equals(rhs.deviceRegistryId))))&&((this.subType == rhs.subType)||((this.subType!= null)&&this.subType.equals(rhs.subType))))&&((this.projectId == rhs.projectId)||((this.projectId!= null)&&this.projectId.equals(rhs.projectId))))&&((this.gatewayId == rhs.gatewayId)||((this.gatewayId!= null)&&this.gatewayId.equals(rhs.gatewayId))));
     }
 
     public enum SubFolder {

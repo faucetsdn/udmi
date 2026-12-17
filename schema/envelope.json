@@ -63,6 +63,11 @@
     "transactionId": {
       "type": "string"
     },
+    "transactionParts": {
+      "description": "Optional total number of distinct parts composing the atomic transaction identified by transactionId, encoded as a positive decimal integer string. Defaults to 1 when omitted.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$"
+    },
     "principal": {
       "description": "Caller or endpoint principal identifier (supports bare IDs, user@, user@domain, IAM prefixes, and /-delimited MQTT client paths)",
       "type": "string",

@@ -1,0 +1,2 @@
+1 schema violations found
+  $.transactionParts: does not match the regex pattern ^[1-9][0-9]*$

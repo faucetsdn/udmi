@@ -3,10 +3,13 @@ package com.google.bos.udmi.service.core;
 import static com.google.bos.udmi.service.pod.UdmiServicePod.UDMI_VERSION;
 import static com.google.udmi.util.JsonUtil.stringify;
 import static com.google.udmi.util.JsonUtil.toMap;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
@@ -596,5 +599,61 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
       assertEquals(Category.VALIDATION_DEVICE_SCHEMA, status.get("category"));
       assertEquals(Level.ERROR.value(), status.get("level"));
     }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void transactionPartsAllowsEmptyOrOneAndRejectsMultiPart() {
+    assertDoesNotThrow(() -> UufiIngressProcessor.verifyTransactionParts(null));
+    assertDoesNotThrow(() -> UufiIngressProcessor.verifyTransactionParts(""));
+    assertDoesNotThrow(() -> UufiIngressProcessor.verifyTransactionParts("1"));
+    UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+        () -> UufiIngressProcessor.verifyTransactionParts("2"));
+    assertTrue(ex.getMessage().contains("Not yet implemented"), ex.getMessage());
+
+    Map<String, Object> onePart = new HashMap<>(mqttFrame("control", "config", "udmi",
+        null, null, null, "UUFI:parts-1", CLIENT_PRINCIPAL, "c1", controlAction("query")));
+    onePart.put("transactionParts", "1");
+
+    Map<String, Object> twoParts = new HashMap<>(mqttFrame("control", "config", "udmi",
+        null, null, null, "UUFI:parts-2", CLIENT_PRINCIPAL, "c1", controlAction("query")));
+    twoParts.put("transactionParts", "2");
+
+    Map<String, Object> zeroParts = new HashMap<>(mqttFrame("control", "config", "udmi",
+        null, null, null, "UUFI:parts-0", CLIENT_PRINCIPAL, "c1", controlAction("query")));
+    zeroParts.put("transactionParts", "0");
+
+    activeTestInstance(() -> {
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null), stringify(onePart));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null), stringify(twoParts));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null), stringify(zeroParts));
+    });
+
+    Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    Entry<Envelope, Map<String, Object>> okReply = r.get("UUFI:parts-1");
+    assertNotNull(okReply, "Expected data reply for transactionParts=1");
+    assertEquals("data", okReply.getKey().plane);
+
+    Entry<Envelope, Map<String, Object>> multiReply = r.get("UUFI:parts-2");
+    assertNotNull(multiReply, "Expected control error reply for transactionParts=2");
+    assertEquals("control", multiReply.getKey().plane);
+    Map<String, Object> multiCtrl =
+        (Map<String, Object>) ((Map<String, Object>) multiReply.getValue().get("content"))
+            .get("control");
+    assertEquals("error", multiCtrl.get("result"));
+    Map<String, Object> multiStatus = (Map<String, Object>) multiCtrl.get("status");
+    assertEquals(Level.ERROR.value(), multiStatus.get("level"));
+    assertTrue(String.valueOf(multiStatus.get("message")).contains("Not yet implemented"),
+        "Unexpected error message: " + multiStatus.get("message"));
+
+    Entry<Envelope, Map<String, Object>> zeroReply = r.get("UUFI:parts-0");
+    assertNotNull(zeroReply, "Expected schema error reply for transactionParts=0");
+    assertEquals("control", zeroReply.getKey().plane);
+    Map<String, Object> zeroCtrl =
+        (Map<String, Object>) ((Map<String, Object>) zeroReply.getValue().get("content"))
+            .get("control");
+    assertEquals("error", zeroCtrl.get("result"));
+    Map<String, Object> zeroStatus = (Map<String, Object>) zeroCtrl.get("status");
+    assertEquals(Category.VALIDATION_DEVICE_SCHEMA, zeroStatus.get("category"));
   }
 }
