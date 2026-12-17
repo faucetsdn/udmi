@@ -26,8 +26,11 @@ google-cloud-audit-log==0.6.0
 google-cloud-core==2.6.0
 google-cloud-logging==3.11.3
 google-cloud-pubsub==2.25.2
+google-cloud-storage==2.18.2
 google-cloud-trace==1.13.5
+google-crc32c==1.9.1
 google-genai==2.7.0
+google-resumable-media==2.11.0
 googleapis-common-protos==1.65.0
 greenlet==3.5.5
 grpc-google-iam-v1==0.13.1

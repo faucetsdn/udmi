@@ -236,6 +236,25 @@ class PostgresManager:
             updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         );
         """
+        pcap_captures_sql = """
+        CREATE TABLE IF NOT EXISTS udmi_pcap_captures (
+            id SERIAL PRIMARY KEY,
+            site VARCHAR(255) NOT NULL,
+            device_id VARCHAR(255) NOT NULL,
+            scan VARCHAR(128) NOT NULL,
+            generation VARCHAR(64) NOT NULL,
+            family VARCHAR(50),
+            status VARCHAR(32) NOT NULL,
+            gcs_uri TEXT,
+            sha256 VARCHAR(64),
+            byte_size BIGINT,
+            chunk_count INTEGER,
+            error_message TEXT,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (site, device_id, scan, generation)
+        );
+        """
 
         tables = [
             raw_table_sql,
@@ -246,6 +265,7 @@ class PostgresManager:
             alarms_sql,
             metadata_sql,
             rollouts_sql,
+            pcap_captures_sql,
         ]
 
         try:
