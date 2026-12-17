@@ -87,15 +87,19 @@ public class UufiIngressProcessor extends ProcessorBase {
   );
 
   private final UufiAuthorizer authorizer;
-  private final UufiAuthenticator authenticator;
+  private final @Nullable UufiAuthenticator authenticator;
   private boolean pubSubProtocol;
 
   /**
-   * Create a new UUFI ingress processor instance with the default authorization policy and the
-   * required {@link UufiAuthenticator#AUTH_KEY_ENV} signing key.
+   * Create a new UUFI ingress processor instance with the default authorization policy, loading
+   * the required {@link UufiAuthenticator#AUTH_KEY_ENV} signing key when the flow is enabled.
    */
   public UufiIngressProcessor(EndpointConfiguration config) {
-    this(config, UufiAuthorizer.DEFAULT, UufiAuthenticator.fromEnvironment());
+    super(config);
+    this.authorizer = UufiAuthorizer.DEFAULT;
+    this.authenticator = isEnabled() ? UufiAuthenticator.fromEnvironment() : null;
+    this.pubSubProtocol = Protocol.PUBSUB.equals(config.protocol);
+    info("UUFI Ingress Processor initialized (enabled=%s, pubsub=%s)", isEnabled(), pubSubProtocol);
   }
 
   UufiIngressProcessor(EndpointConfiguration config, UufiAuthorizer authorizer,

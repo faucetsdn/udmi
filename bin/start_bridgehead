@@ -203,6 +203,7 @@ AUTH_PASS=aardvark
 SERV_USER=rocket
 SERV_PASS=monkey
 PROXY_PASS=$(openssl rand -hex 16)
+UUFI_AUTH_KEY=$(openssl rand -base64 32)
 INFLUXDB_TOKEN=$(openssl rand -hex 32)
 INFLUX_USER=bridgehead
 INFLUX_PASSWORD=password
@@ -214,6 +215,10 @@ else
     ENV_PROXY_PASS=$(grep -E '^PROXY_PASS=' .env | tail -n 1 | cut -d= -f2- || true)
     if [[ -z "$ENV_PROXY_PASS" ]]; then
         upsert_env_var PROXY_PASS "$(openssl rand -hex 16)"
+    fi
+    ENV_UUFI_AUTH_KEY=$(grep -E '^UUFI_AUTH_KEY=' .env | tail -n 1 | cut -d= -f2- || true)
+    if [[ -z "$ENV_UUFI_AUTH_KEY" ]]; then
+        upsert_env_var UUFI_AUTH_KEY "$(openssl rand -base64 32)"
     fi
 fi
 

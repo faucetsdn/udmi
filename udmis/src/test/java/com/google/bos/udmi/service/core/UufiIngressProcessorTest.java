@@ -783,4 +783,23 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertNull(okReply.getKey().authToken);
     assertFalse(okReply.getValue().containsKey("authToken"));
   }
+
+  @Test
+  public void disabledProcessorDoesNotRequireAuthKey() {
+    for (String enabled : List.of("false", "")) {
+      EndpointConfiguration disabled = new EndpointConfiguration();
+      disabled.name = "uufi";
+      disabled.enabled = enabled;
+      UufiIngressProcessor proc = assertDoesNotThrow(() -> new UufiIngressProcessor(disabled));
+      assertFalse(proc.isEnabled());
+    }
+    if (System.getenv(UufiAuthenticator.AUTH_KEY_ENV) == null) {
+      EndpointConfiguration enabled = new EndpointConfiguration();
+      enabled.name = "uufi";
+      enabled.enabled = "true";
+      enabled.protocol = Protocol.LOCAL;
+      enabled.hostname = "test-project";
+      assertThrows(IllegalStateException.class, () -> new UufiIngressProcessor(enabled));
+    }
+  }
 }
