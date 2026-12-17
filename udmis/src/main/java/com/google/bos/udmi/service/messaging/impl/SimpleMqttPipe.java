@@ -6,6 +6,7 @@ import static com.google.udmi.util.Common.PLANE_KEY;
 import static com.google.udmi.util.Common.PRINCIPAL_KEY;
 import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.SOURCE_KEY;
+import static com.google.udmi.util.Common.SUBTYPE_PROPERTY_KEY;
 import static com.google.udmi.util.Common.TRANSACTION_KEY;
 import static com.google.udmi.util.Common.TRANSACTION_PARTS_KEY;
 import static com.google.udmi.util.Common.UPDATE_FROM_KEY;
@@ -159,7 +160,7 @@ public class SimpleMqttPipe extends MessageBase {
       throw new IllegalArgumentException("Topic cannot be null");
     }
     String cleanTopic = topic.startsWith("/") ? topic.substring(1) : topic;
-    String[] parts = cleanTopic.split("/");
+    String[] parts = cleanTopic.split("/", -1);
     Envelope envelope = new Envelope();
     if (parts.length >= 2 && !parts[1].isEmpty()) {
       envelope.deviceId = nullAsNull(parts[1]);
@@ -170,6 +171,10 @@ public class SimpleMqttPipe extends MessageBase {
     if (parts.length >= 4 && !parts[3].isEmpty()) {
       // TODO: technically the subfolder is the remainder including all slashes until the end.
       envelope.subFolder = convertSubFolder(parts[3]);
+    }
+    if (parts.length == 5 && envelope.subFolder != null && !parts[4].isEmpty()
+        && (envelope.subType == SubType.UPLOADS || envelope.subType == SubType.DOWNLOADS)) {
+      envelope.subSetKey = nullAsNull(parts[4]);
     }
     return toStringMap(envelope);
   }
@@ -297,7 +302,13 @@ public class SimpleMqttPipe extends MessageBase {
       envelope.subFolder = convertSubFolder(parts[base + 6]);
     }
     if (parts.length > base + 7 && !parts[base + 7].isEmpty()) {
-      envelope.gatewayId = nullAsNull(parts[base + 7]);
+      if (envelope.subType == SubType.UPLOADS || envelope.subType == SubType.DOWNLOADS) {
+        if (envelope.subFolder != null) {
+          envelope.subSetKey = nullAsNull(parts[base + 7]);
+        }
+      } else {
+        envelope.gatewayId = nullAsNull(parts[base + 7]);
+      }
     }
     if (parts.length > base + 8) {
       throw new IllegalArgumentException("Unrecognized extra topic arguments: " + parts[base + 8]);
@@ -340,10 +351,13 @@ public class SimpleMqttPipe extends MessageBase {
     try {
       String topic = makeMqttTopic(bundle);
       MqttMessage message = makeMqttMessage(bundle);
-      String payload = new String(message.getPayload());
-      captureMessage(topic, payload, false);
+      byte[] payloadBytes = message.getPayload();
+      SubType transferType = resolveTransferSubType(bundle.envelope, topic);
+      if (shouldCaptureMessage(transferType)) {
+        captureMessage(topic, new String(payloadBytes), false);
+      }
       debug("MQTT publish from %s to %s", clientId, topic);
-      trace("MQTT publish payload: %s", payload);
+      trace("MQTT publish payload: %s", formatPayloadForTrace(transferType, payloadBytes));
       mqttClient.publish(topic, message);
 
 
@@ -434,6 +448,7 @@ public class SimpleMqttPipe extends MessageBase {
   private MqttMessage makeMqttMessage(Bundle bundle) {
     MqttMessage message = new MqttMessage();
     message.setPayload(bundle.sendBytes());
+    message.setQos(messageQos(bundle));
     message.setRetained(shouldRetainMessage(bundle));
     return message;
   }
@@ -446,13 +461,17 @@ public class SimpleMqttPipe extends MessageBase {
     return envelope == null ? makeTopic(EXCEPTION_ENVELOPE) : makeTopic(envelope);
   }
 
-  private static void validateUufiSegment(String name, String value) {
-    checkState(isNotEmpty(value), "UUFI topic segment '%s' must not be empty", name);
+  private static void validateTopicSegment(String name, String value) {
+    checkState(isNotEmpty(value), "Topic segment '%s' must not be empty", name);
     for (int i = 0; i < value.length(); i++) {
       char c = value.charAt(i);
       checkState(c != '/' && c != '\\' && c != '+' && c != '#' && !Character.isWhitespace(c),
-          "Invalid character in UUFI topic segment '%s': %s", name, value);
+          "Invalid character in topic segment '%s': %s", name, value);
     }
+  }
+
+  private static void validateUufiSegment(String name, String value) {
+    validateTopicSegment(name, value);
   }
 
   static String makeUufiTopic(String topicNamespace, Envelope envelope) {
@@ -493,8 +512,18 @@ public class SimpleMqttPipe extends MessageBase {
   }
 
   private String makeTopic(Envelope envelope) {
+    return makeTopic(envelope, sendTopicChannel);
+  }
+
+  static String makeTopic(Envelope envelope, String sendTopicChannel) {
     String topic = "";
-    if (envelope.gatewayId != null) {
+    if (envelope.subType == SubType.UPLOADS || envelope.subType == SubType.DOWNLOADS) {
+      if (isNotEmpty(envelope.subSetKey)) {
+        checkNotNull(envelope.subFolder, "Topic subSetKey requires subFolder");
+        validateTopicSegment("subSetKey", envelope.subSetKey);
+        topic = "/" + envelope.subSetKey + topic;
+      }
+    } else if (envelope.gatewayId != null) {
       topic = "/" + envelope.gatewayId + topic;
     }
     if (envelope.subFolder != null || !topic.isEmpty()) {
@@ -524,6 +553,98 @@ public class SimpleMqttPipe extends MessageBase {
     JsonNode field = node.get(fieldKey);
     return (field != null && field.isTextual() && !field.asText().isEmpty())
         ? field.asText() : null;
+  }
+
+  static SubType resolveTransferSubType(Envelope envelope, String topic) {
+    if (envelope != null && envelope.subType != null) {
+      return (envelope.subType == SubType.UPLOADS || envelope.subType == SubType.DOWNLOADS)
+          ? envelope.subType : null;
+    }
+    if (isNotEmpty(topic)) {
+      try {
+        Map<String, String> parsed = parseEnvelopeTopic(topic);
+        String rawSubType = parsed.get(SUBTYPE_PROPERTY_KEY);
+        if (SubType.UPLOADS.value().equals(rawSubType)) {
+          return SubType.UPLOADS;
+        }
+        if (SubType.DOWNLOADS.value().equals(rawSubType)) {
+          return SubType.DOWNLOADS;
+        }
+      } catch (Exception e) {
+        String[] segments = topic.split("/");
+        for (String segment : segments) {
+          if (SubType.DOWNLOADS.value().equals(segment)) {
+            return SubType.DOWNLOADS;
+          }
+          if (SubType.UPLOADS.value().equals(segment)) {
+            return SubType.UPLOADS;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  static boolean shouldCaptureMessage(SubType transferType) {
+    return transferType == null;
+  }
+
+  static boolean shouldCaptureMessage(Envelope envelope, String topic) {
+    return shouldCaptureMessage(resolveTransferSubType(envelope, topic));
+  }
+
+  static String formatPayloadForTrace(SubType transferType, byte[] payloadBytes) {
+    int byteLen = payloadBytes == null ? 0 : payloadBytes.length;
+    if (transferType == SubType.DOWNLOADS) {
+      return format("<redacted downloads payload, %d bytes>", byteLen);
+    }
+    if (transferType == SubType.UPLOADS) {
+      return format("<uploads payload, %d bytes>", byteLen);
+    }
+    return payloadBytes == null ? "" : new String(payloadBytes);
+  }
+
+  static String formatPayloadForTrace(Envelope envelope, String topic, byte[] payloadBytes) {
+    return formatPayloadForTrace(resolveTransferSubType(envelope, topic), payloadBytes);
+  }
+
+  static int messageQos(Bundle bundle) {
+    return bundle.envelope != null && bundle.envelope.subType == SubType.DOWNLOADS ? 0 : 1;
+  }
+
+  static int subscribeQos(String subscribeTopic) {
+    if (!isNotEmpty(subscribeTopic)) {
+      return 1;
+    }
+    String trimmed = subscribeTopic.startsWith("/") ? subscribeTopic.substring(1) : subscribeTopic;
+    String[] parts = trimmed.split("/");
+    String downloads = SubType.DOWNLOADS.value();
+    if (parts.length >= 5 && "r".equals(parts[0]) && "d".equals(parts[2])) {
+      int subTypeIdx = (parts.length >= 7 && SEND_CHANNEL_DESIGNATOR.equals(parts[4])) ? 6 : 4;
+      if (subTypeIdx < parts.length && downloads.equals(parts[subTypeIdx])) {
+        return 0;
+      }
+    } else if (parts.length >= 3 && "devices".equals(parts[0]) && downloads.equals(parts[2])) {
+      return 0;
+    } else {
+      for (int i = 0; i < parts.length; i++) {
+        if ("uufi".equals(parts[i])) {
+          int idx = i + 1;
+          if (idx + 1 < parts.length && "r".equals(parts[idx])) {
+            idx += 2;
+            if (idx + 1 < parts.length && "d".equals(parts[idx])) {
+              idx += 2;
+            }
+          }
+          if (idx + 1 < parts.length && "c".equals(parts[idx])
+              && downloads.equals(parts[idx + 1])) {
+            return 0;
+          }
+          break;
+        }
+      }
+    }
+    return 1;
   }
 
   static boolean shouldRetainMessage(Bundle bundle) {
@@ -559,7 +680,7 @@ public class SimpleMqttPipe extends MessageBase {
       if (isActive() && connected) {
         for (String subscribeTopic : subscribeTopics) {
           try {
-            mqttClient.subscribe(subscribeTopic);
+            mqttClient.subscribe(subscribeTopic, subscribeQos(subscribeTopic));
             info("Subscribed %s to topic %s", clientId, subscribeTopic);
           } catch (Exception e) {
             throw new RuntimeException("While subscribing to mqtt topic: " + subscribeTopic, e);
@@ -619,11 +740,16 @@ public class SimpleMqttPipe extends MessageBase {
 
     @Override
     public void messageArrived(String topic, MqttMessage message) {
-      String payload = new String(message.getPayload());
-      captureMessage(topic, payload, true);
+      byte[] payloadBytes = message.getPayload();
+      String payload = new String(payloadBytes);
+      SubType transferType = resolveTransferSubType(null, topic);
+      if (shouldCaptureMessage(transferType)) {
+        captureMessage(topic, payload, true);
+      }
       try {
         debug("MQTT message arrived on %s", topic);
-        trace("MQTT arrived payload: %s", payload);
+        trace("MQTT arrived payload: %s",
+            transferType == null ? payload : formatPayloadForTrace(transferType, payloadBytes));
         boolean isUufi = isUufiTopic(topic);
         if (isUufi) {
           String expectedPrefix = normalizeUufiPrefix(namespace);

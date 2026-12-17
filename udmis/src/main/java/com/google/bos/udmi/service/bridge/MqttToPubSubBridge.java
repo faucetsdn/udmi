@@ -83,6 +83,7 @@ import org.eclipse.paho.mqttv5.common.MqttMessage;
 import org.eclipse.paho.mqttv5.common.packet.MqttProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import udmi.schema.Envelope.SubType;
 import udmi.schema.IotAccess;
 import udmi.schema.IotAccess.IotProvider;
 
@@ -776,6 +777,24 @@ public class MqttToPubSubBridge {
                     logger.warn("Could not parse registry/device from topic: {}", parsedTopic);
                   }
 
+                  // Fail closed for ephemeral QoS-0 downloads: never bridge secrets to durable
+                  // Cloud Pub/Sub, regardless of topic shape or --omit_subtype.
+                  if (isDownloadsTopic(parsedTopic, topicSuffix)) {
+                    logger.warn(
+                        "Dropping ephemeral downloads message on topic {} (never bridged to "
+                            + "Pub/Sub)",
+                        parsedTopic);
+                    if (message.getQos() > 0) {
+                      try {
+                        mqttClient.messageArrivedComplete(message.getId(), message.getQos());
+                      } catch (MqttException e) {
+                        logger.warn("Failed to ACK dropped downloads message ID {}",
+                            message.getId(), e);
+                      }
+                    }
+                    return;
+                  }
+
                   // Prepare Pub/Sub message
                   Map<String, String> attributes = new HashMap<>();
                   attributes.put("mqttTopic", parsedTopic);
@@ -811,6 +830,12 @@ public class MqttToPubSubBridge {
                     }
                     if (parts.size() >= 2 && !parts.get(1).isEmpty()) {
                       attributes.put("subFolder", parts.get(1));
+                    }
+                    // Only extract subSetKey for durable QoS-1 uploads; downloads are
+                    // ephemeral QoS-0 cloud-to-device transfers and must not be bridged.
+                    if (parts.size() == 3 && !parts.get(1).isEmpty() && !parts.get(2).isEmpty()
+                        && SubType.UPLOADS.value().equals(parts.get(0))) {
+                      attributes.put("subSetKey", parts.get(2));
                     }
                   }
 
@@ -1121,6 +1146,51 @@ public class MqttToPubSubBridge {
       guidCache.put(cacheKey, "");
       return null;
     }
+  }
+
+  static boolean isDownloadsTopic(String parsedTopic, String topicSuffix) {
+    String downloads = SubType.DOWNLOADS.value();
+    if (topicSuffix != null && !topicSuffix.isEmpty()) {
+      String trimmed = topicSuffix;
+      while (trimmed.startsWith("/")) {
+        trimmed = trimmed.substring(1);
+      }
+      if (downloads.equals(trimmed) || trimmed.startsWith(downloads + "/")) {
+        return true;
+      }
+      List<String> suffixParts = Splitter.on('/').splitToList(trimmed);
+      if (suffixParts.size() >= 3 && "c".equals(suffixParts.get(0))
+          && !suffixParts.get(1).isEmpty() && downloads.equals(suffixParts.get(2))) {
+        return true;
+      }
+    }
+    if (parsedTopic == null || parsedTopic.isEmpty()) {
+      return false;
+    }
+    String trimmedTopic = parsedTopic;
+    while (trimmedTopic.startsWith("/")) {
+      trimmedTopic = trimmedTopic.substring(1);
+    }
+    List<String> parts = Splitter.on('/').splitToList(trimmedTopic);
+    if (parts.size() >= 3 && "devices".equals(parts.get(0))
+        && !parts.get(1).isEmpty() && downloads.equals(parts.get(2))) {
+      return true;
+    }
+    int uufiIdx = parts.indexOf("uufi");
+    if (uufiIdx >= 0 && !"r".equals(parts.get(0)) && !"devices".equals(parts.get(0))) {
+      int idx = uufiIdx + 1;
+      if (idx + 1 < parts.size() && "r".equals(parts.get(idx))) {
+        idx += 2;
+        if (idx + 1 < parts.size() && "d".equals(parts.get(idx))) {
+          idx += 2;
+        }
+      }
+      if (idx + 1 < parts.size() && "c".equals(parts.get(idx))
+          && downloads.equals(parts.get(idx + 1))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static void gracefulShutdown(MqttToPubSubBridge bridge, IMqttClient mqttClient,

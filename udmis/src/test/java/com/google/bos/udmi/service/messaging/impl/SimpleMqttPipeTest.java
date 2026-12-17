@@ -122,6 +122,82 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertEquals("events", legacyPointset.get(SUBTYPE_PROPERTY_KEY));
     assertEquals("pointset", legacyPointset.get(SUBFOLDER_PROPERTY_KEY));
     assertEquals(3, legacyPointset.keySet().size());
+
+    Map<String, String> implicitUpload =
+        parseEnvelopeTopic("/r/reg/d/dev/uploads/discovery/bacnet_trace");
+    assertEquals("uploads", implicitUpload.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("discovery", implicitUpload.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("bacnet_trace", implicitUpload.get(SUBSET_KEY));
+    assertNull(implicitUpload.get(GATEWAY_ID_KEY));
+
+    Map<String, String> implicitDownload =
+        parseEnvelopeTopic("/r/reg/d/dev/downloads/blobset/tls_client_key");
+    assertEquals("downloads", implicitDownload.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("blobset", implicitDownload.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("tls_client_key", implicitDownload.get(SUBSET_KEY));
+    assertNull(implicitDownload.get(GATEWAY_ID_KEY));
+
+    Map<String, String> channelDownload =
+        parseEnvelopeTopic("/r/reg/d/dev/c/control/downloads/blobset/tls_client_key");
+    assertEquals("control", channelDownload.get(SOURCE_KEY));
+    assertEquals("downloads", channelDownload.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("blobset", channelDownload.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("tls_client_key", channelDownload.get(SUBSET_KEY));
+    assertNull(channelDownload.get(GATEWAY_ID_KEY));
+
+    Map<String, String> implicitEmptySubFolder =
+        parseEnvelopeTopic("/r/reg/d/dev/uploads//bacnet_trace");
+    assertEquals("uploads", implicitEmptySubFolder.get(SUBTYPE_PROPERTY_KEY));
+    assertNull(implicitEmptySubFolder.get(SUBFOLDER_PROPERTY_KEY));
+    assertNull(implicitEmptySubFolder.get(SUBSET_KEY));
+    Map<String, String> implicitNullSubFolder =
+        parseEnvelopeTopic("/r/reg/d/dev/uploads/null/bacnet_trace");
+    assertNull(implicitNullSubFolder.get(SUBFOLDER_PROPERTY_KEY));
+    assertNull(implicitNullSubFolder.get(SUBSET_KEY));
+    assertTrue(
+        assertThrows(RuntimeException.class,
+            () -> parseEnvelopeTopic("/r/reg/d/dev/uploads/discovery/bacnet_trace/extra"))
+            .getCause() instanceof IllegalArgumentException);
+    assertTrue(
+        assertThrows(RuntimeException.class,
+            () -> parseEnvelopeTopic("/r/reg/d/dev/uploads/discovery/bacnet_trace/"))
+            .getCause() instanceof IllegalArgumentException);
+
+    Map<String, String> legacyUpload =
+        parseEnvelopeTopic("/devices/my-dev/uploads/discovery/bacnet_trace");
+    assertEquals("my-dev", legacyUpload.get(DEVICE_ID_KEY));
+    assertEquals("uploads", legacyUpload.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("discovery", legacyUpload.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("bacnet_trace", legacyUpload.get(SUBSET_KEY));
+
+    Map<String, String> legacyDownload =
+        parseEnvelopeTopic("/devices/my-dev/downloads/blobset/tls_client_key");
+    assertEquals("my-dev", legacyDownload.get(DEVICE_ID_KEY));
+    assertEquals("downloads", legacyDownload.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("blobset", legacyDownload.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("tls_client_key", legacyDownload.get(SUBSET_KEY));
+
+    Map<String, String> legacyEventExtra =
+        parseEnvelopeTopic("/devices/my-dev/events/pointset/not_subset");
+    assertNull(legacyEventExtra.get(SUBSET_KEY));
+
+    Map<String, String> legacyEmptySubFolder =
+        parseEnvelopeTopic("/devices/my-dev/uploads//bacnet_trace");
+    assertNull(legacyEmptySubFolder.get(SUBFOLDER_PROPERTY_KEY));
+    assertNull(legacyEmptySubFolder.get(SUBSET_KEY));
+
+    Map<String, String> legacyNullSubFolder =
+        parseEnvelopeTopic("/devices/my-dev/uploads/null/bacnet_trace");
+    assertNull(legacyNullSubFolder.get(SUBFOLDER_PROPERTY_KEY));
+    assertNull(legacyNullSubFolder.get(SUBSET_KEY));
+
+    Map<String, String> legacyFourSegments =
+        parseEnvelopeTopic("/devices/my-dev/uploads/discovery/bacnet_trace/extra");
+    assertNull(legacyFourSegments.get(SUBSET_KEY));
+
+    Map<String, String> legacyTrailingSlash =
+        parseEnvelopeTopic("/devices/my-dev/uploads/discovery/bacnet_trace/");
+    assertNull(legacyTrailingSlash.get(SUBSET_KEY));
   }
 
   @Test
@@ -315,5 +391,148 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertEquals(
         List.of(),
         SimpleMqttPipe.resolveSubscribeTopics("default", expander.expand(null)));
+  }
+
+  @Test
+  public void makeTopicUsesSubSetKeyForUploadsDownloadsAndGatewayIdOtherwise() {
+    Envelope uploadEnv = new Envelope();
+    uploadEnv.deviceRegistryId = "reg";
+    uploadEnv.deviceId = "dev";
+    uploadEnv.subType = SubType.UPLOADS;
+    uploadEnv.subFolder = SubFolder.DISCOVERY;
+    uploadEnv.subSetKey = "bacnet_trace";
+    uploadEnv.gatewayId = "ignored-gw";
+    assertEquals("/r/reg/d/dev/uploads/discovery/bacnet_trace",
+        SimpleMqttPipe.makeTopic(uploadEnv, ""));
+
+    Envelope downloadEnv = new Envelope();
+    downloadEnv.deviceRegistryId = "reg";
+    downloadEnv.deviceId = "dev";
+    downloadEnv.subType = SubType.DOWNLOADS;
+    downloadEnv.subFolder = SubFolder.BLOBSET;
+    downloadEnv.subSetKey = "tls_client_key";
+    String downloadTopic = SimpleMqttPipe.makeTopic(downloadEnv, "/c/control");
+    assertEquals("/r/reg/d/dev/c/control/downloads/blobset/tls_client_key", downloadTopic);
+    Map<String, String> roundTrip = parseEnvelopeTopic(downloadTopic);
+    assertEquals("control", roundTrip.get(SOURCE_KEY));
+    assertEquals("downloads", roundTrip.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("blobset", roundTrip.get(SUBFOLDER_PROPERTY_KEY));
+    assertEquals("tls_client_key", roundTrip.get(SUBSET_KEY));
+
+    Envelope emptySubSetEnv = new Envelope();
+    emptySubSetEnv.deviceRegistryId = "reg";
+    emptySubSetEnv.deviceId = "dev";
+    emptySubSetEnv.subType = SubType.UPLOADS;
+    emptySubSetEnv.subFolder = SubFolder.DISCOVERY;
+    emptySubSetEnv.subSetKey = "";
+    assertEquals("/r/reg/d/dev/uploads/discovery",
+        SimpleMqttPipe.makeTopic(emptySubSetEnv, ""));
+
+    Envelope eventEnv = new Envelope();
+    eventEnv.deviceRegistryId = "reg";
+    eventEnv.deviceId = "dev";
+    eventEnv.subType = SubType.EVENTS;
+    eventEnv.subFolder = SubFolder.POINTSET;
+    eventEnv.gatewayId = "gw-1";
+    eventEnv.subSetKey = "ignored-subset";
+    assertEquals("/r/reg/d/dev/events/pointset/gw-1",
+        SimpleMqttPipe.makeTopic(eventEnv, ""));
+  }
+
+  @Test
+  public void messageQosUsesZeroForDownloadsAndOneOtherwise() {
+    Envelope downloadEnv = new Envelope();
+    downloadEnv.subType = SubType.DOWNLOADS;
+    Bundle downloadBundle = new Bundle(downloadEnv, Map.of());
+    assertEquals(0, SimpleMqttPipe.messageQos(downloadBundle));
+    assertFalse(SimpleMqttPipe.shouldRetainMessage(downloadBundle));
+
+    Envelope uploadEnv = new Envelope();
+    uploadEnv.subType = SubType.UPLOADS;
+    Bundle uploadBundle = new Bundle(uploadEnv, Map.of());
+    assertEquals(1, SimpleMqttPipe.messageQos(uploadBundle));
+    assertFalse(SimpleMqttPipe.shouldRetainMessage(uploadBundle));
+
+    Envelope eventEnv = new Envelope();
+    eventEnv.subType = SubType.EVENTS;
+    Bundle eventBundle = new Bundle(eventEnv, Map.of());
+    assertEquals(1, SimpleMqttPipe.messageQos(eventBundle));
+
+    Bundle nullEnvBundle = new Bundle((Envelope) null, Map.of());
+    nullEnvBundle.envelope = null;
+    assertEquals(1, SimpleMqttPipe.messageQos(nullEnvBundle));
+
+    assertEquals(0, SimpleMqttPipe.subscribeQos("/r/+/d/+/downloads/#"));
+    assertEquals(0, SimpleMqttPipe.subscribeQos("/r/reg/d/dev/c/control/downloads/#"));
+    assertEquals(0, SimpleMqttPipe.subscribeQos("/devices/dev/downloads/#"));
+    assertEquals(0, SimpleMqttPipe.subscribeQos("/uufi/r/+/d/+/c/downloads/#"));
+    assertEquals(1, SimpleMqttPipe.subscribeQos("/r/+/d/+/uploads/#"));
+    assertEquals(1, SimpleMqttPipe.subscribeQos("/r/downloads/d/downloads/events/#"));
+  }
+
+  @Test
+  public void makeTopicRejectsMissingSubFolderOrInvalidSubSetKey() {
+    Envelope nullSubFolder = new Envelope();
+    nullSubFolder.deviceRegistryId = "reg";
+    nullSubFolder.deviceId = "dev";
+    nullSubFolder.subType = SubType.UPLOADS;
+    nullSubFolder.subFolder = null;
+    nullSubFolder.subSetKey = "bacnet_trace";
+    assertThrows(NullPointerException.class,
+        () -> SimpleMqttPipe.makeTopic(nullSubFolder, ""));
+
+    for (String badKey : List.of("foo/bar", "a+b", "a#b", "a\\b", "a b", "key\n")) {
+      Envelope invalidKeyEnv = new Envelope();
+      invalidKeyEnv.deviceRegistryId = "reg";
+      invalidKeyEnv.deviceId = "dev";
+      invalidKeyEnv.subType = SubType.DOWNLOADS;
+      invalidKeyEnv.subFolder = SubFolder.BLOBSET;
+      invalidKeyEnv.subSetKey = badKey;
+      assertThrows(IllegalStateException.class,
+          () -> SimpleMqttPipe.makeTopic(invalidKeyEnv, ""));
+    }
+  }
+
+  @Test
+  public void transferPayloadsSkipCaptureAndRedactOrSummarizeTrace() {
+    Envelope downloadEnv = new Envelope();
+    downloadEnv.subType = SubType.DOWNLOADS;
+    String downloadTopic = "/r/reg/d/dev/downloads/blobset/tls_client_key";
+    assertFalse(SimpleMqttPipe.shouldCaptureMessage(downloadEnv, downloadTopic));
+    assertFalse(SimpleMqttPipe.shouldCaptureMessage(null, downloadTopic));
+    byte[] secretBytes = "{\"data\":\"TOP_SECRET_KEY\"}".getBytes();
+    String downloadTrace =
+        SimpleMqttPipe.formatPayloadForTrace(downloadEnv, downloadTopic, secretBytes);
+    assertEquals("<redacted downloads payload, " + secretBytes.length + " bytes>", downloadTrace);
+    assertFalse(downloadTrace.contains("TOP_SECRET_KEY"));
+    assertEquals(downloadTrace,
+        SimpleMqttPipe.formatPayloadForTrace(null, downloadTopic, secretBytes));
+
+    // Malformed downloads topic still skips capture and redacts secrets.
+    String malformedDownload = "/r/reg/d/dev/downloads/blobset/tls_client_key/extra";
+    assertFalse(SimpleMqttPipe.shouldCaptureMessage(null, malformedDownload));
+    assertFalse(SimpleMqttPipe.formatPayloadForTrace(null, malformedDownload, secretBytes)
+        .contains("TOP_SECRET_KEY"));
+
+    Envelope uploadEnv = new Envelope();
+    uploadEnv.subType = SubType.UPLOADS;
+    String uploadTopic = "/r/reg/d/dev/uploads/discovery/bacnet_trace";
+    assertFalse(SimpleMqttPipe.shouldCaptureMessage(uploadEnv, uploadTopic));
+    assertFalse(SimpleMqttPipe.shouldCaptureMessage(null, uploadTopic));
+    byte[] chunkBytes = "{\"data\":\"BASE64_PCAP_CHUNK\"}".getBytes();
+    String uploadTrace =
+        SimpleMqttPipe.formatPayloadForTrace(uploadEnv, uploadTopic, chunkBytes);
+    assertEquals("<uploads payload, " + chunkBytes.length + " bytes>", uploadTrace);
+    assertFalse(uploadTrace.contains("BASE64_PCAP_CHUNK"));
+
+    // Regular events (including gatewayId named "downloads") still capture & trace normally.
+    Envelope eventEnv = new Envelope();
+    eventEnv.subType = SubType.EVENTS;
+    String eventTopic = "/r/reg/d/dev/events/pointset/downloads";
+    assertTrue(SimpleMqttPipe.shouldCaptureMessage(eventEnv, eventTopic));
+    assertTrue(SimpleMqttPipe.shouldCaptureMessage(null, eventTopic));
+    byte[] eventBytes = "{\"points\":{}}".getBytes();
+    assertEquals("{\"points\":{}}",
+        SimpleMqttPipe.formatPayloadForTrace(null, eventTopic, eventBytes));
   }
 }
