@@ -54,6 +54,7 @@ public final class MqttJwtProxy implements AutoCloseable {
   private static final int PRE_AUTH_CONNECT_TIMEOUT_SECONDS = 10;
   private static final int AUTH_QUEUE_CAPACITY = 256;
   private static final long POLL_INTERVAL_MS = 500L;
+  private static final int MAX_INITIAL_TLS_LOAD_ATTEMPTS = 5;
   private static final Duration CERT_EXPIRY_WARN_WINDOW = Duration.ofDays(14);
   private static final int SAN_DNS_NAME = 2;
   private static final int SAN_IP_ADDRESS = 7;
@@ -121,13 +122,15 @@ public final class MqttJwtProxy implements AutoCloseable {
             managedAuthProvider, config.projectId(), config.cloudRegion(), clock);
       }
 
-      this.serverSslContext = buildServerSslContext();
-      this.backendSslContext = config.brokerTls() ? buildBackendSslContext() : null;
-      try {
-        this.lastTlsFingerprint = computeTlsFingerprint();
-      } catch (IOException e) {
-        throw new SSLException("Failed to fingerprint TLS credentials: " + e.getMessage(), e);
-      }
+      TlsSnapshot initialTls = loadConsistentTlsSnapshot(
+          this::computeTlsFingerprintChecked,
+          this::buildServerSslContext,
+          () -> config.brokerTls() ? buildBackendSslContext() : null,
+          MAX_INITIAL_TLS_LOAD_ATTEMPTS,
+          POLL_INTERVAL_MS);
+      this.serverSslContext = initialTls.serverSslContext();
+      this.backendSslContext = initialTls.backendSslContext();
+      this.lastTlsFingerprint = initialTls.fingerprint();
 
       if (tlsReloadIntervalMs > 0) {
         tlsReloadExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -289,6 +292,65 @@ public final class MqttJwtProxy implements AutoCloseable {
     }
   }
 
+  @FunctionalInterface
+  interface TlsSupplier<T> {
+    T get() throws SSLException;
+  }
+
+  record TlsSnapshot(
+      SslContext serverSslContext, SslContext backendSslContext, byte[] fingerprint) {}
+
+  static TlsSnapshot loadConsistentTlsSnapshot(
+      TlsSupplier<byte[]> fingerprinter,
+      TlsSupplier<SslContext> serverLoader,
+      TlsSupplier<SslContext> backendLoader,
+      int maxAttempts,
+      long retryDelayMs)
+      throws SSLException, InterruptedException {
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      byte[] beforeFingerprint = fingerprinter.get();
+      SslContext nextServerSsl;
+      SslContext nextBackendSsl;
+      try {
+        nextServerSsl = serverLoader.get();
+        nextBackendSsl = backendLoader.get();
+      } catch (SSLException e) {
+        byte[] afterFailureFingerprint = fingerprinter.get();
+        if (!Arrays.equals(beforeFingerprint, afterFailureFingerprint)
+            && attempt < maxAttempts) {
+          LOG.warn(
+              "TLS credentials changed while loading (attempt {}/{}): {}; retrying",
+              attempt, maxAttempts, e.getMessage());
+          if (retryDelayMs > 0) {
+            Thread.sleep(retryDelayMs);
+          }
+          continue;
+        }
+        throw e;
+      }
+      byte[] afterFingerprint = fingerprinter.get();
+      if (Arrays.equals(beforeFingerprint, afterFingerprint)) {
+        return new TlsSnapshot(nextServerSsl, nextBackendSsl, afterFingerprint);
+      }
+      LOG.warn(
+          "TLS credentials changed during startup load (attempt {}/{}); retrying",
+          attempt, maxAttempts);
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        Thread.sleep(retryDelayMs);
+      }
+    }
+    throw new SSLException(
+        "TLS credentials changed across " + maxAttempts + " consecutive load attempts");
+  }
+
+  private byte[] computeTlsFingerprintChecked() throws SSLException {
+    try {
+      return computeTlsFingerprint();
+    } catch (IOException e) {
+      throw new SSLException("Failed to fingerprint TLS credentials: " + e.getMessage(), e);
+    }
+  }
+
   private void reloadSslContextsIfChanged() {
     try {
       byte[] beforeFingerprint = computeTlsFingerprint();
@@ -403,6 +465,7 @@ public final class MqttJwtProxy implements AutoCloseable {
       PrivateKey clientKey = CertManager.loadPrivateKey(config.brokerKeyPath().toFile());
       return SslContextBuilder.forClient()
           .protocols(TLS_PROTOCOLS)
+          .endpointIdentificationAlgorithm("HTTPS")
           .trustManager(caCert)
           .keyManager(clientKey, clientCert)
           .build();

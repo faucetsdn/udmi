@@ -1,6 +1,7 @@
 package com.google.bos.udmi.service.proxy;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.bos.udmi.service.proxy.DeviceAuthProvider.AuthLookupException;
@@ -29,6 +30,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
 import org.bouncycastle.cert.X509v3CertificateBuilder;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
@@ -173,6 +176,38 @@ class JwtAuthenticatorTest {
     assertThrows(AuthenticationException.class, () -> authenticator.authenticate(wrongAlg, ahuId));
   }
 
+  @Test
+  void rejectsOutOfRangeEpochClaimsAsNonTransientAuthFailure() throws Exception {
+    KeyPair rsaKp = generateRsaKeyPair();
+    records.put(REGISTRY + "/AHU-1",
+        new DeviceAuthRecord(List.of(rsaKp.getPublic()), false, "pass-1"));
+    ClientIdentity ahuId = identity(PROJECT, REGION, REGISTRY, "AHU-1");
+
+    long nowSec = FIXED_NOW.getEpochSecond();
+    List<String> outOfRangePayloads = List.of(
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":1e30,\"exp\":" + (nowSec + 3600) + "}",
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":-1e30,\"exp\":" + (nowSec + 3600) + "}",
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":" + nowSec + ",\"exp\":1e30}",
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":" + Long.MAX_VALUE
+            + ",\"exp\":" + (nowSec + 3600) + "}",
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":" + nowSec
+            + ",\"exp\":" + Long.MAX_VALUE + "}",
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":" + Long.MIN_VALUE
+            + ",\"exp\":" + (nowSec + 3600) + "}",
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":999999999999999999999999999999,\"exp\":"
+            + (nowSec + 3600) + "}");
+
+    for (String payloadJson : outOfRangePayloads) {
+      String jwt = signRawJwt("RS256", rsaKp.getPrivate(), payloadJson);
+      AuthenticationException ex = assertThrows(
+          AuthenticationException.class,
+          () -> authenticator.authenticate(jwt, ahuId),
+          "Expected AuthenticationException for payload: " + payloadJson);
+      assertFalse(ex.isTransientError(),
+          "Out-of-range timestamp must be non-transient (0x04) for payload: " + payloadJson);
+    }
+  }
+
   static ClientIdentity identity(String project, String region, String registry, String device) {
     String raw = "projects/" + project + "/locations/" + region
         + "/registries/" + registry + "/devices/" + device;
@@ -192,9 +227,14 @@ class JwtAuthenticatorTest {
   }
 
   static X509Certificate selfSignCert(KeyPair kp, String sigAlg, String dn) throws Exception {
+    return selfSignCert(kp, sigAlg, dn, new GeneralName[0]);
+  }
+
+  static X509Certificate selfSignCert(
+      KeyPair kp, String sigAlg, String dn, GeneralName... sans) throws Exception {
     Instant now = Instant.now();
     return signCert(dn, kp.getPublic(), dn, kp.getPrivate(), sigAlg,
-        now.minusSeconds(60), now.plusSeconds(86400), false);
+        now.minusSeconds(60), now.plusSeconds(86400), false, sans);
   }
 
   static X509Certificate signCert(
@@ -206,6 +246,20 @@ class JwtAuthenticatorTest {
       Instant notBefore,
       Instant notAfter,
       boolean isCa) throws Exception {
+    return signCert(subjectDn, subjectKey, issuerDn, issuerKey, sigAlg, notBefore, notAfter,
+        isCa, new GeneralName[0]);
+  }
+
+  static X509Certificate signCert(
+      String subjectDn,
+      PublicKey subjectKey,
+      String issuerDn,
+      PrivateKey issuerKey,
+      String sigAlg,
+      Instant notBefore,
+      Instant notAfter,
+      boolean isCa,
+      GeneralName... sans) throws Exception {
     X509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
         new X500Name(issuerDn),
         BigInteger.valueOf(System.nanoTime()),
@@ -214,6 +268,9 @@ class JwtAuthenticatorTest {
         new X500Name(subjectDn),
         subjectKey);
     builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(isCa));
+    if (sans != null && sans.length > 0) {
+      builder.addExtension(Extension.subjectAlternativeName, false, new GeneralNames(sans));
+    }
     ContentSigner signer = new JcaContentSignerBuilder(sigAlg).build(issuerKey);
     return new JcaX509CertificateConverter().getCertificate(builder.build(signer));
   }
@@ -228,10 +285,14 @@ class JwtAuthenticatorTest {
 
   static String signJwt(
       String alg, PrivateKey key, String audience, Instant iat, Instant exp) throws Exception {
+    String payloadJson = "{\"aud\":\"" + audience + "\",\"iat\":" + iat.getEpochSecond()
+        + ",\"exp\":" + exp.getEpochSecond() + "}";
+    return signRawJwt(alg, key, payloadJson);
+  }
+
+  static String signRawJwt(String alg, PrivateKey key, String payloadJson) throws Exception {
     String header = encodeSegment("{\"alg\":\"" + alg + "\",\"typ\":\"JWT\"}");
-    String payload = encodeSegment(
-        "{\"aud\":\"" + audience + "\",\"iat\":" + iat.getEpochSecond()
-            + ",\"exp\":" + exp.getEpochSecond() + "}");
+    String payload = encodeSegment(payloadJson);
     String signingInput = header + "." + payload;
     String jcaAlg = "RS256".equals(alg) ? "SHA256withRSA" : "SHA256withECDSAinP1363Format";
     Signature sig = Signature.getInstance(jcaAlg);

@@ -13,6 +13,7 @@ import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
@@ -107,8 +108,8 @@ public final class JwtAuthenticator {
               + expectedProjectId + "'");
     }
 
-    Instant issuedAt = Instant.ofEpochSecond(requireEpochSeconds(payload, "iat"));
-    Instant expiresAt = Instant.ofEpochSecond(requireEpochSeconds(payload, "exp"));
+    Instant issuedAt = requireEpochInstant(payload, "iat");
+    Instant expiresAt = requireEpochInstant(payload, "exp");
     validateTimestamps(issuedAt, expiresAt, clock.instant());
 
     DeviceAuthRecord authRecord;
@@ -224,13 +225,25 @@ public final class JwtAuthenticator {
     return value.asText();
   }
 
-  private static long requireEpochSeconds(JsonNode node, String field)
+  private static Instant requireEpochInstant(JsonNode node, String field)
       throws AuthenticationException {
     JsonNode value = node.get(field);
     if (value == null || !value.isNumber()) {
       throw new AuthenticationException("JWT payload missing numeric '" + field + "'");
     }
-    return value.longValue();
+    if (!value.canConvertToLong()) {
+      throw new AuthenticationException("JWT '" + field + "' value is out of range");
+    }
+    long epochSeconds = value.longValue();
+    if (epochSeconds < Instant.MIN.getEpochSecond()
+        || epochSeconds > Instant.MAX.getEpochSecond()) {
+      throw new AuthenticationException("JWT '" + field + "' value is out of range");
+    }
+    try {
+      return Instant.ofEpochSecond(epochSeconds);
+    } catch (DateTimeException e) {
+      throw new AuthenticationException("Invalid JWT '" + field + "' timestamp", e);
+    }
   }
 
   private static void validateTimestamps(Instant issuedAt, Instant expiresAt, Instant now)

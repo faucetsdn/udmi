@@ -5,11 +5,14 @@ import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateRsa
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.selfSignCert;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signCert;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signJwt;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signRawJwt;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.toPem;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -71,8 +74,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLException;
+import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -112,7 +117,12 @@ class MqttJwtProxyIntegrationTest {
   @BeforeEach
   void setUp() throws Exception {
     KeyPair brokerKp = generateRsaKeyPair();
-    serverCert = selfSignCert(brokerKp, "SHA256withRSA", "CN=localhost");
+    serverCert = selfSignCert(
+        brokerKp,
+        "SHA256withRSA",
+        "CN=localhost",
+        new GeneralName(GeneralName.dNSName, "localhost"),
+        new GeneralName(GeneralName.iPAddress, "127.0.0.1"));
     certPath = tempDir.resolve("server.crt");
     keyPath = tempDir.resolve("server.key");
     Files.writeString(certPath, toPem(serverCert));
@@ -989,6 +999,203 @@ class MqttJwtProxyIntegrationTest {
       assertTrue(connectedWithRotatedCert,
           "Expected proxy to hot-reload rotated server certificate without restart");
     }
+  }
+
+  @Test
+  void rejectsBackendBrokerCertificateWithMismatchedHostname() throws Exception {
+    KeyPair caKp = generateRsaKeyPair();
+    Instant now = Instant.now();
+    X509Certificate siteCa = signCert(
+        "CN=Site-Private-CA", caKp.getPublic(), "CN=Site-Private-CA", caKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), true);
+
+    // Rogue certificate signed by the SAME trusted site CA, but issued for a device (no 127.0.0.1).
+    KeyPair rogueKp = generateRsaKeyPair();
+    X509Certificate rogueBrokerCert = signCert(
+        "CN=device-1", rogueKp.getPublic(), "CN=Site-Private-CA", caKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false,
+        new GeneralName(GeneralName.dNSName, "device-1.local"));
+
+    KeyPair proxyClientKp = generateRsaKeyPair();
+    X509Certificate proxyClientCert = signCert(
+        "CN=proxy", proxyClientKp.getPublic(), "CN=Site-Private-CA", caKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false);
+
+    Path caPath = tempDir.resolve("site-ca.crt");
+    Path proxyClientCertPath = tempDir.resolve("proxy-client.crt");
+    Path proxyClientKeyPath = tempDir.resolve("proxy-client.key");
+    Files.writeString(caPath, toPem(siteCa));
+    Files.writeString(proxyClientCertPath, toPem(proxyClientCert));
+    Files.writeString(proxyClientKeyPath, toPem(proxyClientKp.getPrivate()));
+
+    BlockingQueue<MqttMessage> rogueReceived = new LinkedBlockingQueue<>();
+    SslContext rogueBrokerSsl = SslContextBuilder.forServer(rogueKp.getPrivate(), rogueBrokerCert)
+        .clientAuth(ClientAuth.REQUIRE)
+        .trustManager(siteCa)
+        .build();
+    Channel rogueChannel = new ServerBootstrap()
+        .group(testGroup)
+        .channel(NioServerSocketChannel.class)
+        .childHandler(new ChannelInitializer<SocketChannel>() {
+          @Override
+          protected void initChannel(SocketChannel ch) {
+            ch.pipeline().addLast(rogueBrokerSsl.newHandler(ch.alloc()));
+            ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
+            ch.pipeline().addLast(MqttEncoder.INSTANCE);
+            ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
+              @Override
+              protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
+                rogueReceived.add(msg);
+                if (msg instanceof MqttConnectMessage) {
+                  ctx.writeAndFlush(new MqttConnAckMessage(
+                      new MqttFixedHeader(
+                          MqttMessageType.CONNACK, false, MqttQoS.AT_MOST_ONCE, false, 0),
+                      new MqttConnAckVariableHeader(
+                          MqttConnectReturnCode.CONNECTION_ACCEPTED, false)));
+                }
+              }
+            });
+          }
+        })
+        .bind("127.0.0.1", 0)
+        .sync()
+        .channel();
+
+    try {
+      int roguePort = ((InetSocketAddress) rogueChannel.localAddress()).getPort();
+      DeviceAuthProvider authProvider = (reg, dev) -> {
+        DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+        if (record == null) {
+          throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+        }
+        return record;
+      };
+      ProxyConfig rogueProxyConfig = new ProxyConfig(
+          "127.0.0.1", 0, certPath, keyPath,
+          "127.0.0.1", roguePort, true, caPath, proxyClientCertPath, proxyClientKeyPath,
+          "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 4);
+
+      try (MqttJwtProxy strictProxy = new MqttJwtProxy(
+          rogueProxyConfig,
+          new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC()),
+          Clock.systemUTC())) {
+        InetSocketAddress strictAddr = strictProxy.start();
+        BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+        Channel client = connectOneWayTlsClient(clientInbox, strictAddr, serverCert);
+        try {
+          String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+              Instant.now(), Instant.now().plusSeconds(3600));
+          client.writeAndFlush(buildConnect(
+              MqttVersion.MQTT_3_1_1,
+              "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                  + REGISTRY + "/devices/AHU-1",
+              jwt,
+              true));
+          assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+              "Expected proxy to close client session when backend broker cert fails hostname "
+                  + "verification");
+          assertNull(clientInbox.poll(200, TimeUnit.MILLISECONDS),
+              "Proxy must not accept session when backend broker cert SAN does not match "
+                  + "127.0.0.1");
+          assertNull(rogueReceived.poll(200, TimeUnit.MILLISECONDS),
+              "Proxy must never forward CONNECT to a backend broker failing hostname verification");
+        } finally {
+          client.close().sync();
+        }
+      }
+    } finally {
+      rogueChannel.close().sync();
+    }
+  }
+
+  @Test
+  void rejectsOutOfRangeJwtTimestampsWithBadCredentialsNotServerUnavailable() throws Exception {
+    long nowSec = Instant.now().getEpochSecond();
+    String clientId = "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+        + REGISTRY + "/devices/AHU-1";
+    String hugeIatJwt = signRawJwt("RS256", rsaDeviceKp.getPrivate(),
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":1e30,\"exp\":" + (nowSec + 3600) + "}");
+    String maxLongExpJwt = signRawJwt("RS256", rsaDeviceKp.getPrivate(),
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":" + nowSec + ",\"exp\":" + Long.MAX_VALUE + "}");
+
+    assertRejectedConnect(clientId, hugeIatJwt);
+    assertRejectedConnect(clientId, maxLongExpJwt);
+  }
+
+  @Test
+  void startupTlsSnapshotRetriesOnConcurrentRotationAndFailsFastOnStaticError() throws Exception {
+    KeyPair kp1 = generateRsaKeyPair();
+    KeyPair kp2 = generateRsaKeyPair();
+    X509Certificate cert1 = selfSignCert(kp1, "SHA256withRSA", "CN=v1");
+    X509Certificate cert2 = selfSignCert(kp2, "SHA256withRSA", "CN=v2");
+    SslContext ssl1 = SslContextBuilder.forServer(kp1.getPrivate(), cert1).build();
+    SslContext ssl2 = SslContextBuilder.forServer(kp2.getPrivate(), cert2).build();
+
+    byte[] fp1 = new byte[] {1, 2, 3};
+    byte[] fp2 = new byte[] {4, 5, 6};
+
+    // Case 1: Rotation happens right after attempt 1 loads ssl1 (before afterFingerprint).
+    // Snapshot loader must NOT commit ssl1 under fp2; it must retry and return ssl2 with fp2.
+    AtomicReference<byte[]> currentFp = new AtomicReference<>(fp1);
+    AtomicInteger serverLoads = new AtomicInteger();
+    MqttJwtProxy.TlsSnapshot rotated = MqttJwtProxy.loadConsistentTlsSnapshot(
+        currentFp::get,
+        () -> {
+          int call = serverLoads.incrementAndGet();
+          if (call == 1) {
+            currentFp.set(fp2);
+            return ssl1;
+          }
+          return ssl2;
+        },
+        () -> null,
+        5,
+        0L);
+    assertEquals(2, serverLoads.get(), "Expected retry when fingerprint changed during load");
+    assertSame(ssl2, rotated.serverSslContext());
+    assertArrayEquals(fp2, rotated.fingerprint());
+
+    // Case 2: Mid-write rotation causes transient SSLException on attempt 1, then settles to fp2.
+    AtomicReference<byte[]> midWriteFp = new AtomicReference<>(fp1);
+    AtomicInteger midWriteLoads = new AtomicInteger();
+    MqttJwtProxy.TlsSnapshot recovered = MqttJwtProxy.loadConsistentTlsSnapshot(
+        midWriteFp::get,
+        () -> {
+          int call = midWriteLoads.incrementAndGet();
+          if (call == 1) {
+            midWriteFp.set(fp2);
+            throw new SSLException("mismatched mid-rotation key");
+          }
+          return ssl2;
+        },
+        () -> null,
+        5,
+        0L);
+    assertEquals(2, midWriteLoads.get());
+    assertSame(ssl2, recovered.serverSslContext());
+    assertArrayEquals(fp2, recovered.fingerprint());
+
+    // Case 3: Static invalid TLS credentials must fail fast on attempt 1 without retrying.
+    AtomicInteger staticLoads = new AtomicInteger();
+    assertThrows(SSLException.class, () -> MqttJwtProxy.loadConsistentTlsSnapshot(
+        () -> fp1,
+        () -> {
+          staticLoads.incrementAndGet();
+          throw new SSLException("expired certificate");
+        },
+        () -> null,
+        5,
+        0L));
+    assertEquals(1, staticLoads.get(), "Static TLS error must fail fast on first attempt");
+
+    // Case 4: Continuous rotation across all attempts fails fast with SSLException.
+    AtomicInteger thrashCounter = new AtomicInteger();
+    assertThrows(SSLException.class, () -> MqttJwtProxy.loadConsistentTlsSnapshot(
+        () -> new byte[] {(byte) thrashCounter.incrementAndGet()},
+        () -> ssl1,
+        () -> null,
+        3,
+        0L));
   }
 
   @Test
