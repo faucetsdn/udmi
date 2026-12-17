@@ -189,6 +189,30 @@ Stores device metadata blocks, physical coordinates, network interface bindings,
 
 ---
 
+### Table: `udmi_pcap_captures` (Discovery PCAP Upload Metadata)
+Tracks finalized, aborted, and failed `uploads/discovery/<subSetKey>` packet capture transfers. Uniqueness is enforced on `(site, device_id, scan, generation)` with a terminal-state upsert guard so late notifications cannot overwrite `COMPLETED`, `ABORTED`, or `FAILED` rows.
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `id` | `SERIAL PRIMARY KEY` | Auto-incrementing row ID |
+| `site` | `VARCHAR(255) NOT NULL` | Device registry / site identifier |
+| `device_id` | `VARCHAR(255) NOT NULL` | Reporting gateway or device ID |
+| `scan` | `VARCHAR(128) NOT NULL` | Discovery scan key (`Envelope.subSetKey`) |
+| `generation` | `VARCHAR(64) NOT NULL` | Capture generation timestamp ID |
+| `family` | `VARCHAR(50)` | Protocol family (e.g. `bacnet`, `ipv4`, `ethmac`) |
+| `status` | `VARCHAR(32) NOT NULL` | Terminal transfer state (`COMPLETED`, `ABORTED`, `FAILED`) |
+| `gcs_uri` | `TEXT` | Finalized `gs://...` or local `file://...` artifact URI |
+| `sha256` | `VARCHAR(64)` | Verified lowercase hex SHA-256 digest of reassembled payload |
+| `byte_size` | `BIGINT` | Total decoded byte size |
+| `chunk_count` | `INTEGER` | Total reassembled chunk count (`N`) |
+| `error_message` | `TEXT` | Abort or integrity failure detail when applicable |
+| `created_at` | `TIMESTAMP WITH TIME ZONE` | Record creation timestamp (`DEFAULT CURRENT_TIMESTAMP`) |
+| `updated_at` | `TIMESTAMP WITH TIME ZONE` | Last update timestamp (`DEFAULT CURRENT_TIMESTAMP`) |
+
+**Constraint:** `UNIQUE (site, device_id, scan, generation)`
+
+---
+
 ## 3. InfluxDB Time-Series Schema
 
 InfluxDB v2 ingests numeric, boolean, and textual point telemetry from `events/pointset` messages.

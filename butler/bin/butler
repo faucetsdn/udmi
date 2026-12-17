@@ -1,31 +1,52 @@
 #!/usr/bin/env python3
-"""Unified CLI entrypoint for Butler services (Discovery, Mapping, Ingestion)."""
+"""Unified CLI entrypoint for Butler services (Discovery, Mapping, Ingestion, Uploads)."""
 
 import argparse
 import json
+import logging
+import math
 import os
 import sys
+from typing import List, Optional
 
-# Ensure venv python is used if present
 script_dir = os.path.dirname(os.path.realpath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(script_dir, "../.."))
-venv_dir = os.path.join(REPO_ROOT, "venv")
-venv_python = os.path.join(venv_dir, "bin", "python3")
-if os.path.exists(venv_python) and sys.prefix != venv_dir:
-    os.environ["VIRTUAL_ENV"] = venv_dir
-    os.execv(venv_python, [venv_python] + sys.argv)
+
+
+def _maybe_reexec_in_venv() -> None:
+    """Re-executes inside the repository virtualenv when invoked as a script."""
+    venv_dir = os.path.join(REPO_ROOT, "venv")
+    venv_python = os.path.join(venv_dir, "bin", "python3")
+    if os.path.exists(venv_python) and os.path.realpath(sys.prefix) != os.path.realpath(venv_dir):
+        os.environ["VIRTUAL_ENV"] = venv_dir
+        os.execv(venv_python, [venv_python] + sys.argv)
+
 
 sys.path.insert(0, os.path.join(REPO_ROOT, "common", "src", "main", "python"))
 sys.path.insert(0, os.path.join(REPO_ROOT, "gencode", "python"))
 sys.path.insert(0, os.path.join(REPO_ROOT, "butler"))
 sys.path.insert(0, REPO_ROOT)
 
-from butler.src.discovery import run_discovery
-from butler.src.mapping import run_mapping
-from butler.src.service import ButlerService
+_UPLOAD_MODE_FLAGS = frozenset({"--upload-only", "--upload-finalizer", "--finalize-uploads"})
+_MAPPING_COMMANDS = frozenset({"provision", "discover", "map"})
+_VALUE_FLAGS = frozenset(
+    {
+        "--butler-port",
+        "--subscription",
+        "--project-id",
+        "--gcs-bucket",
+        "--gcs-prefix",
+        "--archive-dir",
+        "--max-chunks",
+        "--max-local-buffer-bytes",
+        "--max-active-sessions",
+        "--incomplete-grace-sec",
+    }
+)
 
 
 def get_registry_id(site_model: str) -> str:
+    """Reads registry_id from a site model's cloud_iot_config.json."""
     if not site_model:
         return "default"
     config_path = os.path.join(site_model, "cloud_iot_config.json")
@@ -33,23 +54,238 @@ def get_registry_id(site_model: str) -> str:
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
             return config.get("registry_id", "default")
-    except Exception:
+    except Exception:  # pylint: disable=broad-except
         return "default"
 
 
-def main():
-    raw_args = sys.argv[1:]
-
-    # Check if this is a mapping/discovery command
-    # e.g.: butler <site_model> <project_spec> <device_id> <provision|discover|map> [targets...]
-    mapping_commands = {"provision", "discover", "map"}
-    is_mapping_cmd = False
+def _is_mapping_command(raw_args: List[str]) -> bool:
+    """Returns True if raw_args invokes a positional discovery/mapping subcommand."""
+    if any(arg in _UPLOAD_MODE_FLAGS or arg == "--stdin" for arg in raw_args):
+        return False
+    skip_next = False
     for arg in raw_args:
-        if arg in mapping_commands:
-            is_mapping_cmd = True
-            break
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in _VALUE_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if arg in _MAPPING_COMMANDS:
+            return True
+    return False
 
-    if is_mapping_cmd and not any(a == "--stdin" for a in raw_args):
+
+def _parse_upload_args(raw_args: List[str]) -> argparse.Namespace:
+    """Parses and strictly validates upload worker and finalizer CLI arguments."""
+    parser = argparse.ArgumentParser(description="Butler Decoupled Upload Ingest & Finalizer")
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
+        "--upload-only",
+        action="store_true",
+        help="Run Stage 1 stateless Pub/Sub upload ingest worker (1 PUT per chunk)",
+    )
+    mode_group.add_argument(
+        "--upload-finalizer",
+        action="store_true",
+        help="Run Stage 2 Pub/Sub worker subscribed to GCS Object Finalize notifications",
+    )
+    mode_group.add_argument(
+        "--finalize-uploads",
+        action="store_true",
+        help="Run Stage 2 one-shot CLI sweep finalizing staged _eof.json/_abort.json uploads",
+    )
+    parser.add_argument(
+        "--subscription",
+        default=None,
+        help="Pub/Sub subscription name or full path (projects/<p>/subscriptions/<s>)",
+    )
+    parser.add_argument(
+        "--project-id",
+        default=None,
+        help="GCP project ID (required when --subscription is a short name)",
+    )
+    parser.add_argument("--gcs-bucket", default=None, help="Target GCS bucket name")
+    parser.add_argument("--gcs-prefix", default="", help="Optional GCS object prefix")
+    parser.add_argument(
+        "--archive-dir",
+        default=None,
+        help="Local archive directory for --upload-only without GCS",
+    )
+    parser.add_argument(
+        "--max-chunks",
+        type=int,
+        default=100_000,
+        help="Maximum allowed abs(event_no) chunk sequence number",
+    )
+    parser.add_argument(
+        "--max-local-buffer-bytes",
+        type=int,
+        default=None,
+        help="Maximum buffered bytes across active local sessions (--upload-only --archive-dir)",
+    )
+    parser.add_argument(
+        "--max-active-sessions",
+        type=int,
+        default=None,
+        help="Maximum concurrent active local sessions (--upload-only --archive-dir)",
+    )
+    parser.add_argument(
+        "--enable-postgres",
+        action="store_true",
+        help="Enable optional PostgreSQL udmi_pcap_captures metadata writes in finalizer modes",
+    )
+    parser.add_argument(
+        "--incomplete-grace-sec",
+        type=float,
+        default=None,
+        help="Seconds to allow missing chunks after _eof.json before failing permanently (default 300)",
+    )
+
+    args = parser.parse_args(raw_args)
+
+    if args.max_chunks <= 0 or args.max_chunks > 99_999_999:
+        parser.error("--max-chunks must be an integer in 1..99999999")
+    if args.max_local_buffer_bytes is not None and args.max_local_buffer_bytes <= 0:
+        parser.error("--max-local-buffer-bytes must be a positive integer")
+    if args.max_active_sessions is not None and args.max_active_sessions <= 0:
+        parser.error("--max-active-sessions must be a positive integer")
+    if args.incomplete_grace_sec is not None and (
+        not math.isfinite(args.incomplete_grace_sec) or args.incomplete_grace_sec < 0
+    ):
+        parser.error("--incomplete-grace-sec must be a finite non-negative number")
+
+    if args.upload_only:
+        if not args.subscription:
+            parser.error("--upload-only requires --subscription")
+        if bool(args.gcs_bucket) == bool(args.archive_dir):
+            parser.error("--upload-only requires exactly one of --gcs-bucket or --archive-dir")
+        if args.enable_postgres:
+            parser.error(
+                "--enable-postgres is only supported with --upload-finalizer or --finalize-uploads"
+            )
+        if args.incomplete_grace_sec is not None:
+            parser.error(
+                "--incomplete-grace-sec is only supported with --upload-finalizer or --finalize-uploads"
+            )
+        if args.gcs_bucket and (
+            args.max_local_buffer_bytes is not None or args.max_active_sessions is not None
+        ):
+            parser.error(
+                "--max-local-buffer-bytes and --max-active-sessions require --archive-dir"
+            )
+    elif args.upload_finalizer:
+        if not args.subscription:
+            parser.error("--upload-finalizer requires --subscription")
+        if not args.gcs_bucket:
+            parser.error("--upload-finalizer requires --gcs-bucket")
+        if args.archive_dir or args.max_local_buffer_bytes is not None or args.max_active_sessions is not None:
+            parser.error("--upload-finalizer does not accept local archive flags")
+    elif args.finalize_uploads:
+        if not args.gcs_bucket:
+            parser.error("--finalize-uploads requires --gcs-bucket")
+        if args.subscription or args.project_id:
+            parser.error("--finalize-uploads does not accept --subscription or --project-id")
+        if args.archive_dir or args.max_local_buffer_bytes is not None or args.max_active_sessions is not None:
+            parser.error("--finalize-uploads does not accept local archive flags")
+
+    return args
+
+
+def _run_upload_cli(raw_args: List[str]) -> None:
+    """Executes --upload-only, --upload-finalizer, or --finalize-uploads mode."""
+    args = _parse_upload_args(raw_args)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    from butler.src.handlers.upload_finalizer import UploadFinalizer  # pylint: disable=import-outside-toplevel
+    from butler.src.handlers.upload_ingest import (  # pylint: disable=import-outside-toplevel
+        DEFAULT_MAX_ACTIVE_SESSIONS,
+        DEFAULT_MAX_LOCAL_BUFFER_BYTES,
+        UploadIngestHandler,
+    )
+    from butler.src.upload_worker import UploadPubSubWorker  # pylint: disable=import-outside-toplevel
+
+    postgres_manager = None
+    if args.enable_postgres:
+        from udmi.common.db.postgres import PostgresManager  # pylint: disable=import-outside-toplevel
+
+        postgres_manager = PostgresManager()
+        postgres_manager.init_default_tables()
+
+    if args.upload_only:
+        handler = UploadIngestHandler(
+            gcs_bucket=args.gcs_bucket,
+            gcs_prefix=args.gcs_prefix,
+            archive_dir=args.archive_dir,
+            max_chunks=args.max_chunks,
+            max_local_buffer_bytes=(
+                args.max_local_buffer_bytes
+                if args.max_local_buffer_bytes is not None
+                else DEFAULT_MAX_LOCAL_BUFFER_BYTES
+            ),
+            max_active_sessions=(
+                args.max_active_sessions
+                if args.max_active_sessions is not None
+                else DEFAULT_MAX_ACTIVE_SESSIONS
+            ),
+        )
+        worker = UploadPubSubWorker(
+            subscription=args.subscription,
+            project_id=args.project_id,
+            mode="ingest",
+            handler=handler,
+        )
+        worker.run()
+        return
+
+    grace_sec = args.incomplete_grace_sec
+    if grace_sec is None:
+        env_grace = os.environ.get("BUTLER_UPLOAD_INCOMPLETE_GRACE_SEC")
+        grace_sec = float(env_grace) if env_grace is not None else 300.0
+        if not math.isfinite(grace_sec) or grace_sec < 0:
+            raise ValueError(
+                "BUTLER_UPLOAD_INCOMPLETE_GRACE_SEC must be a finite non-negative number"
+            )
+
+    finalizer = UploadFinalizer(
+        gcs_bucket=args.gcs_bucket,
+        gcs_prefix=args.gcs_prefix,
+        postgres_manager=postgres_manager,
+        max_chunks=args.max_chunks,
+        incomplete_grace_sec=grace_sec,
+    )
+    if args.upload_finalizer:
+        worker = UploadPubSubWorker(
+            subscription=args.subscription,
+            project_id=args.project_id,
+            mode="finalizer",
+            finalizer=finalizer,
+        )
+        worker.run()
+        return
+
+    summary = finalizer.sweep()
+    print(json.dumps(summary, sort_keys=True))
+    if summary.get("errors", 0) > 0:
+        sys.exit(1)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    """Main Butler CLI dispatcher."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+
+    if any(arg in _UPLOAD_MODE_FLAGS for arg in raw_args):
+        _run_upload_cli(raw_args)
+        return
+
+    if _is_mapping_command(raw_args):
+        from butler.src.discovery import run_discovery  # pylint: disable=import-outside-toplevel
+        from butler.src.mapping import run_mapping  # pylint: disable=import-outside-toplevel
+
         parser = argparse.ArgumentParser(description="Butler Device Discovery and Mapping")
         parser.add_argument("site_model")
         parser.add_argument("project_spec")
@@ -57,12 +293,14 @@ def main():
         parser.add_argument("command", choices=["provision", "discover", "map"])
         parser.add_argument("targets", nargs="*")
         parser.add_argument("--butler-port", type=int, default=None, help="Butler MCP server port")
-        args = parser.parse_args()
+        args = parser.parse_args(raw_args)
 
         registry_id = get_registry_id(args.site_model)
 
         if args.command == "discover":
-            run_discovery(args.project_spec, registry_id, args.device_id, args.targets, args.site_model)
+            run_discovery(
+                args.project_spec, registry_id, args.device_id, args.targets, args.site_model
+            )
         elif args.command == "map":
             run_mapping(
                 args.project_spec,
@@ -76,6 +314,8 @@ def main():
         return
 
     # Ingestion service mode
+    from butler.src.service import ButlerService  # pylint: disable=import-outside-toplevel
+
     parser = argparse.ArgumentParser(description="Butler UDMI Database Ingestion Service")
     parser.add_argument(
         "arg1",
@@ -100,8 +340,25 @@ def main():
         default=True,
         help="Always insert raw JSONB record into udmi_messages in addition to specialized table writes",
     )
+    parser.add_argument(
+        "--archive-dir",
+        default=None,
+        help="Local directory for reassembled uploads/<subFolder>/<subSetKey> archives",
+    )
+    parser.add_argument(
+        "--gcs-bucket",
+        default=None,
+        help="Optional GCS bucket for Stage 1 upload staging",
+    )
+    parser.add_argument(
+        "--gcs-prefix",
+        default="",
+        help="Optional GCS object prefix when --gcs-bucket is set",
+    )
 
-    args = parser.parse_args()
+    args = parser.parse_args(raw_args)
+    if args.gcs_bucket and args.archive_dir:
+        parser.error("Specify at most one of --gcs-bucket or --archive-dir")
 
     site_model = None
     project_spec = os.environ.get("TARGET_PROJECT", "//mqtt/localhost")
@@ -123,6 +380,9 @@ def main():
         project_spec=project_spec,
         site_model=site_model,
         always_save_raw=args.always_save_raw,
+        archive_dir=args.archive_dir,
+        gcs_bucket=args.gcs_bucket,
+        gcs_prefix=args.gcs_prefix,
     )
 
     if args.stdin:
@@ -132,5 +392,5 @@ def main():
 
 
 if __name__ == "__main__":
+    _maybe_reexec_in_venv()
     main()
-
