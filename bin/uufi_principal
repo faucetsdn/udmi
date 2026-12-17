@@ -197,21 +197,46 @@ mqtt_role_name() {
     printf '%s%s\n' "$MQTT_ROLE_PREFIX" "$1"
 }
 
+mosq_ctrl() {
+    local out rc=0
+    out=$($MOSQUITTO_CTRL "$@" 2>&1) || rc=$?
+    # mosquitto_ctrl dynsec exits 0 on broker-side errors (e.g. "getClient: Error: Client not found.").
+    if [[ $rc -ne 0 ]] || grep -qE '(^|[[:space:]])Error:' <<<"$out"; then
+        [[ -z "$out" ]] || printf '%s\n' "$out" >&2
+        return 1
+    fi
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+}
+
 mqtt_client_exists() {
-    local slug="$1"
-    $MOSQUITTO_CTRL getClient "$slug" >/dev/null 2>&1
+    local slug="$1" out rc=0
+    out=$($MOSQUITTO_CTRL getClient "$slug" 2>&1) || rc=$?
+    if [[ $rc -eq 0 ]] && grep -q '^Username:' <<<"$out"; then
+        return 0
+    fi
+    if grep -qF 'Client not found' <<<"$out"; then
+        return 1
+    fi
+    fail "mosquitto_ctrl getClient '$slug' failed: $out"
 }
 
 mqtt_role_exists() {
-    local role="$1"
-    $MOSQUITTO_CTRL getRole "$role" >/dev/null 2>&1
+    local role="$1" out rc=0
+    out=$($MOSQUITTO_CTRL getRole "$role" 2>&1) || rc=$?
+    if [[ $rc -eq 0 ]] && grep -q '^Rolename:' <<<"$out"; then
+        return 0
+    fi
+    if grep -qF 'Role not found' <<<"$out"; then
+        return 1
+    fi
+    fail "mosquitto_ctrl getRole '$role' failed: $out"
 }
 
 mqtt_apply_role_acls() {
     local role="$1"
     local slug="$2"
     local role_info
-    role_info=$($MOSQUITTO_CTRL getRole "$role")
+    role_info=$(mosq_ctrl getRole "$role")
     local spec acl_type topic
     for spec in \
         "subscribePattern ${MQTT_TOPIC_ROOT}/p/${slug}/#" \
@@ -221,7 +246,7 @@ mqtt_apply_role_acls() {
         acl_type="${spec%% *}"
         topic="${spec#* }"
         if ! grep -qF "$topic" <<<"$(grep -F "$acl_type" <<<"$role_info" || true)"; then
-            $MOSQUITTO_CTRL addRoleACL "$role" "$acl_type" "$topic" allow
+            mosq_ctrl addRoleACL "$role" "$acl_type" "$topic" allow
         fi
     done
 }
@@ -237,10 +262,10 @@ mqtt_create() {
     if mqtt_role_exists "$role"; then
         fail "MQTT role '$role' already exists for principal '$PRINCIPAL'."
     fi
-    $MOSQUITTO_CTRL createRole "$role"
+    mosq_ctrl createRole "$role"
     mqtt_apply_role_acls "$role" "$slug"
-    $MOSQUITTO_CTRL createClient "$slug" -p "$OPT_PASSWORD"
-    $MOSQUITTO_CTRL addClientRole "$slug" "$role"
+    mosq_ctrl createClient "$slug" -p "$OPT_PASSWORD"
+    mosq_ctrl addClientRole "$slug" "$role"
     echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}')."
 }
 
@@ -248,9 +273,9 @@ mqtt_get() {
     local slug role client_info role_info
     slug=$(principal_to_slug "$PRINCIPAL")
     role=$(mqtt_role_name "$slug")
-    client_info=$($MOSQUITTO_CTRL getClient "$slug" 2>/dev/null) \
+    client_info=$(mosq_ctrl getClient "$slug" 2>/dev/null) \
         || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
-    role_info=$($MOSQUITTO_CTRL getRole "$role" 2>/dev/null) \
+    role_info=$(mosq_ctrl getRole "$role" 2>/dev/null) \
         || fail "MQTT role '$role' for principal '$PRINCIPAL' not found."
     echo "principal: $PRINCIPAL"
     echo "slug: $slug"
@@ -264,7 +289,7 @@ mqtt_get() {
 
 mqtt_list() {
     local roles line slug
-    roles=$($MOSQUITTO_CTRL listRoles 1000 0)
+    roles=$(mosq_ctrl listRoles 1000 0)
     while IFS= read -r line; do
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
@@ -286,14 +311,14 @@ mqtt_update() {
     mqtt_client_exists "$slug" \
         || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
     if [[ -n "$OPT_PASSWORD" ]]; then
-        $MOSQUITTO_CTRL setClientPassword "$slug" "$OPT_PASSWORD"
+        mosq_ctrl setClientPassword "$slug" "$OPT_PASSWORD"
     fi
     if ! mqtt_role_exists "$role"; then
-        $MOSQUITTO_CTRL createRole "$role"
+        mosq_ctrl createRole "$role"
     fi
     mqtt_apply_role_acls "$role" "$slug"
-    if ! $MOSQUITTO_CTRL getClient "$slug" | grep -qF "$role"; then
-        $MOSQUITTO_CTRL addClientRole "$slug" "$role"
+    if ! mosq_ctrl getClient "$slug" | grep -qF "$role"; then
+        mosq_ctrl addClientRole "$slug" "$role"
     fi
     echo "Updated MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
 }
@@ -304,9 +329,9 @@ mqtt_delete() {
     role=$(mqtt_role_name "$slug")
     mqtt_client_exists "$slug" \
         || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
-    $MOSQUITTO_CTRL deleteClient "$slug"
+    mosq_ctrl deleteClient "$slug"
     if mqtt_role_exists "$role"; then
-        $MOSQUITTO_CTRL deleteRole "$role"
+        mosq_ctrl deleteRole "$role"
     fi
     echo "Deleted MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
 }
@@ -317,14 +342,15 @@ mqtt_verify() {
     slug=$(principal_to_slug "$PRINCIPAL")
     role=$(mqtt_role_name "$slug")
 
-    client_info=$($MOSQUITTO_CTRL getClient "$slug" 2>/dev/null) \
+    client_info=$(mosq_ctrl getClient "$slug" 2>/dev/null) \
         || fail "MQTT UUFI principal '$PRINCIPAL' (client '$slug') not found."
-    role_info=$($MOSQUITTO_CTRL getRole "$role" 2>/dev/null) \
+    role_info=$(mosq_ctrl getRole "$role" 2>/dev/null) \
         || fail "MQTT role '$role' for principal '$PRINCIPAL' not found."
 
     grep -qF "$role" <<<"$client_info" \
         || fail "Client '$slug' is missing role '$role'."
-    if grep -qE '(^|[[:space:]])service([[:space:]]|$)' <<<"$client_info"; then
+    if grep -vE '^(Username|Clientid|Connections|Textname|Textdescription|Disabled):' <<<"$client_info" \
+        | grep -qE '(^|[[:space:]])service([[:space:]]|$)'; then
         fail "Client '$slug' has privileged 'service' role; UUFI principals must be isolated."
     fi
     if grep -qE "${MQTT_TOPIC_ROOT}/#([[:space:]]|$)" <<<"$role_info"; then

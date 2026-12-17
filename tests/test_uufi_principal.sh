@@ -13,7 +13,7 @@ mkdir -p "$TMP_BIN" "$STATE_DIR/mqtt_clients" "$STATE_DIR/mqtt_roles" "$STATE_DI
 export STATE_DIR
 export PATH="$TMP_BIN:$PATH"
 
-# Stub mosquitto_ctrl
+# Stub mosquitto_ctrl (matches real dynsec behavior: exits 0 on broker-side errors)
 cat > "$TMP_BIN/mosquitto_ctrl" <<'EOF'
 #!/bin/bash -eu
 while [[ $# -gt 0 && "$1" != "dynsec" ]]; do
@@ -24,29 +24,54 @@ cmd="$1"; shift
 echo "mosquitto_ctrl $cmd $*" >> "$STATE_DIR/mqtt_calls.log"
 case "$cmd" in
     createRole)
+        if [[ -f "$STATE_DIR/mqtt_roles/$1" ]]; then
+            echo "createRole: Error: Role already exists."
+            exit 0
+        fi
         : > "$STATE_DIR/mqtt_roles/$1" ;;
     deleteRole)
+        if [[ ! -f "$STATE_DIR/mqtt_roles/$1" ]]; then
+            echo "deleteRole: Error: Role not found."
+            exit 0
+        fi
         rm -f "$STATE_DIR/mqtt_roles/$1" ;;
     getRole)
-        [[ -f "$STATE_DIR/mqtt_roles/$1" ]] || exit 1
-        echo "Role: $1"
+        if [[ ! -f "$STATE_DIR/mqtt_roles/$1" ]]; then
+            echo "getRole: Error: Role not found."
+            exit 0
+        fi
+        echo "Rolename: $1"
         cat "$STATE_DIR/mqtt_roles/$1" ;;
     listRoles)
         ls -1 "$STATE_DIR/mqtt_roles" 2>/dev/null || true ;;
     addRoleACL)
-        echo "  $2 : $3 : $4" >> "$STATE_DIR/mqtt_roles/$1" ;;
+        echo "ACLs:     $2 : $4 : $3 (priority: 0)" >> "$STATE_DIR/mqtt_roles/$1" ;;
     createClient)
-        echo "Client: $1" > "$STATE_DIR/mqtt_clients/$1" ;;
+        if [[ -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "createClient: Error: Client already exists."
+            exit 0
+        fi
+        echo "Username:    $1" > "$STATE_DIR/mqtt_clients/$1" ;;
     deleteClient)
+        if [[ ! -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "deleteClient: Error: Client not found."
+            exit 0
+        fi
         rm -f "$STATE_DIR/mqtt_clients/$1" ;;
     getClient)
-        [[ -f "$STATE_DIR/mqtt_clients/$1" ]] || exit 1
+        if [[ ! -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "getClient: Error: Client not found."
+            exit 0
+        fi
         cat "$STATE_DIR/mqtt_clients/$1" ;;
     setClientPassword)
-        [[ -f "$STATE_DIR/mqtt_clients/$1" ]] || exit 1
+        if [[ ! -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "setClientPassword: Error: Client not found."
+            exit 0
+        fi
         echo "  pw_updated: yes" >> "$STATE_DIR/mqtt_clients/$1" ;;
     addClientRole)
-        echo "  role: $2" >> "$STATE_DIR/mqtt_clients/$1" ;;
+        echo "Roles:       $2 (priority: -1)" >> "$STATE_DIR/mqtt_clients/$1" ;;
     *)
         echo "Unexpected mosquitto_ctrl cmd: $cmd" >&2
         exit 1 ;;
@@ -165,9 +190,9 @@ if bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1" >
 fi
 out=$(bin/uufi_principal //mqtt/localhost:18833 get "$SA")
 grep -qF "/uufi/p/${SA_SLUG}/#" <<<"$out"
-grep -qF "subscribePattern : /uufi/r/# : allow" <<<"$out"
-grep -qF "subscribePattern : /uufi/c/# : allow" <<<"$out"
-if grep -qF "publishClientSend : /uufi/r/#" <<<"$out"; then
+grep -qF "subscribePattern : allow : /uufi/r/#" <<<"$out"
+grep -qF "subscribePattern : allow : /uufi/c/#" <<<"$out"
+if grep -qF "publishClientSend : allow : /uufi/r/#" <<<"$out"; then
     echo "FAIL: MQTT role must not allow publishing to /uufi/r/#" >&2
     exit 1
 fi
@@ -177,6 +202,14 @@ grep -q "setClientPassword ${SA_SLUG} secret2" "$STATE_DIR/mqtt_calls.log"
 bin/uufi_principal //mqtt/localhost:18833 delete "$SA"
 if bin/uufi_principal //mqtt/localhost:18833 list | grep -qx "$SA"; then
     echo "FAIL: deleted MQTT principal still listed" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 get "$SA" >/dev/null 2>&1; then
+    echo "FAIL: expected get on deleted MQTT principal to fail" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 delete "$SA" >/dev/null 2>&1; then
+    echo "FAIL: expected delete on missing MQTT principal to fail" >&2
     exit 1
 fi
 
