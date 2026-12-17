@@ -18,8 +18,10 @@ RUN /venv/bin/pip install --disable-pip-version-check /app/clientlib
 
 # --- Stage 2: Final Runtime ---
 FROM debian:12-slim
-RUN apt-get update && \
-    apt-get install --no-install-suggests --no-install-recommends --yes \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-suggests --no-install-recommends --yes \
     python3 \
     coreutils \
     nmap \

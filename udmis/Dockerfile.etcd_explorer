@@ -3,7 +3,7 @@ FROM alpine:latest
 WORKDIR /root
 
 # Install required dependencies
-RUN apk add --no-cache bash openjdk21 gcompat curl jq moreutils coreutils
+RUN apk upgrade --no-cache && apk add --no-cache bash openjdk21 gcompat curl jq moreutils coreutils
 
 # Workaround for gcompat on Alpine/gRPC
 ENV LD_PRELOAD=/lib/libgcompat.so.0

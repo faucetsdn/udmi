@@ -10,8 +10,11 @@ COPY requirements.txt /requirements.txt
 RUN /venv/bin/pip install --disable-pip-version-check -r /requirements.txt
 
 FROM debian:12-slim
-RUN apt-get update && \
-    apt-get install --no-install-suggests --no-install-recommends --yes python3 coreutils nmap iputils-ping
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-suggests --no-install-recommends --yes python3 coreutils nmap iputils-ping && \
+    rm -rf /var/lib/apt/lists/*
 COPY --from=build-venv /venv /venv
 COPY . /app
 WORKDIR /app
