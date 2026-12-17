@@ -52,7 +52,7 @@ case "$1" in
     test_wrap services/bin/build check
     test_wrap bin/test_generated_classes_py
     test_wrap bin/test_pull
-    test_wrap tests/test_uufi_principal.sh
+    test_wrap tests/test_uufi_principal
     test_wrap bin/test_butler
     test_wrap bin/test_gummi
     test_wrap bin/test_license

@@ -230,4 +230,4 @@ bin/uufi_principal //pubsub/my-proj/dev delete "gummi_prod"
 bin/uufi_principal //pubsub/my-proj/dev delete "$SA"
 [[ -z "$(bin/uufi_principal //pubsub/my-proj/dev list)" ]]
 
-echo "PASS: test_uufi_principal.sh"
+echo "PASS: test_uufi_principal"
