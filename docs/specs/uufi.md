@@ -126,7 +126,7 @@ UUFI uses a single-channel control query on `[/{prefix}]/uufi/c/config/udmi` (re
 | **PubSub** | `PubsubMessage.attributes` | `PubsubMessage.data` (`UTF-8` JSON object) |
 | **MQTT** | Root JSON wrapper object | `content` key (JSON object; mutually exclusive with Base64 `payload`) |
 
-- **Identical Required Client Envelope Fields (MQTT and PubSub):** `plane`, `subType`, `subFolder`, `principal`, `transactionId`, `source`, and `publishTime` (strict RFC 3339 UTC ending with `Z`), plus `deviceRegistryId` on all channels except `subFolder: "udmi"`, and `deviceId` / `subSetKey` whenever addressing a device or scoped entry. `projectId` is optional on MQTT (no default value is required or injected).
+- **Identical Required Client Envelope Fields (MQTT and PubSub):** `plane`, `subType`, `subFolder`, `principal`, `transactionId`, `source`, and `publishTime` (strict RFC 3339 UTC ending with `Z`), plus `deviceRegistryId` on all channels except `subFolder: "udmi"`, and `deviceId` / `subSetKey` whenever addressing a device or scoped entry. `projectId` is optional on MQTT (no default value is required or injected). `transactionParts` is optional on both transports (see [Section 7](#7-reliability--delivery-semantics)).
 - **MQTT Header Duplication:** On MQTT, `subType`, `subFolder`, `deviceRegistryId`, `deviceId`, and `subSetKey` in the JSON wrapper MUST match the MQTT topic path exactly (neither omitted nor extra). Using `payload` instead of `content` on MQTT is rejected.
 - **Outbound System Envelopes:** Always set `plane` (`"data"` or `"control"`), `source: "udmis"`, and UTC `Z` `publishTime`. Request replies copy the caller's `principal` and `transactionId`; unsolicited broadcasts omit `principal`.
 
@@ -185,7 +185,9 @@ UUFI configuration updates perform **scoped full replacement** — there are no 
 ## 7. Reliability & Delivery Semantics
 
 - **MQTT QoS:** Use QoS 1 (At Least Once) for UUFI traffic.
-- **Correlation:** Clients MUST generate a unique `transactionId` per distinct request.
+- **Correlation:** Clients MUST generate a unique `transactionId` per distinct logical transaction (one message for a standard single-part request, or shared across all parts of a multi-part transaction).
+- **Multi-Part Transactions (`transactionParts`):** Optional envelope attribute matching `^[1-9][0-9]*$` (positive decimal integer encoded as a string, e.g. `"2"`; shared with [envelope.md](../messages/envelope.md) and multi-part discovery transactions). It declares the total number of distinct parts sharing the same immutable `transactionId` that are grouped as a single atomic unit. Omitting `transactionParts` is equivalent to `"1"` (a single-part transaction).
+  - **Current Support:** Multi-part UUFI transactions (`transactionParts` greater than `1`) are **not yet implemented**. UUFI ingress currently accepts only omitted or `"1"` and rejects any other valid value with `plane: "control"`, `control.result: "error"` (`level: 500`, message starting with `"Not yet implemented"`). Values that do not match `^[1-9][0-9]*$` (such as `""`, `"0"`, or non-numeric strings) fail strict `envelope` schema validation.
 - **Duplicate Delivery & Concurrency:** The System does not maintain a server-side mutation replay cache across duplicate deliveries. Clients performing retry-sensitive configuration mutations SHOULD pass the last observed `envelope.updateFrom` token so a duplicate delivery or concurrent write resolves deterministically with `control.result: "conflict"` and the latest `updateFrom`.
 
 ## 8. Payload Formatting Rules

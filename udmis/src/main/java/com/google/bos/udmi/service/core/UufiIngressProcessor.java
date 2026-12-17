@@ -166,6 +166,13 @@ public class UufiIngressProcessor extends ProcessorBase {
         ? value.asText() : null;
   }
 
+  static void verifyTransactionParts(@Nullable String transactionParts) {
+    if (!Strings.isNullOrEmpty(transactionParts) && !"1".equals(transactionParts)) {
+      throw new UnsupportedOperationException(
+          "Not yet implemented: transactionParts=" + transactionParts);
+    }
+  }
+
   private static boolean isValidPrincipal(@Nullable String principal) {
     return !Strings.isNullOrEmpty(principal)
         && DeviceConfigService.PRINCIPAL_PATTERN.matcher(principal).matches();
@@ -509,12 +516,14 @@ public class UufiIngressProcessor extends ProcessorBase {
           Common.SUBSET_KEY, innerEnvelope.subSetKey);
       replyCoords = innerEnvelope;
 
+      if (Common.PLANE_CONTROL.equals(innerEnvelope.plane) && isSystemControlNode(bodyNode)) {
+        warn("Dropping client-originated UUFI control response for %s/%s (principal=%s, txn=%s)",
+            innerEnvelope.subType, innerEnvelope.subFolder, reqPrincipal, reqTxnId);
+        return;
+      }
+      verifyTransactionParts(innerEnvelope.transactionParts);
+
       if (Common.PLANE_CONTROL.equals(innerEnvelope.plane)) {
-        if (isSystemControlNode(bodyNode)) {
-          warn("Dropping client-originated UUFI control response for %s/%s (principal=%s, txn=%s)",
-              innerEnvelope.subType, innerEnvelope.subFolder, reqPrincipal, reqTxnId);
-          return;
-        }
         handleControlRequest(innerEnvelope, bodyNode, reqPrincipal, reqTxnId);
       } else if (Common.PLANE_DATA.equals(innerEnvelope.plane)) {
         handleDataRequest(innerEnvelope, bodyNode, reqPrincipal, reqTxnId);

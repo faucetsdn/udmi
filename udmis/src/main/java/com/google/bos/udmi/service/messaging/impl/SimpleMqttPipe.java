@@ -7,6 +7,7 @@ import static com.google.udmi.util.Common.PRINCIPAL_KEY;
 import static com.google.udmi.util.Common.PUBLISH_TIME_KEY;
 import static com.google.udmi.util.Common.SOURCE_KEY;
 import static com.google.udmi.util.Common.TRANSACTION_KEY;
+import static com.google.udmi.util.Common.TRANSACTION_PARTS_KEY;
 import static com.google.udmi.util.Common.UPDATE_FROM_KEY;
 import static com.google.udmi.util.GeneralUtils.catchToElse;
 import static com.google.udmi.util.GeneralUtils.friendlyStackTrace;
@@ -648,6 +649,8 @@ public class SimpleMqttPipe extends MessageBase {
           }
           ifNotNullThen(textField(parsedBody, TRANSACTION_KEY),
               v -> envelopeMap.put(TRANSACTION_KEY, v));
+          ifNotNullThen(textField(parsedBody, TRANSACTION_PARTS_KEY),
+              v -> envelopeMap.put(TRANSACTION_PARTS_KEY, v));
           ifNotNullThen(textField(parsedBody, PRINCIPAL_KEY),
               v -> envelopeMap.put(PRINCIPAL_KEY, v));
           ifNotNullThen(textField(parsedBody, SOURCE_KEY),
