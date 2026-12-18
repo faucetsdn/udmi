@@ -1,5 +1,5 @@
 RESULT pass discovery.scan scan_addrs_range+bacnet ALPHA 10/10 Sequence complete
-RESULT pass discovery.scan scan_addrs_range+vendor ALPHA 10/10 Sequence complete
+RESULT skip discovery.scan scan_addrs_range+vendor ALPHA 0/0 Not enough numeric targets to test address range scan
 RESULT pass discovery.scan scan_depth_buckets+bacnet ALPHA 10/10 Sequence complete
 RESULT pass discovery.scan scan_depth_buckets+vendor ALPHA 10/10 Sequence complete
 RESULT pass discovery.scan scan_depth_entries+bacnet ALPHA 10/10 Sequence complete
