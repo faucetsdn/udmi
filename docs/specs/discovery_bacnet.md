@@ -80,7 +80,7 @@ At the `entries` depth, the discovery node identifies individual BACnet devices 
     * `families.ipv4.addr`: The specific device's IPv4 address paired with its BACnet/IP UDP `port` (`47808`).
     * `families.ethmac` (or `mstp`): Lower-layer MAC address observed in the `I-Am` NPDU/APDU source header.
 * **BACnet Operations**:
-  * Issues `Who-Is` (unconstrained, bounded by `networks`, or targeted by `addrs`) and records each responding device's `I-Am` `iAmDeviceIdentifier` instance number (`addr`), source network (`network`), and source IP/UDP/MAC endpoint (`families`).
+  * Issues `Who-Is` (unconstrained, bounded by `networks`, or targeted by `addrs`) and records each responding device's `I-Am` `iAmDeviceIdentifier` instance number (`addr`), source network (`network`), and source IP/UDP/MAC endpoint (`families`). A BACnet stack typically does not receive its own `Who-Is`, so the scanning node usually omits itself (its own `localnet.families.bacnet` entry is reported via self-enumeration); either behavior is valid, see [Scan Results and the Scanning Node](discovery.md#scan-results-and-the-scanning-node).
 
 #### JSON Additions Relative to `buckets` (`depth: "entries"`)
 ```json
