@@ -60,6 +60,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -489,7 +490,7 @@ public class DiscoverySequences extends SequenceBase {
     }
 
     Set<String> discoveredNetworks = normalizedEvents.stream().map(x -> x.network)
-        .filter(Objects::nonNull).collect(toSet());
+        .filter(Objects::nonNull).collect(Collectors.toCollection(HashSet::new));
     Set<String> expNet = Optional.ofNullable(networks)
         .orElseGet(() -> expectedTargetNetworks(targets));
     if (effectiveDepth == Depth.BUCKETS) {

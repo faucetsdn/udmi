@@ -6,6 +6,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.daq.mqtt.TestCommon;
 import com.google.daq.mqtt.sequencer.SequenceBase;
+import com.google.daq.mqtt.sequencer.SequenceTestAccess;
 import com.google.udmi.util.SiteModel;
 import java.io.File;
 import java.io.IOException;
@@ -537,7 +538,7 @@ public class DiscoverySequencesTest {
     }
 
     static void setFacet(SubFolder facetKey, String value) {
-      setActiveFacet(facetKey, value);
+      SequenceTestAccess.setActiveFacet(facetKey, value);
     }
   }
 }
