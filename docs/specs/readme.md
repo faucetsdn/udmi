@@ -17,6 +17,7 @@
 - [Family Providers](family_providers.md)
   - [BACnet](bacnet.md)
   - [Modbus](modbus.md)
+  - [IoT](iot.md)
 - [Sequences](sequences/) (device-to-cloud API)
 - [Subblocks](subblocks.md) (core-to-apps API)
 - [UUFI](uufi.md) (app-to-system API)

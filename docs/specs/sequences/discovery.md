@@ -92,11 +92,12 @@ _Self enumeration_ is used for a device that is already registered in the cloud 
 and can be explicitly directed to enumerate itself. This also applies to all direct-connect (not proxy) devices
 (which likely can't be scanned anyway)
 
-* [_start config_](../../../tests/schemas/config/enumeration.json): `generation` parameter in the `system`
-  block starts the self enumeration process (rather than the `discovery` block).
-* [_start state_](../../../tests/schemas/state/enumeration.json): The `system` block indicates the `generation`
-  of enumeration that is currently being processed.
-* [_discovery events_](../../../tests/schemas/events_discovery/enumeration.json): The results do not have a `family` block,
+* [_start config_](../../../tests/schemas/config/enumeration.json): The `generation` parameter at the top level
+  of the `discovery` block (not inside a family or named scan entry) starts the self enumeration process, and
+  the `enumerations` parameter selects what is reported.
+* [_start state_](../../../tests/schemas/state/enumeration.json): The top level of the `discovery` block
+  indicates the `generation` of enumeration that is currently being processed.
+* _discovery events_: A single event reported in the [`iot` family](../iot.md#self-enumeration). It has no `addr`,
   rather, the device id is determined from the envelope's `deviceId` field.
 
 With self enumeration there is no specific _stop state_, as the system deterministically sends a single device's
