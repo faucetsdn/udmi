@@ -73,7 +73,6 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
-import udmi.lib.ProtocolFamily;
 import udmi.schema.Bucket;
 import udmi.schema.DiscoveryConfig;
 import udmi.schema.DiscoveryEvents;
@@ -175,7 +174,7 @@ public class DiscoverySequences extends SequenceBase {
       checkThat("enumerated point count matches",
           enumeratedPoints(event, deviceMetadata.pointset.points));
     } else {
-      checkThat("no point enumeration exists", event.points == null && event.refs == null);
+      checkThat("no point enumeration exists", event.refs == null);
     }
   }
 
@@ -663,7 +662,7 @@ public class DiscoverySequences extends SequenceBase {
     return ifNotNullGet(deviceState.discovery.families, map -> map.get(scanFamily));
   }
 
-  List<String> checkEnumeration(List<DiscoveryEvents> receivedEvents,
+  private List<String> checkEnumeration(List<DiscoveryEvents> receivedEvents,
       boolean shouldEnumerate) {
     List<String> exceptions = new ArrayList<>();
     if (shouldEnumerate) {
@@ -671,8 +670,7 @@ public class DiscoverySequences extends SequenceBase {
           checkThat("all events have matching refs", mismatchedDetail(receivedEvents)));
     } else {
       addIfCaught(exceptions, () -> checkThat("no events have discovered refs",
-          receivedEvents.stream()
-              .noneMatch(event -> nonNull(event.refs) || nonNull(event.points))));
+          receivedEvents.stream().noneMatch(event -> nonNull(event.refs))));
     }
     return exceptions;
   }
@@ -690,21 +688,6 @@ public class DiscoverySequences extends SequenceBase {
 
     Entry<String, Metadata> deviceEntry = targetMetadata(discoveryEvents.addr);
 
-    if (ProtocolFamily.IOT.equals(scanFamily)) {
-      if (discoveryEvents.refs != null) {
-        discoveryEvents.refs.keySet().forEach(providerFamily::validatePoint);
-        return format("Device %s has unexpected refs for family %s",
-            deviceEntry.getKey(), scanFamily);
-      }
-      Map<String, PointPointsetModel> metadataPoints = getDevicePoints(deviceEntry);
-      if (discoveryEvents.points == null) {
-        return metadataPoints.isEmpty() ? null
-            : format("Device %s is missing discovered points", deviceEntry.getKey());
-      }
-      return diffDiscoveredSets(deviceEntry.getKey(), "points",
-          metadataPoints.keySet(), discoveryEvents.points.keySet());
-    }
-
     if (discoveryEvents.refs == null) {
       return format("Device %s is missing discovered refs", deviceEntry.getKey());
     }
@@ -712,25 +695,14 @@ public class DiscoverySequences extends SequenceBase {
     Set<String> discoveredRefs = discoveryEvents.refs.keySet();
     discoveredRefs.forEach(providerFamily::validatePoint);
 
-    Map<String, PointPointsetModel> devicePoints = getDevicePoints(deviceEntry);
+    HashMap<String, PointPointsetModel> devicePoints = deviceEntry.getValue().pointset.points;
     Set<String> metadataRefs = devicePoints.values().stream()
         .map(x -> x.ref).filter(Objects::nonNull).collect(toSet());
-    return diffDiscoveredSets(deviceEntry.getKey(), "refs", metadataRefs, discoveredRefs);
-  }
-
-  private Map<String, PointPointsetModel> getDevicePoints(Entry<String, Metadata> deviceEntry) {
-    Map<String, PointPointsetModel> points =
-        catchToNull(() -> deviceEntry.getValue().pointset.points);
-    return ofNullable(points).orElse(Map.of());
-  }
-
-  private static String diffDiscoveredSets(String deviceId, String kind,
-      Set<String> metadataSet, Set<String> discoveredSet) {
-    SetView<String> extraMetadata = Sets.difference(metadataSet, discoveredSet);
-    SetView<String> extraDiscovered = Sets.difference(discoveredSet, metadataSet);
+    SetView<String> extraMetadata = Sets.difference(metadataRefs, discoveredRefs);
+    SetView<String> extraDiscovered = Sets.difference(discoveredRefs, metadataRefs);
     return extraMetadata.isEmpty() && extraDiscovered.isEmpty() ? null
-        : format("Device %s has extra metadata %s %s and/or extra discovered %s %s",
-            deviceId, kind, extraMetadata, kind, extraDiscovered);
+        : format("Device %s has extra metadata refs %s and/or extra discovered refs %s",
+            deviceEntry.getKey(), extraMetadata, extraDiscovered);
   }
 
   private Entry<String, Metadata> targetMetadata(String scanAddr) {
@@ -874,9 +846,10 @@ public class DiscoverySequences extends SequenceBase {
   }
 
   private void initializeFamilies() {
-    String family = getFacetValue(SubFolder.DISCOVERY);
-    checkState(family != null, "No scan family defined for discovery");
-    setScanFamily(family);
+    scanFamily = getFacetValue(SubFolder.DISCOVERY);
+    checkState(scanFamily != null, "No scan family defined for discovery");
+    providerFamily = FamilyProvider.NAMED_FAMILIES.get(scanFamily);
+    checkState(providerFamily != null, "No provider family found for scan family " + scanFamily);
 
     metaFamilies = catchToNull(() -> deviceMetadata.discovery.families.keySet());
     if (metaFamilies == null || metaFamilies.isEmpty()) {
@@ -884,13 +857,6 @@ public class DiscoverySequences extends SequenceBase {
     }
     checkState(metaFamilies.contains(scanFamily),
         format("Discovery scan family %s not specified in metadata", scanFamily));
-  }
-
-  void setScanFamily(String family) {
-    checkState(family != null, "No scan family defined for discovery");
-    scanFamily = family;
-    providerFamily = FamilyProvider.NAMED_FAMILIES.get(scanFamily);
-    checkState(providerFamily != null, "No provider family found for scan family " + scanFamily);
   }
 
   private void configureScan(Instant startTime, Duration scanInterval,

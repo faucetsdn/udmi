@@ -130,4 +130,54 @@ public class DiscoveryValidatorTest {
     badPortEvent.addr = "10.0.0.1:99999";
     assertThrows(IllegalStateException.class, () -> validator.validateMessage(badPortEvent));
   }
+
+  @Test
+  public void emptyStringRefKeyIsRejected() {
+    DiscoveryEvents iotEvent = new DiscoveryEvents();
+    iotEvent.family = ProtocolFamily.IOT;
+    iotEvent.addr = "SNS-4";
+    iotEvent.refs = Map.of("", new RefDiscovery());
+    IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+        () -> validator.validateMessage(iotEvent));
+    assertTrue("Expected iot point ref rejection, got: " + error.getMessage(),
+        error.getMessage().contains("Point reference not allowed for family iot"));
+  }
+
+  @Test
+  public void nonRefFamiliesPassWithoutRefsAndRejectRefs() {
+    String[][] cases = {
+        {ProtocolFamily.ETHER, "00:1a:2b:3c:4d:5e"},
+        {ProtocolFamily.IPV_4, "10.0.0.1"},
+        {ProtocolFamily.IPV_6, "[::1]"},
+        {ProtocolFamily.FQDN, "sensor.example.com"}
+    };
+    for (String[] entry : cases) {
+      DiscoveryEvents withoutRefs = new DiscoveryEvents();
+      withoutRefs.family = entry[0];
+      withoutRefs.addr = entry[1];
+      validator.validateMessage(withoutRefs);
+
+      DiscoveryEvents withRefs = new DiscoveryEvents();
+      withRefs.family = entry[0];
+      withRefs.addr = entry[1];
+      withRefs.refs = Map.of("point", new RefDiscovery());
+      assertThrows(IllegalArgumentException.class, () -> validator.validateMessage(withRefs));
+    }
+  }
+
+  @Test
+  public void emptyRefsMapStillValidatesAddrAndNetwork() {
+    DiscoveryEvents badAddr = new DiscoveryEvents();
+    badAddr.family = ProtocolFamily.BACNET;
+    badAddr.addr = "not-numeric";
+    badAddr.refs = Map.of();
+    assertThrows(IllegalStateException.class, () -> validator.validateMessage(badAddr));
+
+    DiscoveryEvents badNetwork = new DiscoveryEvents();
+    badNetwork.family = ProtocolFamily.IOT;
+    badNetwork.addr = "SNS-4";
+    badNetwork.network = "1";
+    badNetwork.refs = Map.of();
+    assertThrows(IllegalArgumentException.class, () -> validator.validateMessage(badNetwork));
+  }
 }
