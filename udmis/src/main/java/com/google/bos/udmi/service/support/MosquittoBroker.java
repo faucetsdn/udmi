@@ -173,6 +173,10 @@ public class MosquittoBroker extends ContainerBase implements ConnectionBroker {
     return getDynSecService();
   }
 
+  synchronized void setDynSecServiceForTest(MosquittoDynamicSecurityService service) {
+    this.dynSecService = service;
+  }
+
   private CompletableFuture<udmi.schema.MosquittoClientResponse> enqueueCommandInternal(
       String commandName, Map<String, Object> cmd) {
     if (!brokerAuth) {
@@ -247,15 +251,19 @@ public class MosquittoBroker extends ContainerBase implements ConnectionBroker {
             CompletableFuture<Void> a3 =
                 addRoleAcl(roleName, "subscribePattern", clientId + "/errors", true);
             CompletableFuture<Void> a4 =
-                addRoleAcl(roleName, "publishClientSend", clientId + "/events/#", true);
+                addRoleAcl(roleName, "subscribePattern", clientId + "/downloads/#", true);
             CompletableFuture<Void> a5 =
+                addRoleAcl(roleName, "publishClientSend", clientId + "/events/#", true);
+            CompletableFuture<Void> a6 =
                 addRoleAcl(roleName, "publishClientSend", clientId + "/state", true);
+            CompletableFuture<Void> a7 =
+                addRoleAcl(roleName, "publishClientSend", clientId + "/uploads/#", true);
             if (isReflectRegistry(clientId)) {
-              CompletableFuture<Void> a6 =
+              CompletableFuture<Void> a8 =
                   addRoleAcl(roleName, "publishClientSend", clientId + "/reflect", true);
-              return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6);
+              return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7, a8);
             }
-            return CompletableFuture.allOf(a1, a2, a3, a4, a5);
+            return CompletableFuture.allOf(a1, a2, a3, a4, a5, a6, a7);
           }).thenRun(() -> info("Device %s registered correctly.", clientId));
     }
   }
