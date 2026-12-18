@@ -21,7 +21,6 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import udmi.lib.ProtocolFamily;
 import udmi.lib.base.ManagerBase;
 import udmi.lib.client.manager.LocalnetManager;
 import udmi.lib.intf.ManagerHost;
@@ -193,13 +192,10 @@ public class PubberProviderBase extends ManagerBase {
 
   private boolean isValidTargetDevice(
       Entry<String, Metadata> entry, FamilyDiscoveryConfig scanConfig) {
-    String targetId = entry.getKey();
-    if (ProtocolFamily.excludesSelfFromScan(family) && deviceId.equals(targetId)) {
-      return false;
-    }
-    return nonNull(getFamilyAddr(targetId))
+    String deviceId = entry.getKey();
+    return nonNull(getFamilyAddr(deviceId))
         && (scanConfig.networks == null
-            || scanConfig.networks.contains(getFamilyNetwork(targetId)));
+            || scanConfig.networks.contains(getFamilyNetwork(deviceId)));
   }
 
   private void addStateMapEntry() {

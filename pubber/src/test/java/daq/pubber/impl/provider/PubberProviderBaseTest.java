@@ -30,7 +30,7 @@ import udmi.schema.LocalnetModel;
 import udmi.schema.Metadata;
 
 /**
- * Unit tests for self-exclusion vs self-inclusion behavior in {@link PubberProviderBase}.
+ * Unit tests verifying uniform self-inclusive scan emission in {@link PubberProviderBase}.
  */
 public class PubberProviderBaseTest {
 
@@ -41,7 +41,7 @@ public class PubberProviderBaseTest {
   public TemporaryFolder tempFolder = new TemporaryFolder();
 
   @Test
-  public void bacnetProviderExcludesSelfInEntriesAndBucketsWhileKeepingLocalnetState()
+  public void bacnetProviderEmitsSelfAndPeersInEntriesAndBucketsWhileKeepingLocalnetState()
       throws IOException {
     SiteModel siteModel = createSiteModel();
     LocalnetManager host = mock(LocalnetManager.class);
@@ -62,7 +62,7 @@ public class PubberProviderBaseTest {
       Set<String> discoveredAddrs = entriesEvents.stream()
           .map(event -> event.addr)
           .collect(Collectors.toSet());
-      assertEquals(Set.of("217321"), discoveredAddrs);
+      assertEquals(Set.of("27312", "217321"), discoveredAddrs);
 
       Queue<DiscoveryEvents> bucketsEvents = new ConcurrentLinkedQueue<>();
       FamilyDiscoveryConfig bucketsConfig = new FamilyDiscoveryConfig();
@@ -75,14 +75,14 @@ public class PubberProviderBaseTest {
       Set<String> discoveredNetworks = bucketsEvents.stream()
           .map(event -> event.network)
           .collect(Collectors.toSet());
-      assertEquals(Set.of("9289"), discoveredNetworks);
+      assertEquals(Set.of("9288", "9289"), discoveredNetworks);
     } finally {
       provider.shutdown();
     }
   }
 
   @Test
-  public void vendorProviderIncludesSelfAndPeers() throws IOException {
+  public void vendorProviderEmitsSelfAndPeersUniformly() throws IOException {
     SiteModel siteModel = createSiteModel();
     LocalnetManager host = mock(LocalnetManager.class);
     PubberVendorProvider provider = new PubberVendorProvider(host, ProtocolFamily.VENDOR, DUT_ID);
