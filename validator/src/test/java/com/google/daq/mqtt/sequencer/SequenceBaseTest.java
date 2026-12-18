@@ -51,6 +51,46 @@ public class SequenceBaseTest {
   static class TestCapability implements Capability { }
 
   @Test
+  public void selectedRegistryPolarityFollowsFocus() {
+    String savedRegistryId = SequenceBase.registryId;
+    try {
+      SequenceBase.registryId = TestCommon.REGISTRY_ID;
+
+      // Focused on Primary: Primary is Selected, Alternate traffic is backup (fallback).
+      assertTrue(SequenceBase.isSelectedRegistry(TestCommon.REGISTRY_ID, false));
+      assertFalse(SequenceBase.isSelectedRegistry(TestCommon.ALT_REGISTRY, false));
+
+      // Focused on Alternate: Alternate is Selected, Primary traffic is backup (fallback).
+      assertFalse(SequenceBase.isSelectedRegistry(TestCommon.REGISTRY_ID, true));
+      assertTrue(SequenceBase.isSelectedRegistry(TestCommon.ALT_REGISTRY, true));
+    } finally {
+      SequenceBase.registryId = savedRegistryId;
+    }
+  }
+
+  @Test
+  public void deviceStateFromSelectedRegistryTracksSourceRegistry() {
+    String savedRegistryId = SequenceBase.registryId;
+    try {
+      SequenceBase.registryId = TestCommon.REGISTRY_ID;
+      SequenceBase base = new SequenceBase();
+
+      assertFalse("no state", base.isDeviceStateFromSelectedRegistry());
+
+      base.deviceState = new State();
+      assertFalse("unknown source", base.isDeviceStateFromSelectedRegistry());
+
+      base.deviceStateRegistryId = TestCommon.REGISTRY_ID;
+      assertTrue("primary while focused on primary", base.isDeviceStateFromSelectedRegistry());
+
+      base.deviceStateRegistryId = TestCommon.ALT_REGISTRY;
+      assertFalse("fallback registry state", base.isDeviceStateFromSelectedRegistry());
+    } finally {
+      SequenceBase.registryId = savedRegistryId;
+    }
+  }
+
+  @Test
   public void capabilityConversion() {
     String capabilityName = SequenceBase.capabilityName(TestCapability.class);
     assertEquals("class name conversion", "test_capability", capabilityName);

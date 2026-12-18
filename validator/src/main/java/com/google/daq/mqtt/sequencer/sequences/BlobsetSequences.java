@@ -4,10 +4,10 @@ import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.daq.mqtt.sequencer.sequences.BlobsetSequences.ExpectedLog.expectLog;
 import static com.google.daq.mqtt.util.TimePeriodConstants.THREE_MINUTES_MS;
 import static com.google.daq.mqtt.util.TimePeriodConstants.TWO_MINUTES_MS;
+import static com.google.udmi.util.GeneralUtils.catchToNull;
 import static com.google.udmi.util.GeneralUtils.encodeBase64;
 import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.GeneralUtils.ifTrueGet;
-import static com.google.udmi.util.GeneralUtils.ifTrueThen;
 import static com.google.udmi.util.GeneralUtils.sha256;
 import static com.google.udmi.util.JsonUtil.getNowInstant;
 import static com.google.udmi.util.JsonUtil.isoConvert;
@@ -15,7 +15,6 @@ import static com.google.udmi.util.JsonUtil.stringify;
 import static java.lang.String.format;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
-import static org.junit.Assert.assertTrue;
 import static udmi.schema.Bucket.ENDPOINT_CONFIG;
 import static udmi.schema.Bucket.SYSTEM_MODE;
 import static udmi.schema.Bucket.SYSTEM_SOFTWARE_UPDATES;
@@ -38,6 +37,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import org.junit.Before;
 import org.junit.Test;
@@ -73,6 +73,7 @@ public class BlobsetSequences extends SequenceBase {
   private static final String LOCAL_CLIENT_ID_FMT = "/r/%s/d/%s";
   private static final String BOGUS_ENDPOINT_HOSTNAME = "twiddily.fiddily.fog";
   public static final String BOGUS_REGISTRY = "BOGUS_REGISTRY";
+  private static final Duration INVALID_REDIRECT_QUIET_PERIOD = Duration.ofSeconds(10);
 
   private static boolean isMqttProvider() {
     return exeConfig.iot_provider == IotProvider.MQTT;
@@ -139,12 +140,30 @@ public class BlobsetSequences extends SequenceBase {
           && statusError == expectFailure;
     });
 
-    // Clear out the non-used config only after a successful redirect; on a failed redirect the
-    // device remains on the primary registry, so clearing "other" inside withAlternateClient
-    // would send an empty config to the active connection.
-    if (blobPhase == BlobPhase.FINAL && !expectFailure) {
+    // Clear out the Non-Selected config only on an observed, error-free completion reported by the
+    // Selected registry itself. Caller intent (expectFailure) is deliberately not used here, so no
+    // failure (expected or not) and no state from the Non-Selected registry can wipe a live config.
+    if (blobPhase == BlobPhase.FINAL && isRedirectCompletedOnSelectedRegistry()) {
       clearOtherConfig();
     }
+  }
+
+  /**
+   * Checks that the current endpoint redirect was observed to complete successfully: the accepted
+   * device state is at FINAL phase for the current config generation, has no error status, and was
+   * received from the Selected registry (not marked as from the fallback registry).
+   */
+  boolean isRedirectCompletedOnSelectedRegistry() {
+    BlobBlobsetState finalState = ifNotNullGet(catchToNull(() -> deviceState.blobset.blobs),
+        blobs -> blobs.get(IOT_BLOB_KEY));
+    BlobBlobsetConfig finalConfig = ifNotNullGet(catchToNull(() -> deviceConfig.blobset.blobs),
+        blobs -> blobs.get(IOT_BLOB_KEY));
+    return finalState != null
+        && finalConfig != null
+        && BlobPhase.FINAL.equals(finalState.phase)
+        && finalState.status == null
+        && Objects.equals(finalConfig.generation, finalState.generation)
+        && isDeviceStateFromSelectedRegistry();
   }
 
   private void untilErrorReported() {
@@ -260,7 +279,7 @@ public class BlobsetSequences extends SequenceBase {
   @Test(timeout = TWO_MINUTES_MS)
   public void endpoint_connection_bad_alternate() {
     HashMap<String, CaptureMap> capture = check_endpoint_connection_success(false, true);
-    assertTrue("no backup state update", hasBackupStateUpdate(capture));
+    assertFalse("found alternate state update", hasBackupStateUpdate(capture));
   }
 
   @Test(timeout = TWO_MINUTES_MS)
@@ -297,36 +316,22 @@ public class BlobsetSequences extends SequenceBase {
     BlobPhase endPhase = useInvalidRegistry ? BlobPhase.FINAL : BlobPhase.APPLY;
     untilCompletedRedirect(endPhase, useInvalidRegistry);
 
-    // Flush now to only preserve messages during alternate client interval.
+    // Flush now to only preserve messages during the following observation interval.
     flushCapturedMessages();
 
-    withAlternateClient(useInvalidRegistry, () -> {
-      // Phase two: verify connection to alternate registry.
-      untilCompletedRedirect(BlobPhase.FINAL, useInvalidRegistry);
-
-      if (useInvalidRegistry) {
-        probeFailedAlternateRedirect();
-        return;
-      }
-
-      waitUntil("alternate last_config matches config timestamp", this::lastConfigUpdated);
-      untilClearedRedirect();
-
-      if (doRestart) {
-        // Phase two.five: restart the system to make sure the change sticks.
-        check_system_restart();
-      }
-
-      // Phase three: initiate connection back to initial registry.
-      // Phase 3/4 test the same thing as phase 1/2, included to restore system to initial state.
+    final HashMap<String, CaptureMap> messages;
+    if (useInvalidRegistry) {
+      // Phase two (negative): the redirect failed and the device stays on Primary, so Sequencer
+      // stays focused on Primary (never switching to the alternate client). Any state traffic
+      // seen on the Alternate registry during this window is captured as stray (backup).
+      waitDuration("invalid redirect quiet period", INVALID_REDIRECT_QUIET_PERIOD);
+      messages = flushCapturedMessages();
+      // Phase three (negative): explicitly redirect back to the Primary registry to restore.
       setDeviceConfigEndpointBlob(getAlternateEndpointHostname(), registryId, false);
-      untilSuccessfulRedirect(BlobPhase.APPLY);
-    });
-
-    HashMap<String, CaptureMap> messages = flushCapturedMessages();
-
-    ifTrueThen(useInvalidRegistry,
-        () -> setDeviceConfigEndpointBlob(getAlternateEndpointHostname(), registryId, false));
+    } else {
+      withAlternateClient(() -> verifyAlternateRedirect(doRestart));
+      messages = flushCapturedMessages();
+    }
 
     // Phase four: verify restoration of initial registry connection.
     whileDoing("restoring main connection", () -> {
@@ -338,12 +343,22 @@ public class BlobsetSequences extends SequenceBase {
     return messages;
   }
 
-  void probeFailedAlternateRedirect() {
-    // Refresh the primary (backup) config non-destructively so a device that stayed on the
-    // primary registry emits a valid backup state_update without dropping existing state blocks.
-    mirrorToOtherConfig();
-    // This will never be valid, so wait a bit to ensure it's had time to process the error.
-    waitDuration("alternate client connect delay", Duration.ofSeconds(10));
+  private void verifyAlternateRedirect(boolean doRestart) {
+    // Phase two: verify connection to alternate registry.
+    untilSuccessfulRedirect(BlobPhase.FINAL);
+
+    waitUntil("alternate last_config matches config timestamp", this::lastConfigUpdated);
+    untilClearedRedirect();
+
+    if (doRestart) {
+      // Phase two.five: restart the system to make sure the change sticks.
+      check_system_restart();
+    }
+
+    // Phase three: initiate connection back to initial registry.
+    // Phase 3/4 test the same thing as phase 1/2, included to restore system to initial state.
+    setDeviceConfigEndpointBlob(getAlternateEndpointHostname(), registryId, false);
+    untilSuccessfulRedirect(BlobPhase.APPLY);
   }
 
   private void waitDuration(String reason, Duration duration) {

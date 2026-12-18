@@ -26,47 +26,43 @@ import udmi.schema.ExecutionConfiguration;
 import udmi.schema.State;
 
 /**
- * Unit tests for {@link BlobsetSequences} redirect completion cleanup and fallback probe behavior.
+ * Unit tests for {@link BlobsetSequences} redirect completion cleanup gating.
  */
 public class BlobsetSequencesTest {
 
+  private static final String PRIMARY_REGISTRY = TestCommon.REGISTRY_ID;
+  private static final String ALTERNATE_REGISTRY = TestCommon.ALT_REGISTRY;
+  private static final Date GENERATION = new Date(1760699357000L);
+  private static final Date OTHER_GENERATION = new Date(1760699358000L);
+
   private ExecutionConfiguration savedExeConfig;
+  private String savedRegistryId;
 
   /**
-   * Saves and initializes static sequencer execution config for unit tests.
+   * Saves and initializes static sequencer state for unit tests.
    */
   @Before
   public void setUpExeConfig() {
     savedExeConfig = SequenceBase.exeConfig;
     SequenceBase.exeConfig = TestCommon.testConfiguration();
     SequenceBase.exeConfig.device_id = TestCommon.DEVICE_ID;
+    savedRegistryId = RegistryAccess.getRegistryId();
+    RegistryAccess.setRegistryId(PRIMARY_REGISTRY);
   }
 
   /**
-   * Restores static sequencer execution config after each unit test.
+   * Restores static sequencer state after each unit test.
    */
   @After
   public void tearDownExeConfig() {
     SequenceBase.exeConfig = savedExeConfig;
+    RegistryAccess.setRegistryId(savedRegistryId);
   }
 
   @Test
-  public void untilCompletedRedirectSkipsClearOtherConfigOnExpectedFailure() {
+  public void clearsOtherConfigOnErrorFreeFinalFromSelectedRegistry() {
     RedirectHarness harness = new RedirectHarness();
-    harness.setupRedirectState(BlobPhase.FINAL, new Entry());
-
-    harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, true);
-
-    assertEquals(1, harness.untilTrueCalls);
-    assertTrue(harness.lastPredicateResult);
-    assertEquals(0, harness.mirrorCalls);
-    assertEquals(0, harness.clearCalls);
-  }
-
-  @Test
-  public void untilCompletedRedirectClearsOtherConfigOnFinalSuccess() {
-    RedirectHarness harness = new RedirectHarness();
-    harness.setupRedirectState(BlobPhase.FINAL, null);
+    harness.setupRedirectState(BlobPhase.FINAL, null, PRIMARY_REGISTRY);
 
     harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, false);
 
@@ -77,9 +73,74 @@ public class BlobsetSequencesTest {
   }
 
   @Test
-  public void untilCompletedRedirectMirrorsWithoutClearingOnApply() {
+  public void skipsClearOtherConfigOnFinalErrorStatus() {
     RedirectHarness harness = new RedirectHarness();
-    harness.setupRedirectState(BlobPhase.APPLY, null);
+    harness.setupRedirectState(BlobPhase.FINAL, new Entry(), PRIMARY_REGISTRY);
+
+    harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, true);
+
+    assertEquals(1, harness.untilTrueCalls);
+    assertTrue(harness.lastPredicateResult);
+    assertEquals(0, harness.clearCalls);
+  }
+
+  @Test
+  public void skipsClearOtherConfigOnErrorStatusRegardlessOfCallerIntent() {
+    // Even if a caller (incorrectly) does not expect failure, an observed error never clears.
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.FINAL, new Entry(), PRIMARY_REGISTRY);
+
+    harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, false);
+
+    assertFalse(harness.lastPredicateResult);
+    assertEquals(0, harness.clearCalls);
+  }
+
+  @Test
+  public void skipsClearOtherConfigOnStateFromFallbackRegistry() {
+    // Focus is on Primary, so an error-free FINAL state from Alternate is fallback (stray).
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.FINAL, null, ALTERNATE_REGISTRY);
+
+    harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, false);
+
+    assertTrue(harness.lastPredicateResult);
+    assertFalse(harness.sequences.isDeviceStateFromSelectedRegistryForTest());
+    assertEquals(0, harness.clearCalls);
+  }
+
+  @Test
+  public void skipsClearOtherConfigOnStateFromUnknownRegistry() {
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.FINAL, null, null);
+
+    harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, false);
+
+    assertEquals(0, harness.clearCalls);
+  }
+
+  @Test
+  public void redirectCompletionRequiresFinalPhaseAndCurrentGeneration() {
+    RedirectHarness harness = new RedirectHarness();
+
+    harness.setupRedirectState(BlobPhase.FINAL, null, PRIMARY_REGISTRY);
+    assertTrue(harness.sequences.isRedirectCompletedOnSelectedRegistry());
+
+    harness.setupRedirectState(BlobPhase.APPLY, null, PRIMARY_REGISTRY);
+    assertFalse(harness.sequences.isRedirectCompletedOnSelectedRegistry());
+
+    harness.setupRedirectState(BlobPhase.FINAL, null, PRIMARY_REGISTRY);
+    harness.state.blobset.blobs.get(BlobsetSequences.IOT_BLOB_KEY).generation = OTHER_GENERATION;
+    assertFalse(harness.sequences.isRedirectCompletedOnSelectedRegistry());
+
+    harness.state.blobset = null;
+    assertFalse(harness.sequences.isRedirectCompletedOnSelectedRegistry());
+  }
+
+  @Test
+  public void mirrorsWithoutClearingOnApply() {
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.APPLY, null, PRIMARY_REGISTRY);
 
     harness.sequences.untilCompletedRedirect(BlobPhase.APPLY, false);
 
@@ -90,27 +151,14 @@ public class BlobsetSequencesTest {
   }
 
   @Test
-  public void untilCompletedRedirectPredicateRejectsStatusMismatch() {
+  public void predicateRejectsStatusMismatch() {
     RedirectHarness harness = new RedirectHarness();
-    harness.setupRedirectState(BlobPhase.FINAL, null);
+    harness.setupRedirectState(BlobPhase.FINAL, null, PRIMARY_REGISTRY);
 
     harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, true);
 
     assertEquals(1, harness.untilTrueCalls);
     assertFalse(harness.lastPredicateResult);
-    assertEquals(0, harness.clearCalls);
-  }
-
-  @Test
-  public void probeFailedAlternateRedirectMirrorsPrimaryBeforeDelay() {
-    RedirectHarness harness = new RedirectHarness();
-
-    harness.sequences.probeFailedAlternateRedirect();
-
-    assertEquals(1, harness.mirrorCalls);
-    assertEquals(0, harness.clearCalls);
-    assertEquals(List.of("mirrorToOtherConfig", "waitUntil:alternate client connect delay"),
-        harness.callLog);
   }
 
   @Test
@@ -133,6 +181,68 @@ public class BlobsetSequencesTest {
     assertTrue(harness.sequences.hasBackupStateUpdate(captures));
   }
 
+  /**
+   * Accessor for protected static sequencer state that is otherwise set during test setup.
+   * Abstract so that the test runner does not try to execute the inherited sequence tests.
+   */
+  private abstract static class RegistryAccess extends BlobsetSequences {
+
+    static String getRegistryId() {
+      return registryId;
+    }
+
+    static void setRegistryId(String newRegistryId) {
+      registryId = newRegistryId;
+    }
+  }
+
+  /**
+   * Test subclass that records cleanup calls instead of publishing configs. Abstract (instantiated
+   * anonymously) so that the test runner does not try to execute the inherited sequence tests.
+   */
+  private abstract static class TestSequences extends BlobsetSequences {
+
+    private final RedirectHarness harness;
+
+    TestSequences(RedirectHarness harness) {
+      this.harness = harness;
+      deviceConfig = harness.config;
+      deviceState = harness.state;
+    }
+
+    void setStateRegistry(String sourceRegistry) {
+      deviceStateRegistryId = sourceRegistry;
+    }
+
+    boolean isDeviceStateFromSelectedRegistryForTest() {
+      return isDeviceStateFromSelectedRegistry();
+    }
+
+    @Override
+    protected void untilTrue(String description, Supplier<Boolean> evaluator) {
+      harness.untilTrueCalls++;
+      harness.lastPredicateResult = Boolean.TRUE.equals(evaluator.get());
+      harness.callLog.add("untilTrue:" + description);
+    }
+
+    @Override
+    protected void waitUntil(String description, Supplier<String> evaluator) {
+      harness.callLog.add("waitUntil:" + description);
+    }
+
+    @Override
+    protected void mirrorToOtherConfig() {
+      harness.mirrorCalls++;
+      harness.callLog.add("mirrorToOtherConfig");
+    }
+
+    @Override
+    protected void clearOtherConfig() {
+      harness.clearCalls++;
+      harness.callLog.add("clearOtherConfig");
+    }
+  }
+
   private static class RedirectHarness {
 
     int untilTrueCalls;
@@ -142,55 +252,25 @@ public class BlobsetSequencesTest {
     final List<String> callLog = new ArrayList<>();
     final Config config = new Config();
     final State state = new State();
+    final TestSequences sequences = new TestSequences(this) { };
 
-    final BlobsetSequences sequences = new BlobsetSequences() {
-      {
-        deviceConfig = config;
-        deviceState = state;
-      }
-
-      @Override
-      protected void untilTrue(String description, Supplier<Boolean> evaluator) {
-        untilTrueCalls++;
-        lastPredicateResult = Boolean.TRUE.equals(evaluator.get());
-        callLog.add("untilTrue:" + description);
-      }
-
-      @Override
-      protected void waitUntil(String description, Supplier<String> evaluator) {
-        callLog.add("waitUntil:" + description);
-      }
-
-      @Override
-      protected void mirrorToOtherConfig() {
-        mirrorCalls++;
-        callLog.add("mirrorToOtherConfig");
-      }
-
-      @Override
-      protected void clearOtherConfig() {
-        clearCalls++;
-        callLog.add("clearOtherConfig");
-      }
-    };
-
-    void setupRedirectState(BlobPhase phase, Entry status) {
-      Date generation = new Date(1760699357000L);
-
+    void setupRedirectState(BlobPhase phase, Entry status, String sourceRegistry) {
       BlobBlobsetConfig blobConfig = new BlobBlobsetConfig();
-      blobConfig.generation = generation;
+      blobConfig.generation = GENERATION;
       blobConfig.phase = phase;
       config.blobset = new BlobsetConfig();
       config.blobset.blobs = new HashMap<>();
       config.blobset.blobs.put(BlobsetSequences.IOT_BLOB_KEY, blobConfig);
 
       BlobBlobsetState blobState = new BlobBlobsetState();
-      blobState.generation = generation;
+      blobState.generation = GENERATION;
       blobState.phase = phase;
       blobState.status = status;
       state.blobset = new BlobsetState();
       state.blobset.blobs = new HashMap<>();
       state.blobset.blobs.put(BlobsetSequences.IOT_BLOB_KEY, blobState);
+
+      sequences.setStateRegistry(sourceRegistry);
     }
   }
 }
