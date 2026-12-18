@@ -78,6 +78,10 @@ The mapping logic itself (the "Execute Mapping Logic" step) executes something l
 * **Handling New Devices**: If no matching device is found based on the family (bacnet/vendor, etc.) and address combination, a new device representation is created. The new device is named using the convention UNK-X, where UNK stands for "Unknown" and X is an increasing number starting from 1.
 * **Updating Existing Devices**: If a match is found, the Mapping Service updates the existing device representation. New details from the Pointset Complete event are appended.
 
+Two rules from the [Discovery](discovery.md) specification bound what mapping works from:
+* **Peer-only results**: A scanning node may include or omit itself in its own scan results. The scanning node's own entry is dropped before mapping, so mapping always works from the other devices that were found (see [Scan Results and the Scanning Node](discovery.md#scan-results-and-the-scanning-node)).
+* **No generic use of `vendor`**: The `vendor` family is restricted to vendor-internal scope and is not an input to generic Site Model construction (see [Scope of the `vendor` Family](family_providers.md#scope-of-the-vendor-family)). The reference logic matches on `vendor` addresses only because the reference test setup uses a simulated `vendor` scan. That is test scaffolding, and it should not be extended.
+
 ## Example Test Setup
 
 *(Note: Test setup sections may need updates in the future as implementation shifts to the new Registrar/Reconciler workflows)*

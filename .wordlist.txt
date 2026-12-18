@@ -20,6 +20,7 @@ BOS
 Barbican
 Biquencer
 Blobset
+CIDR
 CLA
 CLI
 Checkboxes
@@ -42,6 +43,7 @@ EOF
 ETHMAC
 ETL
 FCU
+FQDN
 Fallbacks
 FastMCP
 GCP
@@ -148,6 +150,7 @@ UUFI
 UUID
 Untrusted
 Uufi
+VLAN
 Writeback
 Zanzara
 acked
