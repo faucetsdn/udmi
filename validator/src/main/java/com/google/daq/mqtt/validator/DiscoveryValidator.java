@@ -1,7 +1,7 @@
 package com.google.daq.mqtt.validator;
 
 import static com.google.common.base.Preconditions.checkNotNull;
-import static com.google.daq.mqtt.util.providers.FamilyProvider.constructUrl;
+import static com.google.udmi.util.GeneralUtils.ifNotNullThen;
 
 import com.google.daq.mqtt.util.providers.FamilyProvider;
 import java.util.Map;
@@ -46,12 +46,10 @@ public class DiscoveryValidator {
     String scanFamily = discoveryEvents.family;
     FamilyProvider familyProvider = FamilyProvider.NAMED_FAMILIES.get(scanFamily);
     checkNotNull(familyProvider, "Unknown provider for discovery family " + scanFamily);
-    if (discoveryEvents.refs == null) {
-      familyProvider.validateUrl(constructUrl(scanFamily, discoveryEvents.addr, null));
-    } else {
-      discoveryEvents.refs.forEach((key, value) ->
-          familyProvider.validateUrl(constructUrl(scanFamily, discoveryEvents.addr, key)));
-    }
+    ifNotNullThen(discoveryEvents.addr, familyProvider::validateAddrUrl);
+    ifNotNullThen(discoveryEvents.network, familyProvider::validateNetwork);
+    ifNotNullThen(discoveryEvents.refs,
+        refs -> refs.keySet().forEach(familyProvider::validatePoint));
   }
 
   public void validateMessage(DiscoveryState discoveryState) {

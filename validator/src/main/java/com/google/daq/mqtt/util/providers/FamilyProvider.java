@@ -59,18 +59,19 @@ public interface FamilyProvider {
 
   /**
    * Construct a URL for the given family, device, unitId, and point.
+   * Omits the trailing slash when {@code point} is {@code null}.
    */
   static String constructUrl(String family, String device, String unitId, String point) {
-    if (unitId != null) {
-      return family + "://" + device + "/" + unitId + "/" + (point != null ? point : "");
-    }
-    return family + "://" + device + "/" + (point != null ? point : "");
+    String base = family + "://" + device + (unitId != null ? "/" + unitId : "");
+    return point != null ? base + "/" + point : base;
   }
 
   /**
    * Validate a complete URL for the family.
    */
   default void validateUrl(String url) {
+    // Positive limit preserves slashes inside the point ref (parts[3]) and a trailing empty
+    // segment (e.g. "iot://addr/" -> parts[3] = ""), while point-less URLs have length 3.
     String[] parts = url.split("/", 4);
     checkState(parts.length >= 3, "Expected at least 3 parts, had " + parts.length);
     String familyPrefix = familyKey() + ":";
