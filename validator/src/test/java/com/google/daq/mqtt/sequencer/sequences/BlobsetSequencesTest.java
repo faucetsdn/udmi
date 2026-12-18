@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.google.bos.iot.core.proxy.IotReflectorClient;
 import com.google.daq.mqtt.TestCommon;
 import com.google.daq.mqtt.sequencer.SequenceBase;
 import java.util.ArrayList;
@@ -15,6 +16,7 @@ import java.util.function.Supplier;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.Mockito;
 import udmi.schema.BlobBlobsetConfig;
 import udmi.schema.BlobBlobsetConfig.BlobPhase;
 import udmi.schema.BlobBlobsetState;
@@ -24,6 +26,8 @@ import udmi.schema.Config;
 import udmi.schema.Entry;
 import udmi.schema.ExecutionConfiguration;
 import udmi.schema.State;
+import udmi.schema.SystemConfig;
+import udmi.schema.TestingSystemConfig;
 
 /**
  * Unit tests for {@link BlobsetSequences} redirect completion cleanup gating.
@@ -138,6 +142,49 @@ public class BlobsetSequencesTest {
   }
 
   @Test
+  public void selectedRegistryFollowsFocusWithoutChangingStateSource() {
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.FINAL, null, PRIMARY_REGISTRY);
+
+    assertTrue(harness.sequences.isDeviceStateFromSelectedRegistryForTest());
+    harness.sequences.withAlternateFocus(() ->
+        assertFalse(harness.sequences.isDeviceStateFromSelectedRegistryForTest()));
+    assertTrue(harness.sequences.isDeviceStateFromSelectedRegistryForTest());
+  }
+
+  @Test
+  public void skipsClearOtherConfigUnderAlternateFocusForPrimaryState() {
+    // The failure-mode on master: focus flipped to Alternate while the device stayed on Primary.
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.FINAL, null, PRIMARY_REGISTRY);
+
+    harness.sequences.withAlternateFocus(
+        () -> harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, false));
+
+    assertTrue(harness.lastPredicateResult);
+    assertEquals(0, harness.clearCalls);
+    assertTrue(harness.callLog.contains("debug:Redirect not completed, skipping Non-Selected "
+        + "config clear: state from registry " + PRIMARY_REGISTRY
+        + " (selected false), error status present false"));
+  }
+
+  @Test
+  public void clearsOtherConfigUnderAlternateFocusForAlternateState() {
+    // Positive redirect: error-free FINAL observed from Alternate while focused on Alternate.
+    RedirectHarness harness = new RedirectHarness();
+    harness.setupRedirectState(BlobPhase.FINAL, null, ALTERNATE_REGISTRY);
+
+    harness.sequences.withAlternateFocus(
+        () -> harness.sequences.untilCompletedRedirect(BlobPhase.FINAL, false));
+
+    assertTrue(harness.lastPredicateResult);
+    assertEquals(1, harness.clearCalls);
+    assertTrue(harness.callLog.contains("debug:Redirect completed, clearing Non-Selected "
+        + "config: state from registry " + ALTERNATE_REGISTRY
+        + " (selected true), error status present false"));
+  }
+
+  @Test
   public void mirrorsWithoutClearingOnApply() {
     RedirectHarness harness = new RedirectHarness();
     harness.setupRedirectState(BlobPhase.APPLY, null, PRIMARY_REGISTRY);
@@ -216,6 +263,41 @@ public class BlobsetSequencesTest {
 
     boolean isDeviceStateFromSelectedRegistryForTest() {
       return isDeviceStateFromSelectedRegistry();
+    }
+
+    /**
+     * Runs the action through the real withAlternateClient focus switch, using a mock client.
+     */
+    void withAlternateFocus(Runnable action) {
+      IotReflectorClient savedAltClient = altClient;
+      try {
+        altClient = Mockito.mock(IotReflectorClient.class);
+        deviceConfig.system = new SystemConfig();
+        deviceConfig.system.testing = new TestingSystemConfig();
+        withAlternateClient(action);
+      } finally {
+        altClient = savedAltClient;
+      }
+    }
+
+    @Override
+    protected void debug(String message) {
+      harness.callLog.add("debug:" + message);
+    }
+
+    @Override
+    protected void trace(String message) {
+      harness.callLog.add("trace:" + message);
+    }
+
+    @Override
+    protected void info(String message) {
+      harness.callLog.add("info:" + message);
+    }
+
+    @Override
+    protected void warning(String message) {
+      harness.callLog.add("warning:" + message);
     }
 
     @Override

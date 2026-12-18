@@ -2469,17 +2469,13 @@ public class SequenceBase {
   }
 
   protected void withAlternateClient(Runnable evaluator) {
-    withAlternateClient(false, evaluator);
-  }
-
-  protected void withAlternateClient(boolean suppressEndpointType, Runnable evaluator) {
     checkNotNull(altClient, "Alternate client used but test not skipped");
     checkState(!useAlternateClient, "Alternate client already in use");
     checkState(deviceConfig.system.testing.endpoint_type == null, "endpoint type not null");
     try {
       useAlternateClient = true;
       warning("Now using alternate connection client!");
-      deviceConfig.system.testing.endpoint_type = suppressEndpointType ? null : "alternate";
+      deviceConfig.system.testing.endpoint_type = "alternate";
       whileDoing("using alternate client", evaluator);
     } finally {
       useAlternateClient = false;

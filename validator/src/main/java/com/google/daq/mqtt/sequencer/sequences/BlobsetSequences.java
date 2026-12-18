@@ -143,9 +143,22 @@ public class BlobsetSequences extends SequenceBase {
     // Clear out the Non-Selected config only on an observed, error-free completion reported by the
     // Selected registry itself. Caller intent (expectFailure) is deliberately not used here, so no
     // failure (expected or not) and no state from the Non-Selected registry can wipe a live config.
-    if (blobPhase == BlobPhase.FINAL && isRedirectCompletedOnSelectedRegistry()) {
-      clearOtherConfig();
+    if (blobPhase == BlobPhase.FINAL) {
+      String outcome = format("state from registry %s (selected %s), error status present %s",
+          deviceStateRegistryId, isDeviceStateFromSelectedRegistry(),
+          ifNotNullGet(redirectBlobState(), blobState -> blobState.status != null));
+      if (isRedirectCompletedOnSelectedRegistry()) {
+        debug("Redirect completed, clearing Non-Selected config: " + outcome);
+        clearOtherConfig();
+      } else {
+        debug("Redirect not completed, skipping Non-Selected config clear: " + outcome);
+      }
     }
+  }
+
+  private BlobBlobsetState redirectBlobState() {
+    return ifNotNullGet(catchToNull(() -> deviceState.blobset.blobs),
+        blobs -> blobs.get(IOT_BLOB_KEY));
   }
 
   /**
@@ -154,8 +167,7 @@ public class BlobsetSequences extends SequenceBase {
    * received from the Selected registry (not marked as from the fallback registry).
    */
   boolean isRedirectCompletedOnSelectedRegistry() {
-    BlobBlobsetState finalState = ifNotNullGet(catchToNull(() -> deviceState.blobset.blobs),
-        blobs -> blobs.get(IOT_BLOB_KEY));
+    BlobBlobsetState finalState = redirectBlobState();
     BlobBlobsetConfig finalConfig = ifNotNullGet(catchToNull(() -> deviceConfig.blobset.blobs),
         blobs -> blobs.get(IOT_BLOB_KEY));
     return finalState != null
