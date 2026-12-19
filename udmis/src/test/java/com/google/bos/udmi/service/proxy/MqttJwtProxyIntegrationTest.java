@@ -3,17 +3,22 @@ package com.google.bos.udmi.service.proxy;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateEcKeyPair;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.generateRsaKeyPair;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.selfSignCert;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signCert;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signJwt;
+import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.signRawJwt;
 import static com.google.bos.udmi.service.proxy.JwtAuthenticatorTest.toPem;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.bos.udmi.service.proxy.DeviceAuthProvider.AuthLookupException;
 import com.google.bos.udmi.service.proxy.DeviceAuthProvider.DeviceAuthRecord;
+import com.google.udmi.util.CertManager;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -53,11 +58,16 @@ import io.netty.handler.codec.mqtt.MqttVersion;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
+import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.KeyPair;
+import java.security.PrivateKey;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.time.Clock;
 import java.time.Instant;
@@ -69,7 +79,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.SSLException;
+import org.bouncycastle.asn1.sec.SECObjectIdentifiers;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
+import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator;
+import org.bouncycastle.util.io.pem.PemObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -108,7 +125,12 @@ class MqttJwtProxyIntegrationTest {
   @BeforeEach
   void setUp() throws Exception {
     KeyPair brokerKp = generateRsaKeyPair();
-    serverCert = selfSignCert(brokerKp, "SHA256withRSA", "CN=localhost");
+    serverCert = selfSignCert(
+        brokerKp,
+        "SHA256withRSA",
+        "CN=localhost",
+        new GeneralName(GeneralName.dNSName, "localhost"),
+        new GeneralName(GeneralName.iPAddress, "127.0.0.1"));
     certPath = tempDir.resolve("server.crt");
     keyPath = tempDir.resolve("server.key");
     Files.writeString(certPath, toPem(serverCert));
@@ -577,6 +599,309 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
+  void fullCertificateChainServedToRootOnlyClientAndHotReloadsAcrossSymlinks() throws Exception {
+    Instant now = Instant.now();
+    KeyPair rootKp = generateRsaKeyPair();
+    KeyPair intermediateKp = generateRsaKeyPair();
+    KeyPair leafKp1 = generateRsaKeyPair();
+    KeyPair leafKp2 = generateEcKeyPair();
+
+    X509Certificate rootCert = signCert(
+        "CN=Test Public Root CA", rootKp.getPublic(),
+        "CN=Test Public Root CA", rootKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400 * 30), true);
+    X509Certificate intermediateCert = signCert(
+        "CN=Test Public Intermediate CA", intermediateKp.getPublic(),
+        "CN=Test Public Root CA", rootKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400 * 30), true);
+    X509Certificate leafCert1 = signCert(
+        "CN=127.0.0.1", leafKp1.getPublic(),
+        "CN=Test Public Intermediate CA", intermediateKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400 * 30), false);
+    X509Certificate leafCert2 = signCert(
+        "CN=127.0.0.1", leafKp2.getPublic(),
+        "CN=Test Public Intermediate CA", intermediateKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400 * 60), false);
+
+    Path archiveDir = tempDir.resolve("archive");
+    Path liveDir = tempDir.resolve("live");
+    Files.createDirectories(archiveDir);
+    Files.createDirectories(liveDir);
+    Files.writeString(archiveDir.resolve("fullchain1.pem"),
+        toPem(leafCert1) + toPem(intermediateCert));
+    Files.writeString(archiveDir.resolve("privkey1.pem"), toPem(leafKp1.getPrivate()));
+    Files.writeString(archiveDir.resolve("fullchain2.pem"),
+        toPem(leafCert2) + toPem(intermediateCert));
+    Files.writeString(archiveDir.resolve("privkey2.pem"),
+        toPem(new JcaPKCS8Generator(leafKp2.getPrivate(), null).generate()));
+
+    Path fullChainLink = liveDir.resolve("fullchain.pem");
+    Path leafKeyLink = liveDir.resolve("privkey.pem");
+    Files.createSymbolicLink(fullChainLink, Path.of("../archive/fullchain1.pem"));
+    Files.createSymbolicLink(leafKeyLink, Path.of("../archive/privkey1.pem"));
+
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    ProxyConfig chainConfig = new ProxyConfig(
+        "127.0.0.1", 0, fullChainLink, leafKeyLink,
+        "127.0.0.1", brokerPort, true, certPath, certPath, keyPath,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 4);
+
+    DeviceAuthProvider authProvider = (reg, dev) -> {
+      DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+      if (record == null) {
+        throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+      }
+      return record;
+    };
+
+    try (MqttJwtProxy chainProxy = new MqttJwtProxy(
+        chainConfig,
+        new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC()),
+        Clock.systemUTC(),
+        50L)) {
+      InetSocketAddress chainAddr = chainProxy.start();
+      BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+      // Client trusts ONLY the Root CA (no intermediate), matching Java cacerts behavior.
+      Channel client = connectOneWayTlsClient(clientInbox, chainAddr, rootCert);
+      try {
+        String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+            Instant.now(), Instant.now().plusSeconds(3600));
+        client.writeAndFlush(buildConnect(
+            MqttVersion.MQTT_3_1_1,
+            "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                + REGISTRY + "/devices/AHU-1",
+            jwt,
+            true)).sync();
+
+        MqttConnAckMessage connAck = (MqttConnAckMessage) poll(clientInbox);
+        assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+            connAck.variableHeader().connectReturnCode());
+      } finally {
+        if (client.isActive()) {
+          client.close().sync();
+        }
+      }
+
+      // Flip symlinks to renewed ECDSA leaf + intermediate chain; verify zero-restart hot-reload.
+      Files.delete(fullChainLink);
+      Files.createSymbolicLink(fullChainLink, Path.of("../archive/fullchain2.pem"));
+      Files.delete(leafKeyLink);
+      Files.createSymbolicLink(leafKeyLink, Path.of("../archive/privkey2.pem"));
+
+      boolean servedRenewedLeaf = false;
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (System.nanoTime() < deadlineNanos && !servedRenewedLeaf) {
+        BlockingQueue<MqttMessage> renewInbox = new LinkedBlockingQueue<>();
+        Channel renewClient = connectOneWayTlsClient(renewInbox, chainAddr, rootCert);
+        try {
+          SslHandler sslHandler = renewClient.pipeline().get(SslHandler.class);
+          sslHandler.handshakeFuture().sync();
+          X509Certificate presented =
+              (X509Certificate) sslHandler.engine().getSession().getPeerCertificates()[0];
+          if (leafCert2.getSerialNumber().equals(presented.getSerialNumber())) {
+            servedRenewedLeaf = true;
+          }
+        } finally {
+          if (renewClient.isActive()) {
+            renewClient.close().sync();
+          }
+        }
+        if (!servedRenewedLeaf) {
+          Thread.sleep(50);
+        }
+      }
+      assertTrue(servedRenewedLeaf,
+          "Expected proxy to hot-reload renewed ECDSA fullchain across symlink flip");
+    }
+  }
+
+  @Test
+  void startupRejectsMismatchedKeyAndExpiredLeafCert() throws Exception {
+    Instant now = Instant.now();
+    KeyPair rootKp = generateRsaKeyPair();
+    KeyPair leafKp = generateRsaKeyPair();
+    KeyPair wrongKp = generateRsaKeyPair();
+
+    X509Certificate validLeaf = signCert(
+        "CN=127.0.0.1", leafKp.getPublic(),
+        "CN=Test Root", rootKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false);
+    X509Certificate expiredLeaf = signCert(
+        "CN=127.0.0.1", leafKp.getPublic(),
+        "CN=Test Root", rootKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(3600), now.minusSeconds(60), false);
+
+    Path validLeafPath = tempDir.resolve("valid_leaf.pem");
+    Path expiredLeafPath = tempDir.resolve("expired_leaf.pem");
+    Path leafKeyPath = tempDir.resolve("leaf_key.pem");
+    Path wrongKeyPath = tempDir.resolve("wrong_key.pem");
+    Files.writeString(validLeafPath, toPem(validLeaf));
+    Files.writeString(expiredLeafPath, toPem(expiredLeaf));
+    Files.writeString(leafKeyPath, toPem(leafKp.getPrivate()));
+    Files.writeString(wrongKeyPath, toPem(wrongKp.getPrivate()));
+
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    JwtAuthenticator auth =
+        new JwtAuthenticator((r, d) -> null, PROJECT, REGION, Clock.systemUTC());
+
+    ProxyConfig mismatchCfg = new ProxyConfig(
+        "127.0.0.1", 0, validLeafPath, wrongKeyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 2);
+    try (MqttJwtProxy mismatchProxy = new MqttJwtProxy(mismatchCfg, auth, Clock.systemUTC())) {
+      assertThrows(SSLException.class, mismatchProxy::start);
+    }
+
+    ProxyConfig expiredCfg = new ProxyConfig(
+        "127.0.0.1", 0, expiredLeafPath, leafKeyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 2);
+    try (MqttJwtProxy expiredProxy = new MqttJwtProxy(expiredCfg, auth, Clock.systemUTC())) {
+      assertThrows(SSLException.class, expiredProxy::start);
+    }
+
+    // Future notBefore certificate must fail fast on startup.
+    X509Certificate futureLeaf = signCert(
+        "CN=127.0.0.1", leafKp.getPublic(),
+        "CN=Test Root", rootKp.getPrivate(),
+        "SHA256withRSA", now.plusSeconds(3600), now.plusSeconds(86400), false);
+    Path futureLeafPath = tempDir.resolve("future_leaf.pem");
+    Files.writeString(futureLeafPath, toPem(futureLeaf));
+    ProxyConfig futureCfg = new ProxyConfig(
+        "127.0.0.1", 0, futureLeafPath, leafKeyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 2);
+    try (MqttJwtProxy futureProxy = new MqttJwtProxy(futureCfg, auth, Clock.systemUTC())) {
+      SSLException futureErr = assertThrows(SSLException.class, futureProxy::start);
+      assertTrue(futureErr.getMessage().contains("not valid until"),
+          "Expected notBefore error, got: " + futureErr.getMessage());
+    }
+
+    // Reversed chain (intermediate before leaf) must fail key-match validation.
+    KeyPair interKp = generateRsaKeyPair();
+    X509Certificate interCert = signCert(
+        "CN=Test Inter", interKp.getPublic(),
+        "CN=Test Root", rootKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), true);
+    X509Certificate chainedLeaf = signCert(
+        "CN=127.0.0.1", leafKp.getPublic(),
+        "CN=Test Inter", interKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false);
+    Path reversedChainPath = tempDir.resolve("reversed_chain.pem");
+    Files.writeString(reversedChainPath, toPem(interCert) + toPem(chainedLeaf));
+    ProxyConfig reversedCfg = new ProxyConfig(
+        "127.0.0.1", 0, reversedChainPath, leafKeyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 2);
+    try (MqttJwtProxy reversedProxy = new MqttJwtProxy(reversedCfg, auth, Clock.systemUTC())) {
+      assertThrows(SSLException.class, reversedProxy::start);
+    }
+
+    // Empty chain file and non-certificate PEM blocks must fail fast.
+    Path emptyChainPath = tempDir.resolve("empty_chain.pem");
+    Files.writeString(emptyChainPath, "");
+    assertThrows(CertificateException.class,
+        () -> CertManager.loadCertificateChain(emptyChainPath.toFile()));
+
+    Path nonCertChainPath = tempDir.resolve("non_cert_chain.pem");
+    Files.writeString(nonCertChainPath, toPem(validLeaf) + toPem(leafKp.getPrivate()));
+    assertThrows(CertificateException.class,
+        () -> CertManager.loadCertificateChain(nonCertChainPath.toFile()));
+
+    // SEC1 EC private key prefixed with an EC PARAMETERS block must load cleanly.
+    KeyPair ecLeafKp = generateEcKeyPair();
+    X509Certificate ecLeafCert = signCert(
+        "CN=127.0.0.1", ecLeafKp.getPublic(),
+        "CN=Test Root", rootKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false);
+    Path ecLeafCertPath = tempDir.resolve("ec_params_leaf.pem");
+    Path ecParamsKeyPath = tempDir.resolve("ec_params_key.pem");
+    StringWriter ecKeyWriter = new StringWriter();
+    try (JcaPEMWriter pemWriter = new JcaPEMWriter(ecKeyWriter)) {
+      pemWriter.writeObject(
+          new PemObject("EC PARAMETERS", SECObjectIdentifiers.secp256r1.getEncoded()));
+      pemWriter.writeObject(ecLeafKp.getPrivate());
+    }
+    Files.writeString(ecLeafCertPath, toPem(ecLeafCert));
+    Files.writeString(ecParamsKeyPath, ecKeyWriter.toString());
+    PrivateKey loadedEcKey = CertManager.loadPrivateKey(ecParamsKeyPath.toFile());
+    CertManager.validateLeafMatchesPrivateKey(
+        ecLeafCert, loadedEcKey, ecLeafCertPath.toString(), ecParamsKeyPath.toString());
+    ProxyConfig ecParamsCfg = new ProxyConfig(
+        "127.0.0.1", 0, ecLeafCertPath, ecParamsKeyPath,
+        "127.0.0.1", brokerPort, false, null, null, null,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 2);
+    try (MqttJwtProxy ecParamsProxy = new MqttJwtProxy(ecParamsCfg, auth, Clock.systemUTC())) {
+      assertNotNull(ecParamsProxy.start());
+    }
+  }
+
+  @Test
+  void failedHotReloadRetainsPreviousCertificateAndRecoversOnValidUpdate() throws Exception {
+    KeyPair initialKp = generateRsaKeyPair();
+    X509Certificate initialCert = selfSignCert(
+        initialKp, "SHA256withRSA", "CN=localhost",
+        new GeneralName(GeneralName.iPAddress, "127.0.0.1"));
+    Path frontendCertPath = tempDir.resolve("retain_frontend.crt");
+    Path frontendKeyPath = tempDir.resolve("retain_frontend.key");
+    Files.writeString(frontendCertPath, toPem(initialCert));
+    Files.writeString(frontendKeyPath, toPem(initialKp.getPrivate()));
+
+    int brokerPort = ((InetSocketAddress) mockBrokerChannel.localAddress()).getPort();
+    DeviceAuthProvider authProvider = (reg, dev) -> {
+      DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+      if (record == null) {
+        throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+      }
+      return record;
+    };
+    ProxyConfig rotConfig = new ProxyConfig(
+        "127.0.0.1", 0, frontendCertPath, frontendKeyPath,
+        "127.0.0.1", brokerPort, true, certPath, certPath, keyPath,
+        "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 4);
+
+    try (MqttJwtProxy rotProxy = new MqttJwtProxy(
+        rotConfig,
+        new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC()),
+        Clock.systemUTC(),
+        50L)) {
+      InetSocketAddress rotAddr = rotProxy.start();
+
+      // Overwrite cert with a mismatched keypair's cert (invalid renewal).
+      KeyPair badKp = generateRsaKeyPair();
+      X509Certificate badCert = selfSignCert(badKp, "SHA256withRSA", "CN=bad");
+      Files.writeString(frontendCertPath, toPem(badCert));
+
+      // Wait across several 50ms reload cycles, then verify initialCert is still served.
+      Thread.sleep(250);
+      BlockingQueue<MqttMessage> inbox = new LinkedBlockingQueue<>();
+      Channel client = connectOneWayTlsClient(inbox, rotAddr, initialCert);
+      try {
+        SslHandler sslHandler = client.pipeline().get(SslHandler.class);
+        sslHandler.handshakeFuture().sync();
+        X509Certificate presented =
+            (X509Certificate) sslHandler.engine().getSession().getPeerCertificates()[0];
+        assertEquals(initialCert.getSerialNumber(), presented.getSerialNumber(),
+            "Failed hot-reload must retain previously active valid certificate");
+        String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+            Instant.now(), Instant.now().plusSeconds(3600));
+        client.writeAndFlush(buildConnect(
+            MqttVersion.MQTT_3_1_1,
+            "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                + REGISTRY + "/devices/AHU-1",
+            jwt,
+            true));
+        MqttConnAckMessage ack = (MqttConnAckMessage) poll(inbox);
+        assertEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+            ack.variableHeader().connectReturnCode());
+        poll(brokerReceived);
+      } finally {
+        client.close().sync();
+      }
+    }
+  }
+
+  @Test
   void transientAuthBackendErrorReturnsServerUnavailable() throws Exception {
     DeviceAuthProvider failingProvider = (reg, dev) -> {
       throw new AuthLookupException("Simulated etcd RPC timeout", new RuntimeException("boom"),
@@ -591,26 +916,7 @@ class MqttJwtProxyIntegrationTest {
         failConfig, new JwtAuthenticator(failingProvider, PROJECT, REGION), Clock.systemUTC())) {
       InetSocketAddress addr = transientProxy.start();
       BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
-      SslContext clientSsl = SslContextBuilder.forClient().trustManager(serverCert).build();
-      Bootstrap b = new Bootstrap()
-          .group(testGroup)
-          .channel(NioSocketChannel.class)
-          .handler(new ChannelInitializer<SocketChannel>() {
-            @Override
-            protected void initChannel(SocketChannel ch) {
-              ch.pipeline().addLast(clientSsl.newHandler(
-                  ch.alloc(), addr.getHostString(), addr.getPort()));
-              ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
-              ch.pipeline().addLast(MqttEncoder.INSTANCE);
-              ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
-                @Override
-                protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
-                  clientInbox.add(msg);
-                }
-              });
-            }
-          });
-      Channel client = b.connect(addr).sync().channel();
+      Channel client = connectOneWayTlsClient(clientInbox, addr, serverCert);
       try {
         String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
             Instant.now(), Instant.now().plusSeconds(3600));
@@ -844,6 +1150,234 @@ class MqttJwtProxyIntegrationTest {
   }
 
   @Test
+  void rejectsBackendBrokerCertificateWithMismatchedHostname() throws Exception {
+    KeyPair caKp = generateRsaKeyPair();
+    Instant now = Instant.now();
+    X509Certificate siteCa = signCert(
+        "CN=Site-Private-CA", caKp.getPublic(), "CN=Site-Private-CA", caKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), true);
+
+    // Rogue certificate signed by the SAME trusted site CA, but issued for a device (no 127.0.0.1).
+    KeyPair rogueKp = generateRsaKeyPair();
+    X509Certificate rogueBrokerCert = signCert(
+        "CN=device-1", rogueKp.getPublic(), "CN=Site-Private-CA", caKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false,
+        new GeneralName(GeneralName.dNSName, "device-1.local"));
+
+    KeyPair proxyClientKp = generateRsaKeyPair();
+    X509Certificate proxyClientCert = signCert(
+        "CN=proxy", proxyClientKp.getPublic(), "CN=Site-Private-CA", caKp.getPrivate(),
+        "SHA256withRSA", now.minusSeconds(60), now.plusSeconds(86400), false);
+
+    Path caPath = tempDir.resolve("site-ca.crt");
+    Path proxyClientCertPath = tempDir.resolve("proxy-client.crt");
+    Path proxyClientKeyPath = tempDir.resolve("proxy-client.key");
+    Files.writeString(caPath, toPem(siteCa));
+    Files.writeString(proxyClientCertPath, toPem(proxyClientCert));
+    Files.writeString(proxyClientKeyPath, toPem(proxyClientKp.getPrivate()));
+
+    BlockingQueue<MqttMessage> rogueReceived = new LinkedBlockingQueue<>();
+    SslContext rogueBrokerSsl = SslContextBuilder.forServer(rogueKp.getPrivate(), rogueBrokerCert)
+        .clientAuth(ClientAuth.REQUIRE)
+        .trustManager(siteCa)
+        .build();
+    Channel rogueChannel = new ServerBootstrap()
+        .group(testGroup)
+        .channel(NioServerSocketChannel.class)
+        .childHandler(new ChannelInitializer<SocketChannel>() {
+          @Override
+          protected void initChannel(SocketChannel ch) {
+            ch.pipeline().addLast(rogueBrokerSsl.newHandler(ch.alloc()));
+            ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
+            ch.pipeline().addLast(MqttEncoder.INSTANCE);
+            ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
+              @Override
+              protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
+                rogueReceived.add(msg);
+                if (msg instanceof MqttConnectMessage) {
+                  ctx.writeAndFlush(new MqttConnAckMessage(
+                      new MqttFixedHeader(
+                          MqttMessageType.CONNACK, false, MqttQoS.AT_MOST_ONCE, false, 0),
+                      new MqttConnAckVariableHeader(
+                          MqttConnectReturnCode.CONNECTION_ACCEPTED, false)));
+                }
+              }
+            });
+          }
+        })
+        .bind("127.0.0.1", 0)
+        .sync()
+        .channel();
+
+    try {
+      int roguePort = ((InetSocketAddress) rogueChannel.localAddress()).getPort();
+      DeviceAuthProvider authProvider = (reg, dev) -> {
+        DeviceAuthRecord record = deviceAuthRecords.get(reg + "/" + dev);
+        if (record == null) {
+          throw new AuthLookupException("Unregistered device: " + reg + "/" + dev);
+        }
+        return record;
+      };
+      ProxyConfig rogueProxyConfig = new ProxyConfig(
+          "127.0.0.1", 0, certPath, keyPath,
+          "127.0.0.1", roguePort, true, caPath, proxyClientCertPath, proxyClientKeyPath,
+          "http://127.0.0.1:2379", null, PROJECT, REGION, null, 5, 1800, 4);
+
+      try (MqttJwtProxy strictProxy = new MqttJwtProxy(
+          rogueProxyConfig,
+          new JwtAuthenticator(authProvider, PROJECT, REGION, Clock.systemUTC()),
+          Clock.systemUTC())) {
+        InetSocketAddress strictAddr = strictProxy.start();
+        BlockingQueue<MqttMessage> clientInbox = new LinkedBlockingQueue<>();
+        Channel client = connectOneWayTlsClient(clientInbox, strictAddr, serverCert);
+        try {
+          String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+              Instant.now(), Instant.now().plusSeconds(3600));
+          client.writeAndFlush(buildConnect(
+              MqttVersion.MQTT_3_1_1,
+              "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                  + REGISTRY + "/devices/AHU-1",
+              jwt,
+              true));
+          assertTrue(client.closeFuture().await(5, TimeUnit.SECONDS),
+              "Expected proxy to close client session when backend broker cert fails hostname "
+                  + "verification");
+          assertNull(clientInbox.poll(200, TimeUnit.MILLISECONDS),
+              "Proxy must not accept session when backend broker cert SAN does not match "
+                  + "127.0.0.1");
+          assertNull(rogueReceived.poll(200, TimeUnit.MILLISECONDS),
+              "Proxy must never forward CONNECT to a backend broker failing hostname verification");
+        } finally {
+          client.close().sync();
+        }
+      }
+    } finally {
+      rogueChannel.close().sync();
+    }
+  }
+
+  @Test
+  void rejectsOutOfRangeJwtTimestampsWithBadCredentialsNotServerUnavailable() throws Exception {
+    long nowSec = Instant.now().getEpochSecond();
+    String clientId = "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+        + REGISTRY + "/devices/AHU-1";
+    String hugeIatJwt = signRawJwt("RS256", rsaDeviceKp.getPrivate(),
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":1e30,\"exp\":" + (nowSec + 3600) + "}");
+    String maxLongExpJwt = signRawJwt("RS256", rsaDeviceKp.getPrivate(),
+        "{\"aud\":\"" + PROJECT + "\",\"iat\":" + nowSec + ",\"exp\":" + Long.MAX_VALUE + "}");
+
+    assertRejectedConnect(clientId, hugeIatJwt);
+    assertRejectedConnect(clientId, maxLongExpJwt);
+  }
+
+  @Test
+  void startupTlsSnapshotRetriesOnConcurrentRotationAndFailsFastOnStaticError() throws Exception {
+    KeyPair kp1 = generateRsaKeyPair();
+    KeyPair kp2 = generateRsaKeyPair();
+    X509Certificate cert1 = selfSignCert(kp1, "SHA256withRSA", "CN=v1");
+    X509Certificate cert2 = selfSignCert(kp2, "SHA256withRSA", "CN=v2");
+    SslContext ssl1 = SslContextBuilder.forServer(kp1.getPrivate(), cert1).build();
+    SslContext ssl2 = SslContextBuilder.forServer(kp2.getPrivate(), cert2).build();
+
+    byte[] fp1 = new byte[] {1, 2, 3};
+    byte[] fp2 = new byte[] {4, 5, 6};
+
+    // Case 1: Rotation happens right after attempt 1 loads ssl1 (before afterFingerprint).
+    // Snapshot loader must NOT commit ssl1 under fp2; it must retry and return ssl2 with fp2.
+    AtomicReference<byte[]> currentFp = new AtomicReference<>(fp1);
+    AtomicInteger serverLoads = new AtomicInteger();
+    MqttJwtProxy.TlsSnapshot<SslContext> rotated = MqttJwtProxy.loadConsistentTlsSnapshot(
+        currentFp::get,
+        () -> {
+          int call = serverLoads.incrementAndGet();
+          if (call == 1) {
+            currentFp.set(fp2);
+            return ssl1;
+          }
+          return ssl2;
+        },
+        5,
+        0L);
+    assertEquals(2, serverLoads.get(), "Expected retry when fingerprint changed during load");
+    assertSame(ssl2, rotated.value());
+    assertArrayEquals(fp2, rotated.fingerprint());
+
+    // Case 2: Mid-write rotation causes transient SSLException on attempt 1, then settles to fp2.
+    AtomicReference<byte[]> midWriteFp = new AtomicReference<>(fp1);
+    AtomicInteger midWriteLoads = new AtomicInteger();
+    MqttJwtProxy.TlsSnapshot<SslContext> recovered = MqttJwtProxy.loadConsistentTlsSnapshot(
+        midWriteFp::get,
+        () -> {
+          int call = midWriteLoads.incrementAndGet();
+          if (call == 1) {
+            midWriteFp.set(fp2);
+            throw new SSLException("mismatched mid-rotation key");
+          }
+          return ssl2;
+        },
+        5,
+        0L);
+    assertEquals(2, midWriteLoads.get());
+    assertSame(ssl2, recovered.value());
+    assertArrayEquals(fp2, recovered.fingerprint());
+
+    // Case 3: Static invalid TLS credentials must fail fast on attempt 1 without retrying.
+    AtomicInteger staticLoads = new AtomicInteger();
+    assertThrows(SSLException.class, () -> MqttJwtProxy.loadConsistentTlsSnapshot(
+        () -> fp1,
+        () -> {
+          staticLoads.incrementAndGet();
+          throw new SSLException("expired certificate");
+        },
+        5,
+        0L));
+    assertEquals(1, staticLoads.get(), "Static TLS error must fail fast on first attempt");
+
+    // Case 4: Transient NoSuchFileException during non-atomic symlink swap retries and succeeds.
+    AtomicInteger missingFpCalls = new AtomicInteger();
+    MqttJwtProxy.TlsSnapshot<SslContext> recoveredMissing = MqttJwtProxy.loadConsistentTlsSnapshot(
+        () -> {
+          if (missingFpCalls.incrementAndGet() == 1) {
+            throw new SSLException("transient missing symlink",
+                new NoSuchFileException("/tmp/fullchain.pem"));
+          }
+          return fp2;
+        },
+        () -> ssl2,
+        5,
+        0L);
+    assertSame(ssl2, recoveredMissing.value());
+    assertArrayEquals(fp2, recoveredMissing.fingerprint());
+
+    // Case 5: Non-transient fingerprint error after loader failure preserves original root cause.
+    AtomicInteger fpErrCalls = new AtomicInteger();
+    SSLException preserved = assertThrows(SSLException.class,
+        () -> MqttJwtProxy.loadConsistentTlsSnapshot(
+            () -> {
+              if (fpErrCalls.incrementAndGet() == 1) {
+                return fp1;
+              }
+              throw new SSLException("permission denied reading cert");
+            },
+            () -> {
+              throw new SSLException("corrupt PEM key");
+            },
+            5,
+            0L));
+    assertEquals("corrupt PEM key", preserved.getMessage());
+    assertEquals(1, preserved.getSuppressed().length);
+    assertTrue(preserved.getSuppressed()[0].getMessage().contains("permission denied"));
+
+    // Case 6: Continuous rotation across all attempts fails fast with SSLException.
+    AtomicInteger thrashCounter = new AtomicInteger();
+    assertThrows(SSLException.class, () -> MqttJwtProxy.loadConsistentTlsSnapshot(
+        () -> new byte[] {(byte) thrashCounter.incrementAndGet()},
+        () -> ssl1,
+        3,
+        0L));
+  }
+
+  @Test
   void configParsingFailsFastOnUnknownOrMissingFlags() {
     assertThrows(IllegalArgumentException.class,
         () -> ProxyConfig.fromArgs(new String[] {"--unknown_flag=1"}));
@@ -874,8 +1408,14 @@ class MqttJwtProxyIntegrationTest {
   }
 
   private Channel connectOneWayTlsClient(BlockingQueue<MqttMessage> inbox) throws Exception {
+    return connectOneWayTlsClient(inbox, proxyAddr, serverCert);
+  }
+
+  private Channel connectOneWayTlsClient(
+      BlockingQueue<MqttMessage> inbox, InetSocketAddress targetAddr, X509Certificate trustedRoot)
+      throws Exception {
     SslContext clientSsl = SslContextBuilder.forClient()
-        .trustManager(serverCert)
+        .trustManager(trustedRoot)
         .build();
     Bootstrap b = new Bootstrap()
         .group(testGroup)
@@ -884,7 +1424,7 @@ class MqttJwtProxyIntegrationTest {
           @Override
           protected void initChannel(SocketChannel ch) {
             ch.pipeline().addLast(clientSsl.newHandler(
-                ch.alloc(), proxyAddr.getHostString(), proxyAddr.getPort()));
+                ch.alloc(), targetAddr.getHostString(), targetAddr.getPort()));
             ch.pipeline().addLast(new MqttDecoder(1024 * 1024));
             ch.pipeline().addLast(MqttEncoder.INSTANCE);
             ch.pipeline().addLast(new SimpleChannelInboundHandler<MqttMessage>() {
@@ -902,7 +1442,7 @@ class MqttJwtProxyIntegrationTest {
             });
           }
         });
-    return b.connect(proxyAddr).sync().channel();
+    return b.connect(targetAddr).sync().channel();
   }
 
   private static ByteBuf buildRawMqtt31Connect(String clientId, String username, String password) {
