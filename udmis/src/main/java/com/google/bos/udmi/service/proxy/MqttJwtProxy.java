@@ -18,6 +18,7 @@ import io.netty.handler.timeout.ReadTimeoutHandler;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -56,6 +57,7 @@ public final class MqttJwtProxy implements AutoCloseable {
   private static final long POLL_INTERVAL_MS = 500L;
   private static final int MAX_INITIAL_TLS_LOAD_ATTEMPTS = 5;
   private static final Duration CERT_EXPIRY_WARN_WINDOW = Duration.ofDays(14);
+  private static final Duration CERT_EXPIRY_WARN_INTERVAL = Duration.ofHours(24);
   private static final int SAN_DNS_NAME = 2;
   private static final int SAN_IP_ADDRESS = 7;
   private static final long DEFAULT_TLS_RELOAD_INTERVAL_MS = 2_000L;
@@ -73,7 +75,12 @@ public final class MqttJwtProxy implements AutoCloseable {
   private ScheduledExecutorService tlsReloadExecutor;
   private volatile SslContext serverSslContext;
   private volatile SslContext backendSslContext;
-  private volatile byte[] lastTlsFingerprint;
+  private volatile byte[] lastFrontendTlsFingerprint;
+  private volatile byte[] lastFailedFrontendFingerprint;
+  private volatile Instant serverLeafNotAfter;
+  private volatile Instant lastExpiryWarnAt;
+  private volatile byte[] lastBackendTlsFingerprint;
+  private volatile byte[] lastFailedBackendFingerprint;
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Channel serverChannel;
@@ -122,15 +129,32 @@ public final class MqttJwtProxy implements AutoCloseable {
             managedAuthProvider, config.projectId(), config.cloudRegion(), clock);
       }
 
-      TlsSnapshot initialTls = loadConsistentTlsSnapshot(
-          this::computeTlsFingerprintChecked,
-          this::buildServerSslContext,
-          () -> config.brokerTls() ? buildBackendSslContext() : null,
+      TlsSnapshot<ServerTlsBundle> initialFrontend = loadConsistentTlsSnapshot(
+          this::computeFrontendTlsFingerprintChecked,
+          this::buildServerTlsBundle,
           MAX_INITIAL_TLS_LOAD_ATTEMPTS,
           POLL_INTERVAL_MS);
-      this.serverSslContext = initialTls.serverSslContext();
-      this.backendSslContext = initialTls.backendSslContext();
-      this.lastTlsFingerprint = initialTls.fingerprint();
+      this.serverSslContext = initialFrontend.value().sslContext();
+      this.serverLeafNotAfter = initialFrontend.value().leafNotAfter();
+      this.lastFrontendTlsFingerprint = initialFrontend.fingerprint();
+      this.lastFailedFrontendFingerprint = null;
+      this.lastExpiryWarnAt = null;
+      warnIfServerCertExpiringSoon();
+
+      if (config.brokerTls()) {
+        TlsSnapshot<SslContext> initialBackend = loadConsistentTlsSnapshot(
+            this::computeBackendTlsFingerprintChecked,
+            this::buildBackendSslContext,
+            MAX_INITIAL_TLS_LOAD_ATTEMPTS,
+            POLL_INTERVAL_MS);
+        this.backendSslContext = initialBackend.value();
+        this.lastBackendTlsFingerprint = initialBackend.fingerprint();
+        this.lastFailedBackendFingerprint = null;
+      } else {
+        this.backendSslContext = null;
+        this.lastBackendTlsFingerprint = null;
+        this.lastFailedBackendFingerprint = null;
+      }
 
       if (tlsReloadIntervalMs > 0) {
         tlsReloadExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -297,97 +321,223 @@ public final class MqttJwtProxy implements AutoCloseable {
     T get() throws SSLException;
   }
 
-  record TlsSnapshot(
-      SslContext serverSslContext, SslContext backendSslContext, byte[] fingerprint) {}
+  record ServerTlsBundle(SslContext sslContext, Instant leafNotAfter) {}
 
-  static TlsSnapshot loadConsistentTlsSnapshot(
+  record TlsSnapshot<T>(T value, byte[] fingerprint) {}
+
+  static <T> TlsSnapshot<T> loadConsistentTlsSnapshot(
       TlsSupplier<byte[]> fingerprinter,
-      TlsSupplier<SslContext> serverLoader,
-      TlsSupplier<SslContext> backendLoader,
+      TlsSupplier<T> loader,
       int maxAttempts,
       long retryDelayMs)
       throws SSLException, InterruptedException {
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-      byte[] beforeFingerprint = fingerprinter.get();
-      SslContext nextServerSsl;
-      SslContext nextBackendSsl;
+      byte[] beforeFingerprint;
       try {
-        nextServerSsl = serverLoader.get();
-        nextBackendSsl = backendLoader.get();
+        beforeFingerprint = fingerprinter.get();
       } catch (SSLException e) {
-        byte[] afterFailureFingerprint = fingerprinter.get();
-        if (!Arrays.equals(beforeFingerprint, afterFailureFingerprint)
-            && attempt < maxAttempts) {
+        if (isTransientMissingFile(e) && attempt < maxAttempts) {
           LOG.warn(
-              "TLS credentials changed while loading (attempt {}/{}): {}; retrying",
+              "TLS credential file transiently missing before load (attempt {}/{}): {}; retrying",
               attempt, maxAttempts, e.getMessage());
-          if (retryDelayMs > 0) {
-            Thread.sleep(retryDelayMs);
-          }
+          sleepIfPositive(retryDelayMs);
           continue;
         }
         throw e;
       }
-      byte[] afterFingerprint = fingerprinter.get();
+
+      T loaded;
+      try {
+        loaded = loader.get();
+      } catch (SSLException e) {
+        byte[] afterFailureFingerprint;
+        try {
+          afterFailureFingerprint = fingerprinter.get();
+        } catch (SSLException fpErr) {
+          if (isTransientMissingFile(fpErr) && attempt < maxAttempts) {
+            LOG.warn(
+                "TLS credential file transiently missing during load (attempt {}/{}): {}; retrying",
+                attempt, maxAttempts, fpErr.getMessage());
+            sleepIfPositive(retryDelayMs);
+            continue;
+          }
+          e.addSuppressed(fpErr);
+          throw e;
+        }
+        if ((!Arrays.equals(beforeFingerprint, afterFailureFingerprint)
+            || isTransientMissingFile(e)) && attempt < maxAttempts) {
+          LOG.warn(
+              "TLS credentials changed while loading (attempt {}/{}): {}; retrying",
+              attempt, maxAttempts, e.getMessage());
+          sleepIfPositive(retryDelayMs);
+          continue;
+        }
+        throw e;
+      }
+
+      byte[] afterFingerprint;
+      try {
+        afterFingerprint = fingerprinter.get();
+      } catch (SSLException e) {
+        if (isTransientMissingFile(e) && attempt < maxAttempts) {
+          LOG.warn(
+              "TLS credential file transiently missing after load (attempt {}/{}): {}; retrying",
+              attempt, maxAttempts, e.getMessage());
+          sleepIfPositive(retryDelayMs);
+          continue;
+        }
+        throw e;
+      }
       if (Arrays.equals(beforeFingerprint, afterFingerprint)) {
-        return new TlsSnapshot(nextServerSsl, nextBackendSsl, afterFingerprint);
+        return new TlsSnapshot<>(loaded, afterFingerprint);
       }
       LOG.warn(
           "TLS credentials changed during startup load (attempt {}/{}); retrying",
           attempt, maxAttempts);
-      if (attempt < maxAttempts && retryDelayMs > 0) {
-        Thread.sleep(retryDelayMs);
+      if (attempt < maxAttempts) {
+        sleepIfPositive(retryDelayMs);
       }
     }
     throw new SSLException(
         "TLS credentials changed across " + maxAttempts + " consecutive load attempts");
   }
 
-  private byte[] computeTlsFingerprintChecked() throws SSLException {
-    try {
-      return computeTlsFingerprint();
-    } catch (IOException e) {
-      throw new SSLException("Failed to fingerprint TLS credentials: " + e.getMessage(), e);
+  private static boolean isTransientMissingFile(Throwable error) {
+    for (Throwable t = error; t != null; t = t.getCause()) {
+      if (t instanceof NoSuchFileException) {
+        return true;
+      }
     }
+    return false;
+  }
+
+  private static void sleepIfPositive(long delayMs) throws InterruptedException {
+    if (delayMs > 0) {
+      Thread.sleep(delayMs);
+    }
+  }
+
+  private byte[] computeFrontendTlsFingerprintChecked() throws SSLException {
+    try {
+      return computeTlsFingerprint(frontendTlsFiles());
+    } catch (IOException e) {
+      throw new SSLException(
+          "Failed to fingerprint frontend TLS credentials: " + e.getMessage(), e);
+    }
+  }
+
+  private byte[] computeBackendTlsFingerprintChecked() throws SSLException {
+    try {
+      return computeTlsFingerprint(backendTlsFiles());
+    } catch (IOException e) {
+      throw new SSLException(
+          "Failed to fingerprint backend TLS credentials: " + e.getMessage(), e);
+    }
+  }
+
+  private List<Path> frontendTlsFiles() {
+    return List.of(config.tlsCertPath(), config.tlsKeyPath());
+  }
+
+  private List<Path> backendTlsFiles() {
+    return List.of(config.brokerCaPath(), config.brokerCertPath(), config.brokerKeyPath());
   }
 
   private void reloadSslContextsIfChanged() {
+    reloadFrontendSslContextIfChanged();
+    if (config.brokerTls()) {
+      reloadBackendSslContextIfChanged();
+    }
+    warnIfServerCertExpiringSoon();
+  }
+
+  private void reloadFrontendSslContextIfChanged() {
+    byte[] beforeFingerprint = null;
     try {
-      byte[] beforeFingerprint = computeTlsFingerprint();
-      if (Arrays.equals(beforeFingerprint, lastTlsFingerprint)) {
+      beforeFingerprint = computeTlsFingerprint(frontendTlsFiles());
+      if (Arrays.equals(beforeFingerprint, lastFrontendTlsFingerprint)) {
         return;
       }
-      SslContext nextServerSsl = buildServerSslContext();
-      SslContext nextBackendSsl = config.brokerTls() ? buildBackendSslContext() : null;
-      byte[] afterFingerprint = computeTlsFingerprint();
+      ServerTlsBundle nextBundle = buildServerTlsBundle();
+      byte[] afterFingerprint = computeTlsFingerprint(frontendTlsFiles());
       if (!Arrays.equals(beforeFingerprint, afterFingerprint)) {
-        LOG.debug("TLS files changed while reloading; deferring reload to next poll");
+        LOG.debug("Frontend TLS files changed while reloading; deferring reload to next poll");
         return;
       }
-      this.serverSslContext = nextServerSsl;
-      this.backendSslContext = nextBackendSsl;
-      this.lastTlsFingerprint = afterFingerprint;
-      LOG.info("Reloaded TLS credentials from disk");
+      this.serverSslContext = nextBundle.sslContext();
+      this.serverLeafNotAfter = nextBundle.leafNotAfter();
+      this.lastFrontendTlsFingerprint = afterFingerprint;
+      this.lastFailedFrontendFingerprint = null;
+      this.lastExpiryWarnAt = null;
+      LOG.info("Reloaded frontend TLS credentials from disk");
     } catch (Exception e) {
-      LOG.warn("Failed to reload TLS credentials (retaining previous SSL context): {}",
-          e.getMessage());
+      if (beforeFingerprint == null
+          || !Arrays.equals(beforeFingerprint, lastFailedFrontendFingerprint)) {
+        LOG.warn("Failed to reload frontend TLS credentials (retaining previous SSL context): {}",
+            e.getMessage());
+        this.lastFailedFrontendFingerprint = beforeFingerprint;
+      }
     }
   }
 
-  private byte[] computeTlsFingerprint() throws IOException {
+  private void reloadBackendSslContextIfChanged() {
+    byte[] beforeFingerprint = null;
+    try {
+      beforeFingerprint = computeTlsFingerprint(backendTlsFiles());
+      if (Arrays.equals(beforeFingerprint, lastBackendTlsFingerprint)) {
+        return;
+      }
+      SslContext nextBackendSsl = buildBackendSslContext();
+      byte[] afterFingerprint = computeTlsFingerprint(backendTlsFiles());
+      if (!Arrays.equals(beforeFingerprint, afterFingerprint)) {
+        LOG.debug("Backend TLS files changed while reloading; deferring reload to next poll");
+        return;
+      }
+      this.backendSslContext = nextBackendSsl;
+      this.lastBackendTlsFingerprint = afterFingerprint;
+      this.lastFailedBackendFingerprint = null;
+      LOG.info("Reloaded backend mTLS credentials from disk");
+    } catch (Exception e) {
+      if (beforeFingerprint == null
+          || !Arrays.equals(beforeFingerprint, lastFailedBackendFingerprint)) {
+        LOG.warn("Failed to reload backend mTLS credentials (retaining previous SSL context): {}",
+            e.getMessage());
+        this.lastFailedBackendFingerprint = beforeFingerprint;
+      }
+    }
+  }
+
+  private void warnIfServerCertExpiringSoon() {
+    Instant notAfter = this.serverLeafNotAfter;
+    if (notAfter == null) {
+      return;
+    }
+    Instant now = clock.instant();
+    Duration remaining = Duration.between(now, notAfter);
+    if (remaining.compareTo(CERT_EXPIRY_WARN_WINDOW) >= 0) {
+      return;
+    }
+    Instant lastWarn = this.lastExpiryWarnAt;
+    if (lastWarn != null
+        && Duration.between(lastWarn, now).compareTo(CERT_EXPIRY_WARN_INTERVAL) < 0) {
+      return;
+    }
+    if (!notAfter.isAfter(now)) {
+      LOG.warn("Active frontend TLS leaf certificate {} expired at {}",
+          config.tlsCertPath(), notAfter);
+    } else {
+      LOG.warn("TLS leaf certificate {} expires soon (in {}d, notAfter={})",
+          config.tlsCertPath(), remaining.toDays(), notAfter);
+    }
+    this.lastExpiryWarnAt = now;
+  }
+
+  private static byte[] computeTlsFingerprint(List<Path> tlsFiles) throws IOException {
     MessageDigest digest;
     try {
       digest = MessageDigest.getInstance("SHA-256");
     } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException("SHA-256 unavailable", e);
-    }
-    List<Path> tlsFiles = new ArrayList<>();
-    tlsFiles.add(config.tlsCertPath());
-    tlsFiles.add(config.tlsKeyPath());
-    if (config.brokerTls()) {
-      tlsFiles.add(config.brokerCaPath());
-      tlsFiles.add(config.brokerCertPath());
-      tlsFiles.add(config.brokerKeyPath());
     }
     for (Path path : tlsFiles) {
       digest.update(Files.readAllBytes(path));
@@ -396,7 +546,7 @@ public final class MqttJwtProxy implements AutoCloseable {
     return digest.digest();
   }
 
-  private SslContext buildServerSslContext() throws SSLException {
+  private ServerTlsBundle buildServerTlsBundle() throws SSLException {
     try {
       X509Certificate[] certChain = CertManager.loadCertificateChain(config.tlsCertPath().toFile());
       PrivateKey serverKey = CertManager.loadPrivateKey(config.tlsKeyPath().toFile());
@@ -415,19 +565,15 @@ public final class MqttJwtProxy implements AutoCloseable {
         throw new SSLException(
             "TLS leaf certificate " + config.tlsCertPath() + " expired at " + notAfter);
       }
-      Duration remaining = Duration.between(now, notAfter);
-      if (remaining.compareTo(CERT_EXPIRY_WARN_WINDOW) < 0) {
-        LOG.warn("TLS leaf certificate {} expires soon (in {}d, notAfter={})",
-            config.tlsCertPath(), remaining.toDays(), notAfter);
-      }
       LOG.info(
           "Loaded frontend TLS certificate chain ({} cert(s), subject={}, notAfter={}, SANs={})",
           certChain.length, leaf.getSubjectX500Principal().getName(), notAfter, formatSans(leaf));
 
-      return SslContextBuilder.forServer(serverKey, certChain)
+      SslContext sslContext = SslContextBuilder.forServer(serverKey, certChain)
           .protocols(TLS_PROTOCOLS)
           .clientAuth(ClientAuth.NONE)
           .build();
+      return new ServerTlsBundle(sslContext, notAfter);
     } catch (SSLException e) {
       throw e;
     } catch (Exception e) {

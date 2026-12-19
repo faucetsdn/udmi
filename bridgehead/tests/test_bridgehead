@@ -86,6 +86,7 @@ cleanup() {
     echo "Stopping docker-compose services and cleaning runtime state..."
     "$UDMI_ROOT/bin/stop_bridgehead" --clean || docker compose down -v
     rm -rf "$SITE_MODEL_PATH" 2>/dev/null || true
+    rm -rf "${BYO_TEST_DIR:-}" 2>/dev/null || true
     rm -f "${PINNED_CA:-}" 2>/dev/null || true
     
     # Restore .env if backup exists, otherwise remove test-generated .env
@@ -145,10 +146,132 @@ docker rmi -f bridgehead-test-stale-udmis:local >/dev/null 2>&1 || true
 echo "$STALE_IMG_OUT" | grep "is incompatible with this Bridgehead checkout" >/dev/null || fail "missing incompatible UDMIS image preflight error: $STALE_IMG_OUT"
 [ ! -d "$BRIDGEHEAD_DIR/var" ] || fail "start_bridgehead created bridgehead/var on incompatible UDMIS_BASE_IMAGE"
 
-# Verify incomplete BYO TLS configuration fails fast before creating bridgehead/var
-BYO_PARTIAL_OUT=$(PROXY_HOSTNAME="lab.example.com" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1) && fail "partial BYO TLS config should fail fast" || true
-echo "$BYO_PARTIAL_OUT" | grep "Incomplete BYO TLS configuration" >/dev/null || fail "missing incomplete BYO TLS error: $BYO_PARTIAL_OUT"
-[ ! -d "$BRIDGEHEAD_DIR/var" ] || fail "start_bridgehead created bridgehead/var on invalid BYO TLS config"
+# Verify BYO TLS preflight guards fail fast before creating bridgehead/var
+(
+    byo_tmp=$(mktemp -d)
+    trap 'rm -rf "$byo_tmp"' EXIT
+
+    assert_byo_preflight_fails() {
+        local expected_msg="$1"
+        shift
+        local out
+        if out=$(env "$@" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1); then
+            fail "start_bridgehead should fail fast (expected: $expected_msg)"
+        fi
+        grep -F "$expected_msg" <<< "$out" >/dev/null \
+            || fail "missing expected BYO preflight error '$expected_msg': $out"
+        [ ! -d "$BRIDGEHEAD_DIR/var" ] \
+            || fail "start_bridgehead created bridgehead/var on invalid BYO TLS config ($expected_msg)"
+    }
+
+    # 1. Incomplete configuration
+    assert_byo_preflight_fails "Incomplete BYO TLS configuration" \
+        PROXY_HOSTNAME="lab.example.test"
+
+    # 2. Invalid PROXY_HOSTNAME (wildcard and regex metacharacters)
+    assert_byo_preflight_fails "Invalid PROXY_HOSTNAME" \
+        PROXY_HOSTNAME="*.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="cert.pem" PROXY_TLS_KEY_FILE="key.pem"
+    assert_byo_preflight_fails "Invalid PROXY_HOSTNAME" \
+        PROXY_HOSTNAME="lab|evil.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="cert.pem" PROXY_TLS_KEY_FILE="key.pem"
+
+    # 3. Literal '..' traversal
+    assert_byo_preflight_fails "without '..' traversal" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="../escape.pem" PROXY_TLS_KEY_FILE="key.pem"
+
+    # Prepare synthetic certs/keys for symlink, expiry, key-match, and SAN checks
+    mkdir -p "$byo_tmp/archive/lab" "$byo_tmp/live/lab" "$byo_tmp/ca_db"
+    openssl genrsa -out "$byo_tmp/ca.key" 2048 2>/dev/null
+    openssl req -x509 -new -nodes -key "$byo_tmp/ca.key" -sha256 -days 365 \
+        -subj "/CN=Test BYO CA" -addext "basicConstraints=critical,CA:TRUE" \
+        -out "$byo_tmp/ca.crt" 2>/dev/null
+    openssl genrsa -out "$byo_tmp/archive/lab/privkey1.pem" 2048 2>/dev/null
+    openssl genrsa -out "$byo_tmp/wrong.key" 2048 2>/dev/null
+    openssl genrsa -aes256 -passout pass:secret -out "$byo_tmp/encrypted.key" 2048 2>/dev/null
+    cat <<'EOF' > "$byo_tmp/leaf_ext.cnf"
+basicConstraints=critical,CA:FALSE
+subjectAltName=DNS:lab.example.test
+EOF
+    openssl req -new -key "$byo_tmp/archive/lab/privkey1.pem" -subj "/CN=lab.example.test" \
+        -out "$byo_tmp/leaf.csr" 2>/dev/null
+    openssl x509 -req -in "$byo_tmp/leaf.csr" -CA "$byo_tmp/ca.crt" -CAkey "$byo_tmp/ca.key" \
+        -CAcreateserial -sha256 -days 30 -extfile "$byo_tmp/leaf_ext.cnf" \
+        -out "$byo_tmp/archive/lab/fullchain1.pem" 2>/dev/null
+    ln -s "../../archive/lab/fullchain1.pem" "$byo_tmp/live/lab/fullchain.pem"
+    ln -s "../../archive/lab/privkey1.pem" "$byo_tmp/live/lab/privkey.pem"
+    ln -s "$byo_tmp/archive/lab/fullchain1.pem" "$byo_tmp/abs_cert.pem"
+
+    # Create an expired certificate
+    touch "$byo_tmp/ca_db/index.txt"
+    echo "1000" > "$byo_tmp/ca_db/serial"
+    cat <<EOF > "$byo_tmp/ca_exp.cnf"
+[ ca ]
+default_ca = CA_default
+[ CA_default ]
+dir = $byo_tmp/ca_db
+database = \$dir/index.txt
+serial = \$dir/serial
+new_certs_dir = \$dir
+certificate = $byo_tmp/ca.crt
+private_key = $byo_tmp/ca.key
+default_md = sha256
+policy = policy_any
+copy_extensions = copy
+[ policy_any ]
+commonName = supplied
+EOF
+    openssl ca -batch -config "$byo_tmp/ca_exp.cnf" -startdate 20200101000000Z \
+        -enddate 20200201000000Z -extfile "$byo_tmp/leaf_ext.cnf" \
+        -in "$byo_tmp/leaf.csr" -out "$byo_tmp/expired.pem" 2>/dev/null
+
+    # 4. Symlink escaping PROXY_TLS_DIR (pointing PROXY_TLS_DIR straight at live/lab)
+    assert_byo_preflight_fails "outside PROXY_TLS_DIR" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp/live/lab" \
+        PROXY_TLS_CERT_FILE="fullchain.pem" PROXY_TLS_KEY_FILE="privkey.pem"
+
+    # 5. Absolute symlink target (breaks when mounted at /etc/proxy/certs)
+    assert_byo_preflight_fails "uses absolute target" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="abs_cert.pem" PROXY_TLS_KEY_FILE="archive/lab/privkey1.pem"
+
+    # 6. Expired certificate
+    assert_byo_preflight_fails "is expired" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="expired.pem" PROXY_TLS_KEY_FILE="archive/lab/privkey1.pem"
+
+    # 7. Private key mismatch
+    assert_byo_preflight_fails "does not match leaf certificate" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="live/lab/fullchain.pem" PROXY_TLS_KEY_FILE="wrong.key"
+
+    # 8. Passphrase-encrypted private key
+    assert_byo_preflight_fails "invalid or passphrase-encrypted" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="live/lab/fullchain.pem" PROXY_TLS_KEY_FILE="encrypted.key"
+
+    # 9. SAN mismatch
+    assert_byo_preflight_fails "does not match DNS:wrong-host.example.test" \
+        PROXY_HOSTNAME="wrong-host.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="live/lab/fullchain.pem" PROXY_TLS_KEY_FILE="live/lab/privkey.pem"
+
+    # 10. Stale cached UDMIS image in BYO mode fails fast with BYO full-chain message
+    docker import /dev/null bridgehead-test-stale-byo-udmis:local >/dev/null
+    stale_byo_rc=0
+    if stale_byo_out=$(UDMIS_BASE_IMAGE="bridgehead-test-stale-byo-udmis:local" \
+        PROXY_HOSTNAME="lab.example.test" PROXY_TLS_DIR="$byo_tmp" \
+        PROXY_TLS_CERT_FILE="live/lab/fullchain.pem" PROXY_TLS_KEY_FILE="live/lab/privkey.pem" \
+        "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1); then
+        stale_byo_rc=1
+    fi
+    docker rmi -f bridgehead-test-stale-byo-udmis:local >/dev/null 2>&1 || true
+    [ $stale_byo_rc -eq 0 ] || fail "start_bridgehead should reject stale UDMIS image in BYO mode"
+    grep -F "BYO TLS full-chain proxy support" <<< "$stale_byo_out" >/dev/null \
+        || fail "missing BYO full-chain image preflight error: $stale_byo_out"
+    [ ! -d "$BRIDGEHEAD_DIR/var" ] \
+        || fail "start_bridgehead created bridgehead/var on stale BYO UDMIS image"
+)
 
 # Verify bin/mosquctl_device refuses to overwrite existing public key / cert files when *_private.pkcs8 is absent
 assert_mosquctl_refuses_overwrite() {
@@ -507,6 +630,61 @@ UDMI_NO_BUILD=1 "$UDMI_ROOT/bin/start_bridgehead" --local "$SITE_MODEL_PATH"
 openssl s_client -connect 127.0.0.2:8883 -CAfile "$PINNED_CA" -verify_ip 127.0.0.2 -verify_return_error </dev/null >/dev/null 2>&1 \
     || fail "TLS verification against proxy:8883 failed after cold reset using Run-1 pinned ca.crt"
 rm -f "$PINNED_CA"
+
+# 10d. Happy-path BYO public TLS full-chain startup + public-CA setup_device endpoint output
+echo "Step 10d: Verifying BYO public TLS full-chain startup and setup_device endpoint..."
+BYO_TEST_DIR=$(mktemp -d /tmp/udmi_byo_e2e.XXXXXX)
+BYO_DOMAIN="bridgehead-e2e.example.test"
+mkdir -p "$BYO_TEST_DIR/archive/$BYO_DOMAIN" "$BYO_TEST_DIR/live/$BYO_DOMAIN"
+openssl genrsa -out "$BYO_TEST_DIR/root.key" 2048 2>/dev/null
+openssl req -x509 -new -nodes -key "$BYO_TEST_DIR/root.key" -sha256 -days 365 \
+    -subj "/CN=BYO E2E Root CA" -addext "basicConstraints=critical,CA:TRUE" \
+    -out "$BYO_TEST_DIR/root.crt" 2>/dev/null
+openssl genrsa -out "$BYO_TEST_DIR/inter.key" 2048 2>/dev/null
+openssl req -new -key "$BYO_TEST_DIR/inter.key" -subj "/CN=BYO E2E Inter CA" \
+    -out "$BYO_TEST_DIR/inter.csr" 2>/dev/null
+cat <<'EOF' > "$BYO_TEST_DIR/ca_ext.cnf"
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+EOF
+openssl x509 -req -in "$BYO_TEST_DIR/inter.csr" -CA "$BYO_TEST_DIR/root.crt" -CAkey "$BYO_TEST_DIR/root.key" \
+    -CAcreateserial -sha256 -days 180 -extfile "$BYO_TEST_DIR/ca_ext.cnf" \
+    -out "$BYO_TEST_DIR/inter.crt" 2>/dev/null
+openssl genrsa -out "$BYO_TEST_DIR/archive/$BYO_DOMAIN/privkey1.pem" 2048 2>/dev/null
+openssl req -new -key "$BYO_TEST_DIR/archive/$BYO_DOMAIN/privkey1.pem" -subj "/CN=$BYO_DOMAIN" \
+    -out "$BYO_TEST_DIR/leaf.csr" 2>/dev/null
+cat <<EOF > "$BYO_TEST_DIR/leaf_ext.cnf"
+basicConstraints=critical,CA:FALSE
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:$BYO_DOMAIN
+EOF
+openssl x509 -req -in "$BYO_TEST_DIR/leaf.csr" -CA "$BYO_TEST_DIR/inter.crt" -CAkey "$BYO_TEST_DIR/inter.key" \
+    -CAcreateserial -sha256 -days 90 -extfile "$BYO_TEST_DIR/leaf_ext.cnf" \
+    -out "$BYO_TEST_DIR/leaf.crt" 2>/dev/null
+cat "$BYO_TEST_DIR/leaf.crt" "$BYO_TEST_DIR/inter.crt" > "$BYO_TEST_DIR/archive/$BYO_DOMAIN/fullchain1.pem"
+ln -s "../../archive/$BYO_DOMAIN/fullchain1.pem" "$BYO_TEST_DIR/live/$BYO_DOMAIN/fullchain.pem"
+ln -s "../../archive/$BYO_DOMAIN/privkey1.pem" "$BYO_TEST_DIR/live/$BYO_DOMAIN/privkey.pem"
+
+UDMI_NO_BUILD=1 PROXY_HOSTNAME="$BYO_DOMAIN" PROXY_TLS_DIR="$BYO_TEST_DIR" \
+    PROXY_TLS_CERT_FILE="live/$BYO_DOMAIN/fullchain.pem" \
+    PROXY_TLS_KEY_FILE="live/$BYO_DOMAIN/privkey.pem" \
+    "$UDMI_ROOT/bin/start_bridgehead" --local "$SITE_MODEL_PATH"
+
+openssl s_client -connect 127.0.0.1:8883 -servername "$BYO_DOMAIN" \
+    -CAfile "$BYO_TEST_DIR/root.crt" -verify_hostname "$BYO_DOMAIN" -verify_return_error \
+    </dev/null >/dev/null 2>&1 \
+    || fail "BYO public TLS handshake failed against proxy:8883 using root-only truststore"
+
+"$UDMI_ROOT/bridgehead/bin/setup_device" GAT-123
+BYO_ENDPOINT="$SITE_MODEL_PATH/out/devices/GAT-123/endpoint.json"
+[ "$(jq -r '.hostname' "$BYO_ENDPOINT")" = "$BYO_DOMAIN" ] \
+    || fail "BYO endpoint.json hostname mismatch: $(cat "$BYO_ENDPOINT")"
+[ "$(jq -r '.port' "$BYO_ENDPOINT")" = "8883" ] \
+    || fail "BYO endpoint.json port mismatch: $(cat "$BYO_ENDPOINT")"
+[ "$(jq -r 'has("transport")' "$BYO_ENDPOINT")" = "false" ] \
+    || fail "BYO endpoint.json should omit transport for public CA truststore: $(cat "$BYO_ENDPOINT")"
+rm -rf "$BYO_TEST_DIR"
+BYO_TEST_DIR=""
 
 if [ $failed -eq 0 ]; then
     echo "----- Test PASSED -----"

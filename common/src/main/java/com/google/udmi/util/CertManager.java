@@ -34,9 +34,11 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import org.bouncycastle.asn1.ASN1Encodable;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.asn1.x9.X9ECParameters;
 import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
@@ -269,25 +271,42 @@ public class CertManager {
   private static PrivateKey loadPrivateKey(Reader keyReader, char[] password, String sourceLabel)
       throws Exception {
     try (PEMParser pemParser = new PEMParser(keyReader)) {
+      ASN1Encodable ecParams = null;
       Object pemObject;
       while ((pemObject = pemParser.readObject()) != null) {
-        if (pemObject instanceof ASN1ObjectIdentifier || pemObject instanceof X9ECParameters) {
+        if (pemObject instanceof ASN1ObjectIdentifier oid) {
+          ecParams = oid;
           continue;
         }
+        if (pemObject instanceof X9ECParameters params) {
+          ecParams = params;
+          continue;
+        }
+        PrivateKeyInfo keyInfo;
         if (pemObject instanceof PEMEncryptedKeyPair keyPair) {
           if (password == null) {
             throw new IllegalArgumentException(
                 "Encrypted private key requires password: " + sourceLabel);
           }
           PEMDecryptorProvider decProv = new JcePEMDecryptorProviderBuilder().build(password);
-          return converter.getPrivateKey(keyPair.decryptKeyPair(decProv).getPrivateKeyInfo());
+          keyInfo = keyPair.decryptKeyPair(decProv).getPrivateKeyInfo();
         } else if (pemObject instanceof PEMKeyPair keyPair) {
-          return converter.getPrivateKey(keyPair.getPrivateKeyInfo());
-        } else if (pemObject instanceof PrivateKeyInfo keyPair) {
-          return converter.getPrivateKey(keyPair);
+          keyInfo = keyPair.getPrivateKeyInfo();
+        } else if (pemObject instanceof PrivateKeyInfo info) {
+          keyInfo = info;
+        } else {
+          throw new RuntimeException(format("Unknown pem file type %s from %s",
+              pemObject.getClass().getSimpleName(), sourceLabel));
         }
-        throw new RuntimeException(format("Unknown pem file type %s from %s",
-            pemObject.getClass().getSimpleName(), sourceLabel));
+        if (ecParams != null
+            && X9ObjectIdentifiers.id_ecPublicKey.equals(
+                keyInfo.getPrivateKeyAlgorithm().getAlgorithm())
+            && keyInfo.getPrivateKeyAlgorithm().getParameters() == null) {
+          keyInfo = new PrivateKeyInfo(
+              new AlgorithmIdentifier(X9ObjectIdentifiers.id_ecPublicKey, ecParams),
+              keyInfo.parsePrivateKey());
+        }
+        return converter.getPrivateKey(keyInfo);
       }
       throw new IllegalArgumentException("No PEM key block found in " + sourceLabel);
     }

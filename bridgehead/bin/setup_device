@@ -76,13 +76,22 @@ PROXY_TLS_MOUNT=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc
 ACTIVE_PROXY_HOSTNAME=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' proxy 2>/dev/null \
     | sed -n 's/^PROXY_HOSTNAME=//p' | head -n 1 || true)
 
+HAS_CUSTOM_TLS_CERT=false
+if [[ -n "$PROXY_TLS_MOUNT" && "$PROXY_TLS_MOUNT" != */var/mosquitto/certs ]]; then
+    HAS_CUSTOM_TLS_CERT=true
+elif [[ -n "$PROXY_TLS_CERT_ARG" \
+    && "$PROXY_TLS_CERT_ARG" != "/etc/proxy/certs/rsa_private.crt" \
+    && ! ( -z "$PROXY_TLS_MOUNT" && "$PROXY_TLS_CERT_ARG" == "/etc/mosquitto/certs/rsa_private.crt" ) ]]; then
+    HAS_CUSTOM_TLS_CERT=true
+fi
+
 BYO_TLS_MODE=false
-if [[ -n "$ACTIVE_PROXY_HOSTNAME" ]] \
-    || [[ -n "$PROXY_TLS_CERT_ARG" && "$PROXY_TLS_CERT_ARG" != "/etc/proxy/certs/rsa_private.crt" ]] \
-    || [[ -n "$PROXY_TLS_MOUNT" && "$PROXY_TLS_MOUNT" != */var/mosquitto/certs ]]; then
+if [[ "$HAS_CUSTOM_TLS_CERT" == "true" ]]; then
     BYO_TLS_MODE=true
     [[ -n "$ACTIVE_PROXY_HOSTNAME" ]] || fail "Active proxy container uses a custom TLS certificate but PROXY_HOSTNAME is unset. Restart Bridgehead with PROXY_HOSTNAME configured."
     BROKER_HOST="$ACTIVE_PROXY_HOSTNAME"
+elif [[ -n "$ACTIVE_PROXY_HOSTNAME" ]]; then
+    fail "Active proxy container has PROXY_HOSTNAME='$ACTIVE_PROXY_HOSTNAME' set without a custom BYO TLS certificate mount. Restart Bridgehead with all four PROXY_* BYO variables or clear PROXY_HOSTNAME."
 else
     CA_FILE="$SITE_MODEL_PATH/reflector/ca.crt"
     [[ -f "$CA_FILE" ]] || fail "Broker CA certificate '$CA_FILE' not found."
