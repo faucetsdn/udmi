@@ -884,10 +884,24 @@ class LocalDevice implements SiteDevice {
     return Integer.toString(hash < 0 ? -hash : hash);
   }
 
+  void writeErrorsOnAbort() {
+    writeErrors(true);
+  }
+
   public void writeErrors() {
-    List<Entry<String, ErrorTree>> errors = getErrorEntries();
-    List<Entry<String, ErrorTree>> warnings = getWarningEntries();
+    writeErrors(false);
+  }
+
+  private void writeErrors(boolean abortOnly) {
     File errorsFile = new File(outDir, DEVICE_ERRORS_MAP);
+    if (abortOnly && errorsFile.exists()) {
+      return;
+    }
+    List<Entry<String, ErrorTree>> errors = getErrorEntries();
+    if (abortOnly && errors.isEmpty()) {
+      return;
+    }
+    List<Entry<String, ErrorTree>> warnings = getWarningEntries();
     if (!errors.isEmpty() || !warnings.isEmpty()) {
       try {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -968,7 +982,8 @@ class LocalDevice implements SiteDevice {
     }
     if (node.child != null && !hasChildren && node.child.child == null
         && (node.child.children == null || node.child.children.isEmpty())
-        && node.message != null && node.child.message != null
+        && node.message != null && !node.message.isBlank()
+        && node.child.message != null
         && node.message.contains(node.child.message)) {
       leaves.add(node.message);
       return;
@@ -1313,7 +1328,8 @@ class LocalDevice implements SiteDevice {
   }
 
   /**
-   * Per-device outcome reported in the registration summary.
+   * Per-device outcome reported in the registration summary. {@code error_count} and
+   * {@code warning_count} count distinct exception categories rather than individual findings.
    */
   @SuppressWarnings("MemberName")
   public static class DeviceOutcome {

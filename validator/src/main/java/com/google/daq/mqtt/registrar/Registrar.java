@@ -409,6 +409,8 @@ public class Registrar {
     workingDevices = null;
     extraDevices = null;
     cloudModels = null;
+    lastErrorSummary = null;
+    summarizers.forEach(summarizer -> summarizer.outFile.delete());
     boolean errorsWritten = false;
     try {
       if (projectId != null) {
@@ -434,12 +436,7 @@ public class Registrar {
       throw new RuntimeException("main exception", ex);
     } finally {
       if (!errorsWritten && workingDevices != null) {
-        try {
-          writeErrors();
-        } catch (Exception secondary) {
-          System.err.printf("Error writing summary during failure cleanup: %s%n",
-              friendlyStackTrace(secondary));
-        }
+        writeDeviceErrorMapsOnAbort();
       }
       shutdown();
     }
@@ -546,11 +543,29 @@ public class Registrar {
     return lastErrorSummary;
   }
 
+  private void writeDeviceErrorMaps() {
+    ifNotTrueThen(doNotUpdate, () -> workingDevices.values().forEach(LocalDevice::writeErrors));
+  }
+
+  private void writeDeviceErrorMapsOnAbort() {
+    if (doNotUpdate) {
+      return;
+    }
+    for (LocalDevice device : workingDevices.values()) {
+      try {
+        device.writeErrorsOnAbort();
+      } catch (Exception secondary) {
+        System.err.printf("Error writing device errors for %s during failure cleanup: %s%n",
+            device.getDeviceId(), friendlyStackTrace(secondary));
+      }
+    }
+  }
+
   private void writeErrors() throws RuntimeException {
     if (workingDevices == null) {
       return;
     }
-    ifNotTrueThen(doNotUpdate, () -> workingDevices.values().forEach(LocalDevice::writeErrors));
+    writeDeviceErrorMaps();
 
     Map<String, String> statusMap = new TreeMap<>();
     Map<String, Map<String, String>> errorsByCategory = new TreeMap<>();
@@ -1002,11 +1017,25 @@ public class Registrar {
       deleteDevice(allDevices, id);
     } catch (Exception e) {
       System.err.println("Exception caught during execution: " + friendlyStackTrace(e));
-      ifNotNullThen(workingDevices.get(id), d -> {
-        d.captureError(ExceptionCategory.registering, e);
-        d.setAction(DeviceAction.FAILED);
-        d.setOutcomeDetail(safeSummarize(e));
-      });
+      LocalDevice localDevice = workingDevices.get(id);
+      if (localDevice != null) {
+        localDevice.captureError(ExceptionCategory.registering, e);
+        localDevice.setAction(DeviceAction.FAILED);
+        localDevice.setOutcomeDetail(safeSummarize(e));
+      } else if (cloudModels != null) {
+        ifNotNullThen(cloudModels.get(id), cloudModel -> {
+          cloudModel.operation = ModelOperation.ERROR;
+          cloudModel.detail = friendlyStackTrace(e);
+          if (!doNotUpdate && !dryRun) {
+            try {
+              writeExtraCloudModel(id, cloudModel);
+            } catch (Exception secondary) {
+              System.err.printf("Error writing extra device model for %s: %s%n",
+                  id, friendlyStackTrace(secondary));
+            }
+          }
+        });
+      }
     }
   }
 
@@ -1135,6 +1164,8 @@ public class Registrar {
       localDevice.setAction(DeviceAction.FAILED);
       localDevice.setOutcomeDetail(safeSummarize(e));
       if (cloudModels != null && updateCloudIoT && localDevice.getConfigPushed() == null) {
+        // Assumes CloudIotManager.registerDevice still runs writeDeviceConfig on create/update
+        // failure and only throws its aggregated ExceptionMap afterward.
         boolean configFailed = !(e instanceof ExceptionMap em)
             || em.hasCategory(ExceptionCategory.configuring);
         localDevice.setConfigPushed(!dryRun && !configFailed
@@ -1329,19 +1360,24 @@ public class Registrar {
   }
 
   private void writeExtraDevice(String extraName, CloudModel augmentedModel) {
-    String devPath = format(SiteModel.EXTRA_DEVICES_FORMAT, extraName);
-    File extraDir = new File(siteDir, devPath);
+    File extraDir = new File(siteDir, format(SiteModel.EXTRA_DEVICES_FORMAT, extraName));
     try {
-      extraDir.mkdirs();
-      File modelFile = new File(extraDir, SiteModel.CLOUD_MODEL_FILE);
-      ifNotTrueThen(augmentedModel.equals(loadFile(CloudModel.class, modelFile)), () -> {
-        System.err.println("Writing extra device model to " + devPath);
-        writeFile(augmentedModel, modelFile);
-      });
+      writeExtraCloudModel(extraName, augmentedModel);
       updateExtraMetadata(extraName, extraDir);
     } catch (Exception e) {
       throw new RuntimeException("Writing extra device data " + extraDir.getAbsolutePath(), e);
     }
+  }
+
+  private void writeExtraCloudModel(String extraName, CloudModel augmentedModel) {
+    String devPath = format(SiteModel.EXTRA_DEVICES_FORMAT, extraName);
+    File extraDir = new File(siteDir, devPath);
+    extraDir.mkdirs();
+    File modelFile = new File(extraDir, SiteModel.CLOUD_MODEL_FILE);
+    ifNotTrueThen(augmentedModel.equals(loadFile(CloudModel.class, modelFile)), () -> {
+      System.err.println("Writing extra device model to " + devPath);
+      writeFile(augmentedModel, modelFile);
+    });
   }
 
   private void updateExtraMetadata(String extraName, File extraDir) {

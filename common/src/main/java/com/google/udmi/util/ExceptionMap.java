@@ -66,13 +66,14 @@ public class ExceptionMap extends RuntimeException {
     } else if (e instanceof ValidationException validationException) {
       for (ValidationException sub : validationException.getCausingExceptions()) {
         String trimmed = multiTrim(sub.getMessage());
-        String baseKey = trimmed.isBlank() ? sub.toString() : trimmed;
+        String baseKey = trimmed.isBlank() ? formatExceptionFallback(sub) : trimmed;
         putUniqueChild(errorTree.children, baseKey, format(sub, newPrefix, indent));
       }
     } else if (e instanceof ExceptionList exceptionList) {
       for (Exception sub : exceptionList.exceptions()) {
         String message = sub.getMessage();
-        String baseKey = (message == null || message.isBlank()) ? sub.toString() : message;
+        String baseKey = (message == null || message.isBlank())
+            ? formatExceptionFallback(sub) : message;
         putUniqueChild(errorTree.children, baseKey, format(sub, newPrefix, indent));
       }
     } else if (e.getCause() != null) {
@@ -81,10 +82,18 @@ public class ExceptionMap extends RuntimeException {
     if (errorTree.children.isEmpty()) {
       errorTree.children = null;
     }
-    if (errorTree.child == null && errorTree.children == null && errorTree.message == null) {
-      errorTree.message = e.toString();
+    if (errorTree.child == null && errorTree.children == null
+        && (errorTree.message == null || errorTree.message.isBlank())) {
+      errorTree.message = formatExceptionFallback(e);
     }
     return errorTree;
+  }
+
+  private static String formatExceptionFallback(Throwable e) {
+    String localized = multiTrim(e.getLocalizedMessage());
+    return localized.isBlank()
+        ? e.getClass().getName()
+        : e.getClass().getName() + ": " + localized;
   }
 
   private static void putUniqueChild(Map<String, ErrorTree> children, String baseKey,

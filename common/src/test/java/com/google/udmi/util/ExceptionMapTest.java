@@ -53,7 +53,12 @@ public class ExceptionMapTest {
     map.put(ExceptionCategory.files, secondFiles);
 
     ErrorTree root = ExceptionMap.format(map);
-    assertEquals(2, root.children.get("schema").children.size());
+    ErrorTree schema = root.children.get("schema");
+    assertEquals(2, schema.children.size());
+    String schemaRendered = schema.asString();
+    assertEquals("Expected two plain class-name lines:\n" + schemaRendered, 2,
+        schemaRendered.lines().filter(l -> l.trim().equals("java.lang.RuntimeException")).count());
+    assertFalse(schemaRendered.contains(": "));
     String filesRendered = root.children.get("files").asString();
     assertTrue(filesRendered.contains("Missing files: [a.pem]"));
     assertTrue(filesRendered.contains("Extra files: [b.txt]"));
@@ -71,12 +76,21 @@ public class ExceptionMapTest {
         ImmutableList.of(nullFirst, nullSecond, empty, whitespace, dupFirst, dupSecond));
 
     ErrorTree tree = ExceptionMap.format(parent);
+    String className = ValidationException.class.getName();
     assertEquals(6, tree.children.size());
-    assertTrue(tree.children.containsKey(nullFirst.toString()));
-    assertTrue(tree.children.containsKey(nullSecond + " (2)"));
-    assertTrue(tree.children.containsKey(empty.toString()));
-    assertTrue(tree.children.containsKey(whitespace.toString()));
+    assertTrue(tree.children.containsKey(className));
+    assertTrue(tree.children.containsKey(className + " (2)"));
+    assertTrue(tree.children.containsKey(className + " (3)"));
+    assertTrue(tree.children.containsKey(className + " (4)"));
     assertTrue(tree.children.containsKey("duplicate"));
     assertTrue(tree.children.containsKey("duplicate (2)"));
+
+    String rendered = tree.asString();
+    assertEquals("Expected four plain class-name lines:\n" + rendered, 4,
+        rendered.lines().filter(l -> l.equals("  " + className)).count());
+    assertEquals("Expected two duplicate lines:\n" + rendered, 2,
+        rendered.lines().filter(l -> l.equals("  duplicate")).count());
+    assertFalse("No trailing colon-space or raw blank lines:\n" + rendered,
+        rendered.contains(className + ":") || rendered.lines().anyMatch(String::isBlank));
   }
 }

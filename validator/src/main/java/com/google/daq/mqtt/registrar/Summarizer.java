@@ -78,6 +78,10 @@ abstract class Summarizer {
           String status;
           String lastActive;
           String detail;
+          String fallbackDetail = ofNullable(outcome)
+              .map(o -> o.detail)
+              .filter(s -> !s.isBlank())
+              .orElse(NO_DETAIL);
           if (cloudModel != null) {
             ModelOperation operation = ofNullable(cloudModel.operation).orElse(ModelOperation.READ);
             if (outcome != null && outcome.error_count > 0) {
@@ -86,12 +90,14 @@ abstract class Summarizer {
             numId = ofNullable(cloudModel.num_id).orElse(UNKNOWN_NUM_ID);
             status = operation.toString();
             lastActive = JsonUtil.isoConvert(cloudModel.last_event_time);
-            detail = ofNullable(cloudModel.detail).orElse(NO_DETAIL);
+            detail = ofNullable(cloudModel.detail)
+                .filter(s -> !s.isBlank())
+                .orElse(fallbackDetail);
           } else {
             numId = ofNullable(localDevice.getDeviceNumIdRaw()).orElse(UNKNOWN_NUM_ID);
             status = outcome.status.toString();
             lastActive = localDevice.getLastActive();
-            detail = NO_DETAIL;
+            detail = fallbackDetail;
           }
           String action;
           String configGenerated;

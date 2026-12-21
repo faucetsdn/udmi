@@ -46,7 +46,9 @@ import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MetadataMapKeys;
 import com.google.udmi.util.PubSubReflector;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -56,6 +58,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
@@ -936,6 +939,24 @@ public class RegistrarTest {
     ErrorTree tree = ExceptionMap.format(wrapped);
     assertEquals("While validating URL for point p1: bad ref",
         LocalDevice.summarizeErrorTree(tree));
+
+    ErrorTree blankLeaf = new ErrorTree();
+    blankLeaf.message = "";
+    ErrorTree blankWrapper = new ErrorTree();
+    blankWrapper.message = "   ";
+    blankWrapper.child = blankLeaf;
+    ErrorTree realSibling = new ErrorTree();
+    realSibling.message = "real failure";
+    ErrorTree blankParent = new ErrorTree();
+    blankParent.message = "";
+    blankParent.children.put("a", blankWrapper);
+    blankParent.children.put("b", realSibling);
+    assertEquals("real failure", LocalDevice.summarizeErrorTree(blankParent));
+
+    ErrorTree labeledWrapper = new ErrorTree();
+    labeledWrapper.message = "outer context";
+    labeledWrapper.child = blankLeaf;
+    assertEquals("outer context", LocalDevice.summarizeErrorTree(labeledWrapper));
   }
 
   @Test
@@ -1070,8 +1091,7 @@ public class RegistrarTest {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
-  public void executeFinallyFlushesSummaryAndCreatesOutDirBeforeInitTest() throws Exception {
+  public void executeFinallyWritesDeviceErrorsOnlyAndCreatesOutDirTest() throws Exception {
     File tempSite = copyMinimalTestSite(GATEWAY_ID);
     try {
       File devDir = new File(tempSite, "devices/" + GATEWAY_ID);
@@ -1082,22 +1102,174 @@ public class RegistrarTest {
 
       Registrar registrar = new Registrar().processArgs(
           ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", GATEWAY_ID));
-      RuntimeException thrown = assertThrows(RuntimeException.class, () -> registrar.execute(() -> {
-        throw new IllegalStateException("abort before init");
-      }));
+      ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+      PrintStream originalErr = System.err;
+      RuntimeException thrown;
+      try {
+        System.setErr(new PrintStream(errBytes));
+        thrown = assertThrows(RuntimeException.class, () -> registrar.execute(() -> {
+          throw new IllegalStateException("abort before init");
+        }));
+      } finally {
+        System.setErr(originalErr);
+      }
       assertTrue(friendlyStackTrace(thrown).contains("abort before init"));
+      assertFalse("Aborted run must not print registration summary marker",
+          errBytes.toString().contains("Registration summary available in "));
 
       File errorsFile = new File(devOutDir, Registrar.DEVICE_ERRORS_MAP);
       assertTrue("errors.map should be written even when out/ was missing", errorsFile.exists());
       assertTrue(Files.readString(errorsFile.toPath()).contains("[loading]"));
 
-      File summaryFile = new File(tempSite, "out/registration_summary.json");
-      assertTrue("registration_summary.json should be flushed on abort", summaryFile.exists());
-      Map<String, Object> onDisk = JsonUtil.loadFileRequired(Map.class, summaryFile);
-      Map<String, String> loadingErrors = getCategorySummary(
-          onDisk, Registrar.ERRORS_KEY, ExceptionCategory.loading);
-      assertNotNull(loadingErrors);
-      assertTrue(loadingErrors.containsKey(GATEWAY_ID));
+      assertFalse("registration_summary.json must not be written on abort",
+          new File(tempSite, "out/registration_summary.json").exists());
+      assertFalse("registration_summary.csv must not be written on abort",
+          new File(tempSite, "out/registration_summary.csv").exists());
+      assertNull(registrar.getLastErrorSummary());
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void abortPreservesExistingErrorsMapAndSkipsWarningOnlyTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File gwErrors = new File(tempSite, "devices/" + GATEWAY_ID + "/out/"
+          + Registrar.DEVICE_ERRORS_MAP);
+      Files.createDirectories(gwErrors.getParentFile().toPath());
+      Files.writeString(gwErrors.toPath(), "prior clean device errors\n");
+
+      BiFunction<ExecutionConfiguration, String, CloudIotManager> failingFetch =
+          (config, toolName) -> new CloudIotManager(config, toolName) {
+            @Override
+            public Map<String, CloudModel> fetchCloudModels() {
+              throw new RuntimeException("cloud fetch failed");
+            }
+          };
+
+      Registrar cleanAbort = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT), failingFetch);
+      assertThrows(RuntimeException.class, cleanAbort::execute);
+      LocalDevice cleanGw = cleanAbort.getWorkingDevices().get(GATEWAY_ID);
+      assertFalse(cleanGw.hasErrors());
+      assertFalse(cleanGw.hasWarnings());
+      assertEquals("Existing errors.map must not be deleted on abort",
+          "prior clean device errors\n", Files.readString(gwErrors.toPath()));
+
+      Files.writeString(gwErrors.toPath(), "prior warning device errors\n");
+      Registrar warningAbort = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT), failingFetch);
+      assertThrows(RuntimeException.class, () -> warningAbort.execute(() -> {
+        PointPointsetModel blankUnits = new PointPointsetModel();
+        blankUnits.units = "";
+        warningAbort.getWorkingDevices().get(GATEWAY_ID).getMetadata().pointset.points
+            .put("blank_units_point", blankUnits);
+      }));
+      assertTrue(warningAbort.getWorkingDevices().get(GATEWAY_ID).hasWarnings());
+      assertEquals("Existing errors.map must not be overwritten with partial warning on abort",
+          "prior warning device errors\n", Files.readString(gwErrors.toPath()));
+
+      Files.delete(gwErrors.toPath());
+      Registrar warningOnlyAbort = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT), failingFetch);
+      assertThrows(RuntimeException.class, () -> warningOnlyAbort.execute(() -> {
+        PointPointsetModel blankUnits = new PointPointsetModel();
+        blankUnits.units = "";
+        warningOnlyAbort.getWorkingDevices().get(GATEWAY_ID).getMetadata().pointset.points
+            .put("blank_units_point", blankUnits);
+      }));
+      assertFalse("Warning-only device must not create new errors.map on abort", gwErrors.exists());
+
+      Files.writeString(gwErrors.toPath(), "prior blocking device errors\n");
+      Files.writeString(new File(tempSite, "devices/" + GATEWAY_ID + "/metadata.json").toPath(),
+          "{not json");
+      Registrar blockingAbort = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", GATEWAY_ID));
+      assertThrows(RuntimeException.class, () -> blockingAbort.execute(() -> {
+        throw new IllegalStateException("abort before init");
+      }));
+      assertEquals("Existing errors.map must not be overwritten by new blocking error on abort",
+          "prior blocking device errors\n", Files.readString(gwErrors.toPath()));
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void altRegistryAbortClearsPrimarySummaryAndPreservesOptimizeRunTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File iotConfig = new File(tempSite, "cloud_iot_config.json");
+      ExecutionConfiguration siteCfg = JsonUtil.loadFileRequired(
+          ExecutionConfiguration.class, iotConfig);
+      siteCfg.alt_registry = ALT_REGISTRY;
+      JsonUtil.writeFile(siteCfg, iotConfig);
+
+      final AtomicBoolean primaryRan = new AtomicBoolean();
+      Registrar registrar = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-A"),
+          (config, toolName) -> new CloudIotManager(config, toolName) {
+            @Override
+            public Map<String, CloudModel> fetchCloudModels() {
+              if (ALT_REGISTRY.equals(config.registry_id)) {
+                throw new RuntimeException("alt registry fetch failed");
+              }
+              primaryRan.set(true);
+              return super.fetchCloudModels();
+            }
+          });
+      RuntimeException thrown = assertThrows(RuntimeException.class, registrar::execute);
+      assertTrue(primaryRan.get());
+      assertTrue(friendlyStackTrace(thrown).contains("alt registry fetch failed"));
+      assertNull("Aborted alt-registry run must clear lastErrorSummary",
+          registrar.getLastErrorSummary());
+      assertFalse("Aborted alt-registry run must not leave stale registration_summary.json",
+          new File(tempSite, "out/registration_summary.json").exists());
+      assertFalse("Aborted alt-registry run must not leave stale registration_summary.csv",
+          new File(tempSite, "out/registration_summary.csv").exists());
+
+      Registrar afterAbort = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-o"));
+      afterAbort.execute();
+      assertTrue("Next -o run must still process devices after alt-registry abort",
+          afterAbort.getWorkingDevices().containsKey(GATEWAY_ID));
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void optimizeRunDoesNotSkipDevicesAfterAbortedRunTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      Registrar aborted = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT),
+          (config, toolName) -> new CloudIotManager(config, toolName) {
+            @Override
+            public Map<String, CloudModel> fetchCloudModels() {
+              throw new RuntimeException("cloud fetch failed");
+            }
+          });
+      RuntimeException thrown = assertThrows(RuntimeException.class, aborted::execute);
+      assertTrue(friendlyStackTrace(thrown).contains("cloud fetch failed"));
+      File summaryJson = new File(tempSite, "out/registration_summary.json");
+      assertFalse(summaryJson.exists());
+
+      Registrar afterAbort = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-o"));
+      afterAbort.execute();
+      assertTrue("Next -o run must still process devices after an aborted run",
+          afterAbort.getWorkingDevices().containsKey(GATEWAY_ID));
+      DeviceAction action = afterAbort.getWorkingDevices().get(GATEWAY_ID).getOutcome().action;
+      assertTrue(action == DeviceAction.CREATED || action == DeviceAction.UPDATED);
+      assertTrue(summaryJson.exists());
+
+      Registrar afterSuccess = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-o"));
+      afterSuccess.execute();
+      assertTrue("Next -o run should skip unchanged devices after a successful run",
+          afterSuccess.getWorkingDevices().isEmpty());
     } finally {
       FileUtils.deleteDirectory(tempSite);
     }
@@ -1167,10 +1339,11 @@ public class RegistrarTest {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
-  public void deleteFailureRecordsRegisteringErrorAndFlushesSummaryTest() throws Exception {
+  public void deleteFailureRecordsRegisteringErrorAndWritesDeviceErrorsTest() throws Exception {
     File tempSite = copyMinimalTestSite(GATEWAY_ID);
     try {
+      Files.deleteIfExists(new File(tempSite, "devices/" + GATEWAY_ID + "/out/"
+          + Registrar.DEVICE_ERRORS_MAP).toPath());
       Registrar registrar = registrarWithCloudManager(
           ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-d", GATEWAY_ID),
           (config, toolName) -> new CloudIotManager(config, toolName) {
@@ -1191,19 +1364,104 @@ public class RegistrarTest {
       assertNotNull(outcome.detail);
       assertTrue(outcome.detail.contains("delete denied"));
 
-      Map<String, Object> onDisk = JsonUtil.loadFileRequired(
-          Map.class, new File(tempSite, "out/registration_summary.json"));
-      Map<String, String> regErrors = getCategorySummary(
-          onDisk, Registrar.ERRORS_KEY, ExceptionCategory.registering);
-      assertNotNull(regErrors);
-      assertTrue(regErrors.get(GATEWAY_ID).contains("delete denied"));
-      Map<String, Object> outcomes = (Map<String, Object>) onDisk.get(Registrar.OUTCOMES_KEY);
-      Map<String, Object> gwOutcome = (Map<String, Object>) outcomes.get(GATEWAY_ID);
-      assertEquals("FAILED", gwOutcome.get("action"));
-      assertEquals("ERROR", gwOutcome.get("status"));
-      assertTrue(String.valueOf(gwOutcome.get("detail")).contains("delete denied"));
+      File errorsFile = new File(gateway.getOutDir(), Registrar.DEVICE_ERRORS_MAP);
+      assertTrue("errors.map should still be written on delete abort", errorsFile.exists());
+      String errorsMap = Files.readString(errorsFile.toPath());
+      assertTrue(errorsMap.contains("[registering]"));
+      assertTrue(errorsMap.contains("delete denied"));
+      assertFalse(new File(tempSite, "out/registration_summary.json").exists());
+      assertFalse(new File(tempSite, "out/registration_summary.csv").exists());
     } finally {
       FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void deleteFailureOnExtraDevicePersistsCloudModelErrorTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      Registrar registrar = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-x"),
+          (config, toolName) -> new CloudIotManager(config, toolName) {
+            @Override
+            public Map<String, CloudModel> fetchCloudModels() {
+              Map<String, CloudModel> models = new HashMap<>(super.fetchCloudModels());
+              models.put("EXT-1", new CloudModel());
+              return models;
+            }
+
+            @Override
+            public void deleteDevice(String deviceId, Set<String> unbindIds) {
+              throw new RuntimeException("extra delete denied");
+            }
+          });
+      RuntimeException thrown = assertThrows(RuntimeException.class, registrar::execute);
+      assertTrue(friendlyStackTrace(thrown).contains("Did not delete all devices!"));
+      File extraModelFile = new File(tempSite, "extras/EXT-1/cloud_model.json");
+      assertTrue("Failed extra delete should persist cloud_model.json", extraModelFile.exists());
+      CloudModel persisted = JsonUtil.loadFileRequired(CloudModel.class, extraModelFile);
+      assertEquals(ModelOperation.ERROR, persisted.operation);
+      assertNotNull(persisted.detail);
+      assertTrue(persisted.detail.contains("extra delete denied"));
+      assertFalse("Must not fetch/write cloud_metadata during delete failure",
+          new File(tempSite, "extras/EXT-1/cloud_metadata").exists());
+      assertFalse(new File(tempSite, "out/registration_summary.json").exists());
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void csvDetailFallsBackToSanitizedOutcomeDetailTest() throws Exception {
+    Registrar registrar = getRegistrar(ImmutableList.of("-q", GATEWAY_ID));
+    registrar.execute();
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    gateway.setAction(DeviceAction.FAILED);
+    gateway.setOutcomeDetail("bad, config\r\nretry");
+
+    File tempCsv = File.createTempFile("reg_summary_detail_", ".csv");
+    try {
+      CsvSummarizer csv = new CsvSummarizer();
+      csv.outFile = tempCsv;
+
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of());
+      String[] localOnlyCols = Files.readAllLines(tempCsv.toPath()).get(1).split(", ");
+      assertEquals(10, localOnlyCols.length);
+      assertEquals("bad; config  retry", localOnlyCols[4]);
+
+      CloudModel noDetailCloud = new CloudModel();
+      noDetailCloud.num_id = "10";
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of(GATEWAY_ID, noDetailCloud));
+      String[] nullCloudDetailCols = Files.readAllLines(tempCsv.toPath()).get(1).split(", ");
+      assertEquals(10, nullCloudDetailCols.length);
+      assertEquals("bad; config  retry", nullCloudDetailCols[4]);
+
+      CloudModel withDetailCloud = new CloudModel();
+      withDetailCloud.num_id = "10";
+      withDetailCloud.detail = "cloud wins";
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of(GATEWAY_ID, withDetailCloud));
+      String[] cloudDetailCols = Files.readAllLines(tempCsv.toPath()).get(1).split(", ");
+      assertEquals("cloud wins", cloudDetailCols[4]);
+
+      CloudModel blankDetailCloud = new CloudModel();
+      blankDetailCloud.num_id = "10";
+      blankDetailCloud.detail = "   ";
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of(GATEWAY_ID, blankDetailCloud));
+      assertEquals("bad; config  retry",
+          Files.readAllLines(tempCsv.toPath()).get(1).split(", ")[4]);
+
+      gateway.setOutcomeDetail("   ");
+      blankDetailCloud.detail = "";
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of(GATEWAY_ID, blankDetailCloud));
+      assertEquals(CsvSummarizer.NO_DETAIL,
+          Files.readAllLines(tempCsv.toPath()).get(1).split(", ")[4]);
+
+      gateway.setOutcomeDetail("");
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of());
+      assertEquals(CsvSummarizer.NO_DETAIL,
+          Files.readAllLines(tempCsv.toPath()).get(1).split(", ")[4]);
+    } finally {
+      Files.deleteIfExists(tempCsv.toPath());
     }
   }
 
