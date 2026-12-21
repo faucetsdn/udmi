@@ -7,11 +7,14 @@ paho-mqtt, TLS certificates, raw topic paths, or broker connection lifecycles.
 
 import itertools
 import json
+import os
 from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
 
 from mcp.uufi.errors import UUFIControlError
+
+AUTH_TOKEN_ENV = "UUFI_MCP_AUTH_TOKEN"
 
 
 class UUFIClient:
@@ -22,6 +25,7 @@ class UUFIClient:
         endpoint: Optional[str] = None,
         port: Optional[int] = None,
         timeout: float = 15.0,
+        auth_token: Optional[str] = None,
     ):
         if port is not None:
             self.endpoint = f"http://127.0.0.1:{port}/rpc"
@@ -33,6 +37,16 @@ class UUFIClient:
             self.endpoint = endpoint
         else:
             self.endpoint = "http://127.0.0.1:8087/rpc"
+
+        if auth_token is not None:
+            if not isinstance(auth_token, str) or not auth_token or any(
+                ch.isspace() for ch in auth_token
+            ):
+                raise ValueError("auth_token must be a non-empty string without whitespace")
+            self.auth_token: Optional[str] = auth_token
+        else:
+            env_token = os.environ.get(AUTH_TOKEN_ENV)
+            self.auth_token = env_token if env_token else None
 
         self.timeout = timeout
         self._id_counter = itertools.count(1)
@@ -56,6 +70,8 @@ class UUFIClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        if self.auth_token is not None:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
         req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
         effective_timeout = self.timeout if timeout is None else max(self.timeout, timeout)
         try:

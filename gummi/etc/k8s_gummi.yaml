@@ -151,6 +151,10 @@ spec:
         - "8087"
         - --host
         - 0.0.0.0
+        - --allowed-host
+        - uufi-mcp
+        - --allowed-host
+        - 127.0.0.1
         env:
         - name: MQTT_HOST
           value: mosquitto
@@ -160,6 +164,11 @@ spec:
           value: mqtts://mosquitto:8883
         - name: SSL_SECRETS_DIR
           value: /etc/udmis/certs
+        - name: UUFI_MCP_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: uufi-mcp-auth
+              key: token
         ports:
         - containerPort: 8087
           protocol: TCP
@@ -168,15 +177,29 @@ spec:
           mountPath: /etc/udmis/certs
           readOnly: true
         livenessProbe:
-          httpGet:
-            path: /health
-            port: 8087
+          exec:
+            command:
+            - python3
+            - -c
+            - >-
+              import os, urllib.request;
+              req = urllib.request.Request(
+              'http://127.0.0.1:8087/health',
+              headers={'Authorization': 'Bearer ' + os.environ['UUFI_MCP_AUTH_TOKEN']});
+              urllib.request.urlopen(req, timeout=3).read()
           initialDelaySeconds: 5
           periodSeconds: 10
         readinessProbe:
-          httpGet:
-            path: /health
-            port: 8087
+          exec:
+            command:
+            - python3
+            - -c
+            - >-
+              import os, urllib.request;
+              req = urllib.request.Request(
+              'http://127.0.0.1:8087/health',
+              headers={'Authorization': 'Bearer ' + os.environ['UUFI_MCP_AUTH_TOKEN']});
+              urllib.request.urlopen(req, timeout=3).read()
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
@@ -370,6 +393,12 @@ spec:
         - http://uufi-mcp:8087
         - --butler-endpoint
         - http://butler-mcp:8088
+        env:
+        - name: UUFI_MCP_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: uufi-mcp-auth
+              key: token
         ports:
         - containerPort: 8080
           protocol: TCP

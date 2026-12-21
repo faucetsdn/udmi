@@ -34,8 +34,8 @@ DEFAULT_PUBSUB_TOPIC = "udmi_uufi"
 DEFAULT_UDMI_VERSION = "1.5.7"
 VALID_PLANES = frozenset({"data", "control"})
 VALID_CONTROL_RESULTS = frozenset({"deleted", "missing", "conflict", "error"})
-SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
-SUBSET_KEY_STRICT_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
+SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*\Z")
+SUBSET_KEY_STRICT_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*\Z")
 SCOPED_FOLDER_PATTERNS = {
     "pointset": SUBSET_KEY_STRICT_PATTERN,
     "discovery": SUBSET_KEY_STRICT_PATTERN,
@@ -226,12 +226,12 @@ class UUFIProvider:
                     f"Scoped sub_set_key {sub_type} operations are not supported for "
                     f"sub_folder={sub_folder!r}"
                 )
-            if not pattern.match(sub_set_key):
+            if not pattern.fullmatch(sub_set_key):
                 raise ValueError(
                     f"Invalid sub_set_key {sub_set_key!r} for {sub_type}/{sub_folder}"
                 )
             return sub_set_key
-        if not SUBSET_KEY_PATTERN.match(sub_set_key):
+        if not SUBSET_KEY_PATTERN.fullmatch(sub_set_key):
             raise ValueError(f"Invalid sub_set_key: {sub_set_key!r}")
         return sub_set_key
 
@@ -249,6 +249,31 @@ class UUFIProvider:
         if not isinstance(sub_folder, str) or sub_folder not in VALID_SUB_FOLDERS:
             raise ValueError(f"Unsupported UUFI sub_folder: {sub_folder!r}")
         return sub_folder
+
+    @staticmethod
+    def _validate_topic_segment(field_name: str, value: Optional[str]) -> Optional[str]:
+        """Validates a single MQTT topic segment against UDMIS safe-segment rules."""
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"Invalid {field_name}: must be a non-empty string, got {value!r}")
+        for ch in value:
+            if ch in ("/", "\\", "+", "#", "\x00") or ch.isspace():
+                raise ValueError(f"Invalid character in {field_name}: {value!r}")
+        return value
+
+    @classmethod
+    def _validate_target_ids(
+        cls,
+        registry_id: Optional[str],
+        device_id: Optional[str],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Validates registry_id and device_id and rejects device_id without registry_id."""
+        reg = cls._validate_topic_segment("registry_id", registry_id)
+        dev = cls._validate_topic_segment("device_id", device_id)
+        if dev is not None and reg is None:
+            raise ValueError("device_id requires registry_id")
+        return reg, dev
 
     @staticmethod
     def _parse_uufi_topic_segments(
@@ -321,6 +346,7 @@ class UUFIProvider:
     ) -> str:
         """Constructs a canonical leading-slash UUFI topic path."""
         self._validate_sub_folder(sub_folder)
+        registry_id, device_id = self._validate_target_ids(registry_id, device_id)
         sub_set_key = self._validate_sub_set_key(
             sub_set_key, sub_folder=sub_folder, sub_type=sub_type
         )
@@ -357,6 +383,7 @@ class UUFIProvider:
         if not isinstance(inner_payload, dict):
             raise TypeError("UUFI content must be a dict")
         self._validate_sub_folder(sub_folder)
+        registry_id, device_id = self._validate_target_ids(registry_id, device_id)
         sub_set_key = self._validate_sub_set_key(
             sub_set_key, sub_folder=sub_folder, sub_type=sub_type
         )
