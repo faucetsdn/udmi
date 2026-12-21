@@ -59,6 +59,7 @@ import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
+import java.io.FileNotFoundException;
 import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -898,6 +899,55 @@ class MqttJwtProxyIntegrationTest {
       } finally {
         client.close().sync();
       }
+
+      // Now write a brand-new valid cert/key pair and confirm proxy recovers and serves it.
+      KeyPair recoveredKp = generateRsaKeyPair();
+      X509Certificate recoveredCert = selfSignCert(
+          recoveredKp, "SHA256withRSA", "CN=localhost",
+          new GeneralName(GeneralName.iPAddress, "127.0.0.1"));
+      Files.writeString(frontendCertPath, toPem(recoveredCert));
+      Files.writeString(frontendKeyPath, toPem(recoveredKp.getPrivate()));
+
+      boolean servedRecovered = false;
+      long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (System.nanoTime() < deadlineNanos && !servedRecovered) {
+        BlockingQueue<MqttMessage> recoverInbox = new LinkedBlockingQueue<>();
+        Channel recoverClient = connectOneWayTlsClient(recoverInbox, rotAddr, recoveredCert);
+        try {
+          SslHandler recoverSsl = recoverClient.pipeline().get(SslHandler.class);
+          recoverSsl.handshakeFuture().sync();
+          X509Certificate presented =
+              (X509Certificate) recoverSsl.engine().getSession().getPeerCertificates()[0];
+          if (recoveredCert.getSerialNumber().equals(presented.getSerialNumber())) {
+            String jwt = signJwt("RS256", rsaDeviceKp.getPrivate(), PROJECT,
+                Instant.now(), Instant.now().plusSeconds(3600));
+            recoverClient.writeAndFlush(buildConnect(
+                MqttVersion.MQTT_3_1_1,
+                "projects/" + PROJECT + "/locations/" + REGION + "/registries/"
+                    + REGISTRY + "/devices/AHU-1",
+                jwt,
+                true));
+            MqttMessage resp = recoverInbox.poll(500, TimeUnit.MILLISECONDS);
+            if (resp instanceof MqttConnAckMessage ack
+                && ack.variableHeader().connectReturnCode()
+                    == MqttConnectReturnCode.CONNECTION_ACCEPTED) {
+              servedRecovered = true;
+              poll(brokerReceived);
+            }
+          }
+        } catch (Exception ignored) {
+          // Reload poll not yet observed; retry until deadline.
+        } finally {
+          if (recoverClient.isActive()) {
+            recoverClient.close().sync();
+          }
+        }
+        if (!servedRecovered) {
+          Thread.sleep(50);
+        }
+      }
+      assertTrue(servedRecovered,
+          "Expected proxy to recover and serve valid certificate after prior failed reload");
     }
   }
 
@@ -1348,6 +1398,23 @@ class MqttJwtProxyIntegrationTest {
         0L);
     assertSame(ssl2, recoveredMissing.value());
     assertArrayEquals(fp2, recoveredMissing.fingerprint());
+
+    // Case 4b: Transient FileNotFoundException from CertManager loader retries and succeeds.
+    AtomicInteger fnfLoaderCalls = new AtomicInteger();
+    MqttJwtProxy.TlsSnapshot<SslContext> recoveredFnf = MqttJwtProxy.loadConsistentTlsSnapshot(
+        () -> fp2,
+        () -> {
+          if (fnfLoaderCalls.incrementAndGet() == 1) {
+            throw new SSLException("transient FileReader miss",
+                new FileNotFoundException("/tmp/fullchain.pem"));
+          }
+          return ssl2;
+        },
+        5,
+        0L);
+    assertEquals(2, fnfLoaderCalls.get());
+    assertSame(ssl2, recoveredFnf.value());
+    assertArrayEquals(fp2, recoveredFnf.fingerprint());
 
     // Case 5: Non-transient fingerprint error after loader failure preserves original root cause.
     AtomicInteger fpErrCalls = new AtomicInteger();

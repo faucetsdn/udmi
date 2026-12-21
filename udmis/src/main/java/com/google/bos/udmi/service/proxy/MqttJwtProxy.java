@@ -15,6 +15,7 @@ import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.timeout.ReadTimeoutHandler;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
@@ -404,7 +405,7 @@ public final class MqttJwtProxy implements AutoCloseable {
 
   private static boolean isTransientMissingFile(Throwable error) {
     for (Throwable t = error; t != null; t = t.getCause()) {
-      if (t instanceof NoSuchFileException) {
+      if (t instanceof NoSuchFileException || t instanceof FileNotFoundException) {
         return true;
       }
     }
@@ -456,6 +457,7 @@ public final class MqttJwtProxy implements AutoCloseable {
     try {
       beforeFingerprint = computeTlsFingerprint(frontendTlsFiles());
       if (Arrays.equals(beforeFingerprint, lastFrontendTlsFingerprint)) {
+        this.lastFailedFrontendFingerprint = null;
         return;
       }
       ServerTlsBundle nextBundle = buildServerTlsBundle();
@@ -485,6 +487,7 @@ public final class MqttJwtProxy implements AutoCloseable {
     try {
       beforeFingerprint = computeTlsFingerprint(backendTlsFiles());
       if (Arrays.equals(beforeFingerprint, lastBackendTlsFingerprint)) {
+        this.lastFailedBackendFingerprint = null;
         return;
       }
       SslContext nextBackendSsl = buildBackendSslContext();

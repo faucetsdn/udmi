@@ -155,7 +155,8 @@ echo "$STALE_IMG_OUT" | grep "is incompatible with this Bridgehead checkout" >/d
         local expected_msg="$1"
         shift
         local out
-        if out=$(env "$@" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1); then
+        if out=$(env -u PROXY_HOSTNAME -u PROXY_TLS_DIR -u PROXY_TLS_CERT_FILE -u PROXY_TLS_KEY_FILE \
+            "$@" "$UDMI_ROOT/bin/start_bridgehead" "$SITE_MODEL_PATH" 2>&1); then
             fail "start_bridgehead should fail fast (expected: $expected_msg)"
         fi
         grep -F "$expected_msg" <<< "$out" >/dev/null \
