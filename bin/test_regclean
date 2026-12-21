@@ -237,7 +237,10 @@ echo Now recreate the complete registry from scratch!
 echo $UDMI_ROOT/bin/registrar $site_args -u
 $UDMI_ROOT/bin/registrar $site_args -u
 
-check_csv_file $fake_id ERROR
+check_csv_file $fake_id CREATE
+check_csv_file $device_id ERROR
+fake_status=$(jq -r ".status[\"$fake_id\"]" $output_file)
+[[ $fake_status == WARNING ]] || fail Device $fake_id status $fake_status not WARNING
 fgrep "Updated 4 device metadata files." $registrar_log
 
 echo Remove fake device from site model, so it will be blocked

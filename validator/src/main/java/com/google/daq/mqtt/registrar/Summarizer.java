@@ -1,17 +1,16 @@
 package com.google.daq.mqtt.registrar;
 
 import static com.google.udmi.util.GeneralUtils.CSV_JOINER;
-import static com.google.udmi.util.GeneralUtils.ifNotNullGet;
 import static com.google.udmi.util.JsonUtil.OBJECT_MAPPER;
 import static java.util.Optional.ofNullable;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Sets;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceOutcome;
 import com.google.udmi.util.JsonUtil;
 import java.io.File;
 import java.io.PrintWriter;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,6 +43,11 @@ abstract class Summarizer {
     public static final String STATUS_HEADER = "Status";
     public static final String ACTIVE_HEADER = "Last Active";
     public static final String DETAIL_HEADER = "Detail";
+    public static final String ACTION_HEADER = "Action";
+    public static final String CONFIG_GENERATED_HEADER = "Config Generated";
+    public static final String METADATA_NORMALIZED_HEADER = "Metadata Normalized";
+    public static final String ERRORS_HEADER = "Errors";
+    public static final String WARNINGS_HEADER = "Warnings";
     public static final String NO_DETAIL = "n/a";
 
     List<String> headers = ImmutableList.of(
@@ -51,7 +55,12 @@ abstract class Summarizer {
         NUM_ID_HEADER,
         STATUS_HEADER,
         ACTIVE_HEADER,
-        DETAIL_HEADER);
+        DETAIL_HEADER,
+        ACTION_HEADER,
+        CONFIG_GENERATED_HEADER,
+        METADATA_NORMALIZED_HEADER,
+        ERRORS_HEADER,
+        WARNINGS_HEADER);
 
     @Override
     public void summarize(Map<String, LocalDevice> localDevices, Map<String, Object> errorSummary,
@@ -64,37 +73,58 @@ abstract class Summarizer {
         combined.forEach(deviceId -> {
           LocalDevice localDevice = localDevices.get(deviceId);
           CloudModel cloudModel = cloudModels.get(deviceId);
-          correlateModels(localDevice, cloudModel);
-          Map<String, String> rowValues =
-              ofNullable(ifNotNullGet(cloudModel, this::extractDeviceRow))
-                  .orElse(ifNotNullGet(localDevice, this::extractDeviceRow));
-          List<String> listValues = new ArrayList<>(headers.stream().map(rowValues::get).toList());
-          listValues.set(headers.indexOf(DEVICE_ID_HEADER), deviceId);
-          writer.println(CSV_JOINER.join(listValues));
+          String numId;
+          String status;
+          String lastActive;
+          String detail;
+          if (cloudModel != null) {
+            ModelOperation operation = ofNullable(cloudModel.operation).orElse(ModelOperation.READ);
+            if (localDevice != null && localDevice.hasBlockingErrors()) {
+              operation = ModelOperation.ERROR;
+            }
+            numId = ofNullable(cloudModel.num_id).orElse(UNKNOWN_NUM_ID);
+            status = operation.toString();
+            lastActive = JsonUtil.isoConvert(cloudModel.last_event_time);
+            detail = ofNullable(cloudModel.detail).orElse(NO_DETAIL);
+          } else {
+            numId = ofNullable(localDevice.getDeviceNumIdRaw()).orElse(UNKNOWN_NUM_ID);
+            status = localDevice.getStatus().toString();
+            lastActive = localDevice.getLastActive();
+            detail = NO_DETAIL;
+          }
+          String action;
+          String configGenerated;
+          String metadataNormalized;
+          int errorCount;
+          int warningCount;
+          if (localDevice != null) {
+            DeviceOutcome outcome = localDevice.getOutcome();
+            action = sanitizeCsv(ofNullable(outcome.action).map(Enum::toString).orElse(NO_DETAIL));
+            configGenerated = Boolean.toString(outcome.config_generated);
+            metadataNormalized = Boolean.toString(outcome.metadata_normalized);
+            errorCount = outcome.error_count;
+            warningCount = outcome.warning_count;
+          } else {
+            action = sanitizeCsv(status);
+            configGenerated = NO_DETAIL;
+            metadataNormalized = NO_DETAIL;
+            errorCount = ModelOperation.ERROR.toString().equals(status) ? 1 : 0;
+            warningCount = 0;
+          }
+          writer.println(CSV_JOINER.join(ImmutableList.of(
+              sanitizeCsv(deviceId), sanitizeCsv(numId), sanitizeCsv(status),
+              sanitizeCsv(lastActive), sanitizeCsv(detail),
+              action, configGenerated, metadataNormalized,
+              Integer.toString(errorCount), Integer.toString(warningCount))));
         });
       }
     }
 
-    private void correlateModels(LocalDevice localDevice, CloudModel cloudModel) {
-      if (localDevice != null && cloudModel != null && localDevice.hasErrors()) {
-        cloudModel.operation = ModelOperation.ERROR;
+    private static String sanitizeCsv(String value) {
+      if (value == null) {
+        return NO_DETAIL;
       }
-    }
-
-    private Map<String, String> extractDeviceRow(CloudModel cloudModel) {
-      return ImmutableMap.of(
-          NUM_ID_HEADER, ofNullable(cloudModel.num_id).orElse(UNKNOWN_NUM_ID),
-          STATUS_HEADER, ofNullable(cloudModel.operation).orElse(ModelOperation.READ).toString(),
-          ACTIVE_HEADER, JsonUtil.isoConvert(cloudModel.last_event_time),
-          DETAIL_HEADER, ofNullable(cloudModel.detail).orElse(NO_DETAIL));
-    }
-
-    private Map<String, String> extractDeviceRow(LocalDevice localDevice) {
-      return ImmutableMap.of(
-          NUM_ID_HEADER, ofNullable(localDevice.getDeviceNumIdRaw()).orElse(UNKNOWN_NUM_ID),
-          STATUS_HEADER, localDevice.getStatus().toString(),
-          ACTIVE_HEADER, localDevice.getLastActive(),
-          DETAIL_HEADER, NO_DETAIL);
+      return value.replace(',', ';').replace('\n', ' ').replace('\r', ' ');
     }
   }
 }

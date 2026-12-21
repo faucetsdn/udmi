@@ -1,5 +1,7 @@
-Exceptions for SNS-4
-  gateway_id mismatch for SNS-4: GAT-123 != GAT-72
-  List of 2 exceptions
+Errors for SNS-4 (1):
+  [proxy] gateway_id mismatch for SNS-4: GAT-123 != GAT-72
+
+Warnings for SNS-4 (1):
+  [externals] List of 2 exceptions
     Missing external processor ifc
     Missing external processor json_ld

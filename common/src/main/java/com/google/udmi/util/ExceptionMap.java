@@ -1,12 +1,14 @@
 package com.google.udmi.util;
 
 import static com.google.udmi.util.GeneralUtils.multiTrim;
+import static java.util.Optional.ofNullable;
 
 import com.google.udmi.util.ErrorMap.ErrorMapException;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -65,12 +67,19 @@ public class ExceptionMap extends RuntimeException {
     } else if (e instanceof ValidationException) {
       ((ValidationException) e)
           .getCausingExceptions()
-          .forEach(sub -> errorTree.children.put(multiTrim(sub.getMessage()),
+          .forEach(sub -> errorTree.children.put(
+              ofNullable(multiTrim(sub.getMessage())).orElseGet(sub::toString),
               format(sub, newPrefix, indent)));
     } else if (e instanceof ExceptionList exceptionList) {
-      exceptionList.exceptions().forEach(sub -> {
-        errorTree.children.put(sub.getMessage(), format(sub, newPrefix, indent));
-      });
+      for (Exception sub : exceptionList.exceptions()) {
+        String baseKey = ofNullable(sub.getMessage()).orElseGet(sub::toString);
+        String key = baseKey;
+        int suffix = 1;
+        while (errorTree.children.containsKey(key)) {
+          key = baseKey + " (" + (++suffix) + ")";
+        }
+        errorTree.children.put(key, format(sub, newPrefix, indent));
+      }
     } else if (e.getCause() != null) {
       errorTree.child = format(e.getCause(), newPrefix, indent);
     }
@@ -115,11 +124,22 @@ public class ExceptionMap extends RuntimeException {
    * @param exception exception to add
    */
   public void put(ExceptionCategory key, Exception exception) {
-    Exception previous = exceptions.put(key, exception);
-    if (previous instanceof ExceptionList exceptionList) {
-      exceptionList.exceptions().add(exception);
-    } else if (previous != null) {
-      exceptions.put(key, new ExceptionList(List.of(previous, exception)));
+    Exception previous = exceptions.get(key);
+    if (previous == null) {
+      exceptions.put(key, exception);
+      return;
+    }
+    List<Exception> combined = new ArrayList<>();
+    appendFlattened(combined, previous);
+    appendFlattened(combined, exception);
+    exceptions.put(key, new ExceptionList(combined));
+  }
+
+  private static void appendFlattened(List<Exception> target, Exception exception) {
+    if (exception instanceof ExceptionList exceptionList) {
+      exceptionList.exceptions().forEach(sub -> appendFlattened(target, sub));
+    } else if (exception != null) {
+      target.add(exception);
     }
   }
 

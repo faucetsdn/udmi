@@ -8,6 +8,7 @@ import static com.google.daq.mqtt.TestCommon.REGISTRY_ID;
 import static com.google.daq.mqtt.TestCommon.SITE_REGION;
 import static com.google.daq.mqtt.util.IotMockProvider.ActionType.BIND_DEVICE_ACTION;
 import static com.google.daq.mqtt.util.IotMockProvider.ActionType.BLOCK_DEVICE_ACTION;
+import static com.google.daq.mqtt.util.IotMockProvider.ActionType.CONFIG_DEVICE_ACTION;
 import static com.google.daq.mqtt.util.IotMockProvider.ActionType.CREATE_DEVICE_ACTION;
 import static com.google.daq.mqtt.util.IotMockProvider.ActionType.DELETE_DEVICE_ACTION;
 import static com.google.daq.mqtt.util.IotMockProvider.ActionType.UPDATE_DEVICE_ACTION;
@@ -28,34 +29,50 @@ import static org.junit.Assert.fail;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceAction;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceOutcome;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceStatus;
+import com.google.daq.mqtt.registrar.Summarizer.CsvSummarizer;
 import com.google.daq.mqtt.util.CloudDeviceSettings;
 import com.google.daq.mqtt.util.CloudIotManager;
 import com.google.daq.mqtt.util.IotMockProvider;
 import com.google.daq.mqtt.util.IotMockProvider.ActionType;
 import com.google.daq.mqtt.util.IotMockProvider.MockAction;
+import com.google.udmi.util.ExceptionList;
+import com.google.udmi.util.ExceptionMap;
+import com.google.udmi.util.ExceptionMap.ErrorTree;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import com.google.udmi.util.JsonUtil;
 import com.google.udmi.util.MetadataMapKeys;
 import com.google.udmi.util.PubSubReflector;
 import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.apache.commons.io.FileUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 import udmi.schema.CloudModel;
+import udmi.schema.CloudModel.ModelOperation;
+import udmi.schema.ConfigCloudModel;
 import udmi.schema.Credential.Key_format;
+import udmi.schema.DiscoveryModel;
 import udmi.schema.ExecutionConfiguration;
+import udmi.schema.FamilyDiscoveryModel;
 import udmi.schema.FamilyLocalnetModel;
 import udmi.schema.IotAccess.IotProvider;
 import udmi.schema.LocalnetModel;
 import udmi.schema.Metadata;
 import udmi.schema.Parent;
 import udmi.schema.PointPointsetModel;
+import udmi.schema.PointsetModel;
 
 /**
  * Test suite for basic registrar functionality.
@@ -73,25 +90,24 @@ public class RegistrarTest {
       "IB#12", "qoduwqdwq.jdiwqd");
 
   @SuppressWarnings("unchecked")
-  private static double getValidatingSize(Map<String, Object> summary) {
-    return ((Map<String, Object>) summary.get(ExceptionCategory.validation.toString())).size();
-  }
-
-  private void assertErrorSummaryValidateSuccess(Map<String, Object> summary) {
-    if ((summary == null) || (summary.get(ExceptionCategory.validation.toString()) == null)
-        || (getValidatingSize(summary) == 0)) {
-      return;
+  private static Map<String, String> getCategorySummary(Map<String, Object> summary,
+      String severityKey, ExceptionCategory category) {
+    if (summary == null) {
+      return null;
     }
-    fail(summary.get(ExceptionCategory.validation.toString()).toString());
+    Map<String, Object> group = (Map<String, Object>) summary.get(severityKey);
+    return group == null ? null : (Map<String, String>) group.get(category.toString());
   }
 
   private void assertErrorSummaryValidateFailure(Map<String, Object> summary) {
-    if ((summary == null) || (summary.get(ExceptionCategory.validation.toString()) == null)) {
-      fail("Error summary for Validating key is null");
+    Map<String, String> validationWarnings = getCategorySummary(
+        summary, Registrar.WARNINGS_KEY, ExceptionCategory.validation);
+    if (validationWarnings == null || validationWarnings.isEmpty()) {
+      fail("Warning summary for validation key is missing or empty: " + summary);
     }
-    if (getValidatingSize(summary) == 0) {
-      fail("Error summary for Validating key is size 0");
-    }
+    assertTrue("Expected unwrapped validation message",
+        validationWarnings.values().stream()
+            .noneMatch(msg -> msg.endsWith("schema violations found")));
   }
 
   private Registrar getRegistrar(List<String> args) {
@@ -186,12 +202,16 @@ public class RegistrarTest {
         registrar.execute(() -> {
           Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
           Metadata metadata = localDevices.get(DEVICE_ID).getMetadata();
+          metadata.system.location.site = "US-MTV-900";
           PointPointsetModel pointModel = new PointPointsetModel();
           pointModel.units = "Celsius";
           metadata.pointset.points.put(pointName, pointModel);
         });
-        boolean noneMatch = registrar.getWorkingDevices().entrySet().stream()
-            .noneMatch(entry -> entry.getValue().hasCategory(ExceptionCategory.settings));
+        LocalDevice device = registrar.getWorkingDevices().get(DEVICE_ID);
+        boolean noneMatch = !device.hasCategory(ExceptionCategory.settings)
+            && device.getWarningEntries().stream()
+                .map(entry -> entry.getValue().asString())
+                .noneMatch(msg -> msg.contains("point names not matching allowed pattern"));
         if (noneMatch) {
           okAddedNames.add(pointName); // Record names that don't throw an exception.
         }
@@ -424,10 +444,12 @@ public class RegistrarTest {
     registrar.execute(() -> {
       Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
       Metadata metadata = localDevices.get(DEVICE_ID).getMetadata();
+      metadata.system.location.site = "US-MTV-900";
       metadata.pointset.points.put("test_typed_point", pointModel);
     });
     LocalDevice device = registrar.getWorkingDevices().get(DEVICE_ID);
-    return !device.hasCategory(ExceptionCategory.settings);
+    return !device.hasCategory(ExceptionCategory.settings)
+        && !device.hasCategory(ExceptionCategory.validation);
   }
 
   @Test
@@ -543,8 +565,10 @@ public class RegistrarTest {
     });
 
     LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
-    assertTrue("Gateway should record settings error for blank units",
-        gateway.hasCategory(ExceptionCategory.settings));
+    assertTrue("Gateway should record validation warning for blank units",
+        gateway.hasWarningCategory(ExceptionCategory.validation));
+    assertFalse("Blank units should not be a blocking error", gateway.hasBlockingErrors());
+    assertEquals("Gateway should have WARNING status", DeviceStatus.WARNING, gateway.getStatus());
     assertEquals("Gateway settings should still load public key credentials",
         1, gateway.getSettings().credentials.size());
     assertEquals("Gateway credential format should be ES256",
@@ -657,6 +681,383 @@ public class RegistrarTest {
         scrubbed.metadata.containsKey(MetadataMapKeys.KEY_BYTES_KEY));
     assertFalse("Stale key_algorithm must be removed on update",
         scrubbed.metadata.containsKey(MetadataMapKeys.KEY_ALGORITHM_KEY));
+  }
+
+  @Test
+  public void warningOnlyDevicePreservesCloudOperationAndOutcomeTest() throws Exception {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Metadata metadata = registrar.getWorkingDevices().get(GATEWAY_ID).getMetadata();
+      if (metadata.pointset == null) {
+        metadata.pointset = new PointsetModel();
+      }
+      if (metadata.pointset.points == null) {
+        metadata.pointset.points = new HashMap<>();
+      }
+      metadata.pointset.points.put("missing_units_point", new PointPointsetModel());
+    });
+
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    assertEquals(DeviceStatus.WARNING, gateway.getStatus());
+    assertFalse(gateway.hasBlockingErrors());
+    assertTrue(gateway.hasWarnings());
+
+    DeviceOutcome outcome = gateway.getOutcome();
+    assertEquals(DeviceStatus.WARNING, outcome.status);
+    assertTrue("Expected CREATED or UPDATED, got " + outcome.action,
+        outcome.action == DeviceAction.CREATED || outcome.action == DeviceAction.UPDATED);
+    assertTrue(outcome.config_generated);
+    assertTrue(outcome.metadata_normalized);
+    assertEquals(TRUE, outcome.config_pushed);
+    assertEquals(0, outcome.error_count);
+    assertEquals(1, outcome.warning_count);
+
+    Map<String, Object> summary = registrar.getLastErrorSummary();
+    @SuppressWarnings("unchecked")
+    Map<String, String> statuses = (Map<String, String>) summary.get("status");
+    assertEquals("WARNING", statuses.get(GATEWAY_ID));
+    Map<String, String> valWarnings = getCategorySummary(
+        summary, Registrar.WARNINGS_KEY, ExceptionCategory.validation);
+    assertNotNull(valWarnings);
+    assertTrue(valWarnings.get(GATEWAY_ID).contains("missing_units_point"));
+    @SuppressWarnings("unchecked")
+    Map<String, Map<String, String>> errors =
+        (Map<String, Map<String, String>>) summary.get(Registrar.ERRORS_KEY);
+    if (errors != null) {
+      assertTrue("No blocking errors expected for gateway: " + errors,
+          errors.values().stream().noneMatch(byDevice -> byDevice.containsKey(GATEWAY_ID)));
+    }
+
+    String errorsMap = Files.readString(
+        new File(gateway.getOutDir(), Registrar.DEVICE_ERRORS_MAP).toPath());
+    assertTrue(errorsMap.startsWith("Warnings for " + GATEWAY_ID + " (1):"));
+    assertTrue(errorsMap.contains("  [validation] "));
+    assertFalse(errorsMap.contains("Errors for "));
+
+    String csv = Files.readString(new File(MOCK_SITE, "out/registration_summary.csv").toPath());
+    String[] lines = csv.split("\n");
+    assertEquals("Device Id, Device Num Id, Status, Last Active, Detail, Action, "
+        + "Config Generated, Metadata Normalized, Errors, Warnings", lines[0].trim());
+    String gatewayRow = Arrays.stream(lines)
+        .filter(line -> line.startsWith(GATEWAY_ID + ","))
+        .findFirst()
+        .orElseThrow();
+    String[] cols = gatewayRow.split(", ");
+    assertEquals(10, cols.length);
+    assertFalse("Cloud operation must not be overwritten with ERROR on warnings only",
+        ModelOperation.ERROR.toString().equals(cols[2]));
+    assertEquals(outcome.action.toString(), cols[5]);
+    assertEquals("true", cols[6]);
+    assertEquals("true", cols[7]);
+    assertEquals("0", cols[8]);
+    assertEquals("1", cols[9]);
+  }
+
+  @Test
+  public void blockingConfigErrorReportedWithoutConfigTest() throws Exception {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Metadata metadata = registrar.getWorkingDevices().get(GATEWAY_ID).getMetadata();
+      metadata.discovery = new DiscoveryModel();
+      metadata.discovery.families = new HashMap<>();
+      FamilyDiscoveryModel family = new FamilyDiscoveryModel();
+      family.generation = new Date();
+      metadata.discovery.families.put("vendor", family);
+    });
+
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    assertEquals(DeviceStatus.ERROR, gateway.getStatus());
+    assertTrue(gateway.hasBlockingErrors());
+    DeviceOutcome outcome = gateway.getOutcome();
+    assertFalse(outcome.config_generated);
+    assertTrue(outcome.metadata_normalized);
+    assertEquals(Boolean.FALSE, outcome.config_pushed);
+    assertTrue(outcome.error_count >= 1);
+
+    Map<String, String> initErrors = getCategorySummary(
+        registrar.getLastErrorSummary(), Registrar.ERRORS_KEY, ExceptionCategory.initializing);
+    assertNotNull(initErrors);
+    assertTrue(initErrors.get(GATEWAY_ID).contains("scan_interval_sec"));
+
+    String errorsMap = Files.readString(
+        new File(gateway.getOutDir(), Registrar.DEVICE_ERRORS_MAP).toPath());
+    assertTrue(errorsMap.startsWith("Errors for " + GATEWAY_ID));
+    assertTrue(errorsMap.contains("  [initializing] "));
+
+    String csv = Files.readString(new File(MOCK_SITE, "out/registration_summary.csv").toPath());
+    String gatewayRow = Arrays.stream(csv.split("\n"))
+        .filter(line -> line.startsWith(GATEWAY_ID + ","))
+        .findFirst()
+        .orElseThrow();
+    String[] cols = gatewayRow.split(", ");
+    assertEquals(ModelOperation.ERROR.toString(), cols[2]);
+    assertEquals("false", cols[6]);
+  }
+
+  @Test
+  public void validateMetadataRunsSchemaAfterExtraValidationErrorTest() throws Exception {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Metadata metadata = registrar.getWorkingDevices().get(DEVICE_ID).getMetadata();
+      PointPointsetModel blankUnits = new PointPointsetModel();
+      blankUnits.units = "";
+      metadata.pointset.points.put("blank_units_pt", blankUnits);
+    });
+
+    LocalDevice device = registrar.getWorkingDevices().get(DEVICE_ID);
+    assertTrue(device.hasWarningCategory(ExceptionCategory.validation));
+    assertFalse(device.hasCategory(ExceptionCategory.settings));
+    String errorsMap = Files.readString(
+        new File(device.getOutDir(), Registrar.DEVICE_ERRORS_MAP).toPath());
+    assertTrue("Should keep extraValidation failure", errorsMap.contains("blank_units_pt"));
+    assertTrue("Should still run JSON schema validation",
+        errorsMap.contains("$.system.location.site"));
+    String exceptionsTxt = Files.readString(
+        new File(device.getOutDir(), "exceptions.txt").toPath());
+    assertTrue("extraValidation stack trace should remain in exceptions.txt",
+        exceptionsTxt.contains("blank_units_pt"));
+    assertFalse("JSON schema ValidationException should not be logged to exceptions.txt",
+        exceptionsTxt.contains("schema violations found"));
+  }
+
+  @Test
+  public void strictWarningsPromotesWarningsToErrorsTest() throws Exception {
+    Registrar registrar = getRegistrar(ImmutableList.of("-w"));
+    registrar.execute();
+
+    LocalDevice device = registrar.getWorkingDevices().get(DEVICE_ID);
+    assertEquals(DeviceStatus.ERROR, device.getStatus());
+    assertTrue(device.hasBlockingErrors());
+    assertFalse(device.hasWarnings());
+
+    Map<String, Object> summary = registrar.getLastErrorSummary();
+    assertNull("Warnings map should be empty under -w", summary.get(Registrar.WARNINGS_KEY));
+    Map<String, String> valErrors = getCategorySummary(
+        summary, Registrar.ERRORS_KEY, ExceptionCategory.validation);
+    assertNotNull(valErrors);
+    assertTrue(valErrors.containsKey(DEVICE_ID));
+
+    String errorsMap = Files.readString(
+        new File(device.getOutDir(), Registrar.DEVICE_ERRORS_MAP).toPath());
+    assertTrue(errorsMap.startsWith("Errors for " + DEVICE_ID));
+    assertFalse(errorsMap.contains("Warnings for "));
+  }
+
+  @Test
+  public void queryOnlyAndDryRunOutcomesTest() {
+    Registrar queryRegistrar = getRegistrar(ImmutableList.of("-q", GATEWAY_ID));
+    queryRegistrar.execute();
+    DeviceOutcome queryOutcome = queryRegistrar.getWorkingDevices().get(GATEWAY_ID).getOutcome();
+    assertEquals(DeviceAction.LOCAL_ONLY, queryOutcome.action);
+    assertTrue(queryOutcome.config_generated);
+    assertNull(queryOutcome.config_pushed);
+
+    Registrar dryRegistrar = getRegistrar(true, ImmutableList.of("-j", GATEWAY_ID));
+    dryRegistrar.execute();
+    DeviceOutcome dryOutcome = dryRegistrar.getWorkingDevices().get(GATEWAY_ID).getOutcome();
+    assertEquals(DeviceAction.DRY_RUN_CREATE, dryOutcome.action);
+    assertEquals(Boolean.FALSE, dryOutcome.config_pushed);
+    assertNoMutatingMockActions(dryRegistrar.getMockActions());
+
+    Registrar dryUpdateRegistrar = getRegistrar(false, ImmutableList.of("-j", DEVICE_ID));
+    dryUpdateRegistrar.execute();
+    DeviceOutcome dryUpdateOutcome =
+        dryUpdateRegistrar.getWorkingDevices().get(DEVICE_ID).getOutcome();
+    assertEquals(DeviceAction.DRY_RUN_UPDATE, dryUpdateOutcome.action);
+    assertEquals(Boolean.FALSE, dryUpdateOutcome.config_pushed);
+    assertNoMutatingMockActions(dryUpdateRegistrar.getMockActions());
+
+    Registrar dryRecreateRegistrar = getRegistrar(false, ImmutableList.of("-j", GATEWAY_ID));
+    dryRecreateRegistrar.execute();
+    DeviceOutcome dryRecreateOutcome =
+        dryRecreateRegistrar.getWorkingDevices().get(GATEWAY_ID).getOutcome();
+    assertEquals(DeviceAction.DRY_RUN_CREATE, dryRecreateOutcome.action);
+    assertEquals(Boolean.FALSE, dryRecreateOutcome.config_pushed);
+    assertNoMutatingMockActions(dryRecreateRegistrar.getMockActions());
+
+    Registrar dryDeleteRegistrar = getRegistrar(false, ImmutableList.of("-d", "-j", DEVICE_ID));
+    dryDeleteRegistrar.execute();
+    DeviceOutcome dryDeleteOutcome =
+        dryDeleteRegistrar.getWorkingDevices().get(DEVICE_ID).getOutcome();
+    assertEquals(DeviceAction.DRY_RUN_DELETE, dryDeleteOutcome.action);
+    assertNotNull(dryDeleteRegistrar.getLastErrorSummary());
+    assertNoMutatingMockActions(dryDeleteRegistrar.getMockActions());
+  }
+
+  private void assertNoMutatingMockActions(List<MockAction> actions) {
+    Set<ActionType> mutating = ImmutableSet.of(
+        CREATE_DEVICE_ACTION, UPDATE_DEVICE_ACTION, DELETE_DEVICE_ACTION,
+        BIND_DEVICE_ACTION, BLOCK_DEVICE_ACTION, CONFIG_DEVICE_ACTION);
+    List<MockAction> found = actions.stream()
+        .filter(action -> mutating.contains(action.action))
+        .toList();
+    assertEquals("Expected no mutating actions in dry run", ImmutableList.of(), found);
+  }
+
+  @Test
+  public void summarizeErrorTreeUnwrapsWrappersAndPreservesContextTest() {
+    ExceptionMap files = new ExceptionMap("expected files mismatch");
+    files.put(ExceptionCategory.missing, new RuntimeException("Missing files: [rsa_public.pem]"));
+    assertEquals("Missing files: [rsa_public.pem]",
+        LocalDevice.summarizeErrorTree(ExceptionMap.format(files)));
+
+    ExceptionList multi = new ExceptionList(List.of(
+        new RuntimeException("Missing external processor a"),
+        new RuntimeException("Missing external processor b")));
+    assertEquals("Missing external processor a (+1 more)",
+        LocalDevice.summarizeErrorTree(ExceptionMap.format(multi)));
+
+    RuntimeException cause = new RuntimeException("bad ref");
+    RuntimeException wrapped = new RuntimeException("While validating URL for point p1: bad ref",
+        cause);
+    ErrorTree tree = ExceptionMap.format(wrapped);
+    assertEquals("While validating URL for point p1: bad ref",
+        LocalDevice.summarizeErrorTree(tree));
+  }
+
+  @Test
+  public void staticFileAndExtraFileAreWarningsUnlessStrictTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File extraFile = new File(tempSite, "devices/" + GATEWAY_ID + "/unexpected_note.txt");
+      Files.writeString(extraFile.toPath(), "temp");
+
+      Registrar registrar = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", GATEWAY_ID));
+      registrar.execute(() -> {
+        Metadata metadata = registrar.getWorkingDevices().get(GATEWAY_ID).getMetadata();
+        metadata.cloud.config = new ConfigCloudModel();
+        metadata.cloud.config.static_file = "missing_static.json";
+      });
+      LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+      assertTrue("static_file should be warning without -w",
+          gateway.hasWarningCategory(ExceptionCategory.metadata));
+      assertTrue("extra file should be warning without -w",
+          gateway.hasWarningCategory(ExceptionCategory.files));
+      assertFalse("extra file should not be blocking error",
+          gateway.hasErrorCategory(ExceptionCategory.files));
+      assertTrue("missing static file should be blocking initializing error",
+          gateway.hasErrorCategory(ExceptionCategory.initializing));
+
+      Registrar strictRegistrar = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", "-w", GATEWAY_ID));
+      strictRegistrar.execute(() -> {
+        Metadata metadata = strictRegistrar.getWorkingDevices().get(GATEWAY_ID).getMetadata();
+        metadata.cloud.config = new ConfigCloudModel();
+        metadata.cloud.config.static_file = "missing_static.json";
+      });
+      LocalDevice strictGateway = strictRegistrar.getWorkingDevices().get(GATEWAY_ID);
+      assertTrue("static_file should promote to error under -w",
+          strictGateway.hasErrorCategory(ExceptionCategory.metadata));
+      assertTrue("extra file should promote to error under -w",
+          strictGateway.hasErrorCategory(ExceptionCategory.files));
+      assertFalse(strictGateway.hasWarnings());
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void strictModeMergesOverlappingCategoryAndDeletesCleanErrorsMapTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File devDir = new File(tempSite, "devices/" + GATEWAY_ID);
+      File pubKey = new File(devDir, "ec_public.pem");
+      final byte[] savedKey = Files.readAllBytes(pubKey.toPath());
+      Files.delete(pubKey.toPath());
+      File extraFile = new File(devDir, "unexpected_note.txt");
+      Files.writeString(extraFile.toPath(), "temp");
+
+      Registrar strict = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", "-w", GATEWAY_ID));
+      strict.execute();
+      LocalDevice strictDev = strict.getWorkingDevices().get(GATEWAY_ID);
+      DeviceOutcome outcome = strictDev.getOutcome();
+      assertEquals(2, outcome.error_count);
+      assertEquals(0, outcome.warning_count);
+
+      File errorsFile = new File(strictDev.getOutDir(), Registrar.DEVICE_ERRORS_MAP);
+      String errorsMap = Files.readString(errorsFile.toPath());
+      assertEquals(1, Arrays.stream(errorsMap.split("\n"))
+          .filter(line -> line.startsWith("  [files] ")).count());
+      assertTrue(errorsMap.contains("Missing files: [ec_public.pem]"));
+      assertTrue(errorsMap.contains("Extra files: [unexpected_note.txt]"));
+
+      Map<String, Object> onDisk = JsonUtil.loadFileRequired(
+          Map.class, new File(tempSite, "out/registration_summary.json"));
+      Map<String, String> diskFilesErrors = getCategorySummary(
+          onDisk, Registrar.ERRORS_KEY, ExceptionCategory.files);
+      assertNotNull(diskFilesErrors);
+      assertTrue(diskFilesErrors.get(GATEWAY_ID).contains("Missing files: [ec_public.pem]"));
+      assertTrue(diskFilesErrors.get(GATEWAY_ID).contains("(+1 more)"));
+      Map<String, Object> diskOutcomes = (Map<String, Object>) onDisk.get(Registrar.OUTCOMES_KEY);
+      Map<String, Object> diskGw = (Map<String, Object>) diskOutcomes.get(GATEWAY_ID);
+      assertEquals("ERROR", diskGw.get("status"));
+      assertEquals(2, diskGw.get("error_count"));
+
+      Files.write(pubKey.toPath(), savedKey);
+      Files.delete(extraFile.toPath());
+      Registrar clean = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", GATEWAY_ID));
+      clean.execute();
+      assertEquals(DeviceStatus.CLEAN, clean.getWorkingDevices().get(GATEWAY_ID).getStatus());
+      assertFalse("errors.map should be removed when device becomes clean", errorsFile.exists());
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void multipleValidationAndSchemaWarningsAndCsvSanitizationTest() throws Exception {
+    Registrar registrar = getRegistrar(ImmutableList.of("-q", "AHU-22"));
+    registrar.execute(() -> {
+      Metadata metadata = registrar.getWorkingDevices().get("AHU-22").getMetadata();
+      metadata.localnet.families.put("custom_proto", new FamilyLocalnetModel());
+      metadata.localnet.families.put("ether", null);
+      metadata.pointset.points.put("missing_units", new PointPointsetModel());
+    });
+    LocalDevice ahu22 = registrar.getWorkingDevices().get("AHU-22");
+    assertEquals(DeviceStatus.WARNING, ahu22.getStatus());
+    String errorsMap = Files.readString(
+        new File(ahu22.getOutDir(), Registrar.DEVICE_ERRORS_MAP).toPath());
+    assertTrue(errorsMap.contains("Unrecognized localnet protocol family custom_proto"));
+    assertTrue(errorsMap.contains("AV12.present_value"));
+    assertTrue(errorsMap.contains("missing_units"));
+
+    File tempCsv = File.createTempFile("reg_summary_csv_", ".csv");
+    try {
+      CsvSummarizer csv = new CsvSummarizer();
+      csv.outFile = tempCsv;
+      CloudModel extra = new CloudModel();
+      extra.num_id = "42";
+      extra.operation = ModelOperation.ERROR;
+      extra.detail = "first, second\r\nthird";
+      csv.summarize(Map.of(), Map.of(), Map.of("EXT-1", extra));
+      List<String> lines = Files.readAllLines(tempCsv.toPath());
+      assertEquals("Newlines in detail must not split CSV row", 2, lines.size());
+      String[] cols = lines.get(1).split(", ");
+      assertEquals("Commas in detail must not shift CSV columns", 10, cols.length);
+      assertEquals("first; second  third", cols[4]);
+      assertEquals("ERROR", cols[5]);
+      assertEquals("1", cols[8]);
+    } finally {
+      Files.deleteIfExists(tempCsv.toPath());
+    }
+  }
+
+  private File copyMinimalTestSite(String deviceId) throws Exception {
+    File tempSite = Files.createTempDirectory("registrar_test_site_").toFile();
+    File srcSite = new File(MOCK_SITE);
+    FileUtils.copyFile(new File(srcSite, "cloud_iot_config.json"),
+        new File(tempSite, "cloud_iot_config.json"));
+    File siteDefaults = new File(srcSite, "site_defaults.json");
+    if (siteDefaults.exists()) {
+      FileUtils.copyFile(siteDefaults, new File(tempSite, "site_defaults.json"));
+    }
+    FileUtils.copyDirectory(new File(srcSite, "devices/" + deviceId),
+        new File(tempSite, "devices/" + deviceId));
+    return tempSite;
   }
 
   private Boolean isNotBlocking(MockAction action) {

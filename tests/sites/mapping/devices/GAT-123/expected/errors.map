@@ -1,10 +1,10 @@
-Exceptions for GAT-123
-  While loading credentials for local device GAT-123
+Errors for GAT-123 (4):
+  [credentials] While loading credentials for local device GAT-123
     Found 0 credentials
-  expected files mismatch
+  [files] expected files mismatch
     Missing files: [rsa_public.pem]
-  While converting device config
+  [initializing] While converting device config
     unrecognized schema version null
-  2 schema violations found
+  [validation] 2 schema violations found
     $: required property 'system' not found
     $: required property 'version' not found

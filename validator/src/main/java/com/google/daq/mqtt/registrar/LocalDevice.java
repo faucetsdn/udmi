@@ -44,6 +44,7 @@ import com.google.daq.mqtt.util.providers.FamilyProvider;
 import com.google.daq.mqtt.validator.PointsetValidator;
 import com.google.udmi.util.ErrorMap;
 import com.google.udmi.util.ErrorMap.ErrorMapException;
+import com.google.udmi.util.ExceptionList;
 import com.google.udmi.util.ExceptionMap;
 import com.google.udmi.util.ExceptionMap.ErrorTree;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
@@ -58,6 +59,7 @@ import com.google.udmi.util.ValidationException;
 import com.google.udmi.util.ValidationWarning;
 import com.networknt.schema.Error;
 import com.networknt.schema.Schema;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileWriter;
@@ -71,15 +73,19 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -193,6 +199,7 @@ class LocalDevice implements SiteDevice {
   private final DeviceKind deviceKind;
   private final Metadata metadata;
   private final ExceptionMap exceptionMap;
+  private final ExceptionMap warningMap;
   private final String generation;
   private final List<Credential> deviceCredentials = new ArrayList<>();
   private final List<String> pointsWithInputUrl = new ArrayList<>();
@@ -208,6 +215,11 @@ class LocalDevice implements SiteDevice {
   private boolean blocked;
   private CloudModel cloudModel;
   private Instant lastUpdated;
+  private volatile DeviceAction action;
+  private volatile boolean configGenerated;
+  private volatile boolean metadataNormalized;
+  private volatile Boolean configPushed;
+  private volatile String outcomeDetail;
 
   LocalDevice(
       SiteModel siteModel, String deviceId, Map<String, Schema> schemas,
@@ -223,6 +235,7 @@ class LocalDevice implements SiteDevice {
             DEVICE_ID_ALLOWABLE.pattern()));
       }
       exceptionMap = new ExceptionMap("Exceptions for " + deviceId);
+      warningMap = new ExceptionMap("Warnings for " + deviceId);
       deviceDir = kind != DeviceKind.EXTRA
           ? siteModel.getDeviceDir(deviceId) : siteModel.getExtraDir(deviceId);
       outDir = new File(deviceDir, OUT_DIR);
@@ -266,9 +279,9 @@ class LocalDevice implements SiteDevice {
     String gatewayAddr = catchToNull(() -> metadata.gateway.target.addr);
 
     if (localAddr != null && gatewayAddr != null) {
-      exceptionMap.put(ExceptionCategory.validation, new RuntimeException(
+      recordIssue(warningMap, ExceptionCategory.validation, new RuntimeException(
           format("both gateway.target.addr and localnet.families.%s.addr "
-              + "should not be defined", family)));
+              + "should not be defined", family)), false);
       return;
     }
 
@@ -321,12 +334,9 @@ class LocalDevice implements SiteDevice {
     }
 
     if (!validationErrors.isEmpty()) {
-      if (validationErrors.size() == 1) {
-        exceptionMap.put(ExceptionCategory.validation, validationErrors.get(0));
-      } else {
-        exceptionMap.put(ExceptionCategory.validation,
-            new com.google.udmi.util.ExceptionList(validationErrors));
-      }
+      Exception combined = validationErrors.size() == 1
+          ? validationErrors.get(0) : new ExceptionList(validationErrors);
+      recordIssue(warningMap, ExceptionCategory.validation, combined, false);
     }
   }
 
@@ -360,7 +370,8 @@ class LocalDevice implements SiteDevice {
       return;
     }
 
-    ExceptionMap exceptionMap = new ExceptionMap("expected files mismatch");
+    ExceptionMap missingMap = new ExceptionMap("expected files mismatch");
+    ExceptionMap extraMap = new ExceptionMap("unexpected files");
 
     String[] files = deviceDir.list();
     checkNotNull(files, "No files found in " + deviceDir.getAbsolutePath());
@@ -368,20 +379,20 @@ class LocalDevice implements SiteDevice {
     Set<String> expectedFiles = Sets.union(DEVICE_FILES, keyFiles());
     SortedSet<String> missing = new TreeSet<>(Sets.difference(expectedFiles, actualFiles));
     if (!missing.isEmpty()) {
-      exceptionMap.put(ExceptionCategory.missing,
+      missingMap.put(ExceptionCategory.missing,
           new RuntimeException("Missing files: " + missing));
     }
     SortedSet<String> extra = new TreeSet<>(
         Sets.difference(Sets.difference(actualFiles, expectedFiles), OPTIONAL_FILES));
     if (!extra.isEmpty()) {
-      exceptionMap.put(ExceptionCategory.extra, new RuntimeException("Extra files: " + extra));
+      extraMap.put(ExceptionCategory.extra, new RuntimeException("Extra files: " + extra));
     }
     String[] outFiles = outDir.list();
     if (outFiles != null) {
       Set<String> outSet = ImmutableSet.copyOf(outFiles);
       SortedSet<String> extraOut = new TreeSet<>(Sets.difference(outSet, OUT_FILES));
       if (!extraOut.isEmpty()) {
-        exceptionMap.put(ExceptionCategory.out,
+        extraMap.put(ExceptionCategory.out,
             new RuntimeException("Extra out files: " + extraOut));
       }
     }
@@ -397,17 +408,24 @@ class LocalDevice implements SiteDevice {
         }
       }
     }
-    exceptionMap.throwIfNotEmpty();
+    if (!extraMap.isEmpty()) {
+      captureWarning(ExceptionCategory.files, extraMap);
+    }
+    missingMap.throwIfNotEmpty();
   }
 
   private void validateMetadata() {
     try {
       extraValidation(metadata);  // Do this first so it will always be called.
+    } catch (ValidationError e) {
+      captureWarning(ExceptionCategory.validation, e);
+    }
+    try {
       JsonNode metadataObject = JsonUtil.convertTo(JsonNode.class, metadata);
       List<Error> report = schemas.get(METADATA_SCHEMA_JSON).validate(metadataObject);
       parseMetadataValidateProcessingReport(report);
     } catch (ValidationException e) {
-      exceptionMap.put(ExceptionCategory.validation, e);
+      recordIssue(warningMap, ExceptionCategory.validation, e, false);
     }
   }
 
@@ -423,8 +441,14 @@ class LocalDevice implements SiteDevice {
     if (metadataObject != null && metadataObject.localnet != null
         && metadataObject.localnet.families != null) {
       metadataObject.localnet.families.forEach((family, familyModel) -> {
-        if (FamilyProvider.NAMED_FAMILIES.containsKey(family)) {
-          FamilyProvider.NAMED_FAMILIES.get(family).validateModel(familyModel);
+        if (familyModel != null && FamilyProvider.NAMED_FAMILIES.containsKey(family)) {
+          try {
+            FamilyProvider.NAMED_FAMILIES.get(family).validateModel(familyModel);
+          } catch (ValidationError e) {
+            throw e;
+          } catch (RuntimeException e) {
+            throw new ValidationError(ofNullable(e.getMessage()).orElseGet(e::toString));
+          }
         }
       });
     }
@@ -768,12 +792,12 @@ class LocalDevice implements SiteDevice {
   private String deviceConfigString() {
     return runInContext("While converting device config", () -> {
       Object fromValue = config.deviceConfigJson();
-      captureError(ExceptionCategory.schema, config.warningsAsException());
+      captureWarning(ExceptionCategory.schema, config.warningsAsException());
 
       ifNotNullThen(config.getSchemaViolationsMap(), map -> ifNotTrueThen(map.isEmpty(), () -> {
         ErrorMap schemaValidationErrors = new ErrorMap("schema validation errors");
         schemaValidationErrors.putAll(map);
-        captureError(ExceptionCategory.schema, schemaValidationErrors.asException());
+        captureWarning(ExceptionCategory.schema, schemaValidationErrors.asException());
       }));
 
       if (fromValue instanceof String stringValue) {
@@ -861,19 +885,29 @@ class LocalDevice implements SiteDevice {
   }
 
   public void writeErrors() {
-    ErrorTree errorTree = getErrorTree();
+    List<Entry<String, ErrorTree>> errors = getErrorEntries();
+    List<Entry<String, ErrorTree>> warnings = getWarningEntries();
     File errorsFile = new File(outDir, DEVICE_ERRORS_MAP);
-    if (errorTree != null) {
+    if (!errors.isEmpty() || !warnings.isEmpty()) {
       try {
-        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (PrintStream printStream = new PrintStream(baos)) {
-          errorTree.write(printStream);
+          if (!errors.isEmpty()) {
+            writeIssueSection(printStream, "Errors", errors);
+          }
+          if (!warnings.isEmpty()) {
+            if (!errors.isEmpty()) {
+              printStream.println();
+            }
+            writeIssueSection(printStream, "Warnings", warnings);
+          }
         }
         byte[] newContent = baos.toByteArray();
         byte[] oldContent = errorsFile.exists() ? Files.readAllBytes(errorsFile.toPath()) : null;
-        if (!java.util.Arrays.equals(newContent, oldContent)) {
+        if (!Arrays.equals(newContent, oldContent)) {
           System.err.println("Updating errors " + errorsFile);
-          try (java.io.OutputStream outputStream = Files.newOutputStream(errorsFile.toPath())) {
+          Files.createDirectories(outDir.toPath());
+          try (OutputStream outputStream = Files.newOutputStream(errorsFile.toPath())) {
             outputStream.write(newContent);
           }
         }
@@ -886,20 +920,111 @@ class LocalDevice implements SiteDevice {
     }
   }
 
-  private ErrorTree getErrorTree() {
-    return getErrorTree(exceptionManager.forDevice(getDeviceId()));
+  private void writeIssueSection(PrintStream out, String label,
+      List<Entry<String, ErrorTree>> entries) {
+    out.printf("%s for %s (%d):%n", label, deviceId, entries.size());
+    for (Entry<String, ErrorTree> entry : entries) {
+      ErrorTree node = entry.getValue();
+      out.printf("  [%s] %s%n", entry.getKey(), ofNullable(node.message).orElse(""));
+      writeErrorTreeSubtree(out, node);
+    }
   }
 
-  ErrorTree getErrorTree(List<Pattern> ignoreErrors) {
-    if (exceptionMap.isEmpty()) {
-      return null;
+  private static void writeErrorTreeSubtree(PrintStream out, ErrorTree node) {
+    if (node.child != null) {
+      writeErrorTreeNode(out, node.child);
     }
-    ErrorTree errorTree = ExceptionMap.format(exceptionMap);
-    return errorTree.purge(ignoreErrors) ? null : errorTree;
+    if (node.children != null) {
+      new TreeMap<>(node.children).values().forEach(child -> writeErrorTreeNode(out, child));
+    }
+  }
+
+  private static void writeErrorTreeNode(PrintStream out, ErrorTree node) {
+    if (node.message != null) {
+      out.print(node.prefix);
+      out.println(node.message);
+    }
+    writeErrorTreeSubtree(out, node);
+  }
+
+  static String summarizeErrorTree(ErrorTree node) {
+    Set<String> leaves = new LinkedHashSet<>();
+    collectLeafMessages(node, leaves);
+    if (leaves.isEmpty()) {
+      return ofNullable(node.message).orElse("");
+    }
+    Iterator<String> iterator = leaves.iterator();
+    String first = iterator.next();
+    return leaves.size() == 1 ? first : format("%s (+%d more)", first, leaves.size() - 1);
+  }
+
+  private static void collectLeafMessages(ErrorTree node, Set<String> leaves) {
+    boolean hasChildren = node.children != null && !node.children.isEmpty();
+    if (node.child == null && !hasChildren) {
+      if (node.message != null && !node.message.isBlank()) {
+        leaves.add(node.message);
+      }
+      return;
+    }
+    if (node.child != null && !hasChildren && node.child.child == null
+        && (node.child.children == null || node.child.children.isEmpty())
+        && node.message != null && node.child.message != null
+        && node.message.contains(node.child.message)) {
+      leaves.add(node.message);
+      return;
+    }
+    if (node.child != null) {
+      collectLeafMessages(node.child, leaves);
+    }
+    if (hasChildren) {
+      new TreeMap<>(node.children).values().forEach(child -> collectLeafMessages(child, leaves));
+    }
+  }
+
+  private boolean isStrictWarnings() {
+    return siteModel != null && catchToFalse(siteModel::getStrictWarnings);
+  }
+
+  private static List<Entry<String, ErrorTree>> extractEntries(ExceptionMap map,
+      List<Pattern> ignoreErrors) {
+    if (map.isEmpty()) {
+      return List.of();
+    }
+    ErrorTree tree = ExceptionMap.format(map);
+    if (tree.purge(ignoreErrors) || tree.children == null) {
+      return List.of();
+    }
+    return new ArrayList<>(new TreeMap<>(tree.children).entrySet());
+  }
+
+  synchronized List<Entry<String, ErrorTree>> getErrorEntries() {
+    List<Pattern> ignore = exceptionManager.forDevice(getDeviceId());
+    if (!isStrictWarnings() || warningMap.isEmpty()) {
+      return extractEntries(exceptionMap, ignore);
+    }
+    ExceptionMap merged = new ExceptionMap("Errors for " + deviceId);
+    exceptionMap.stream().forEach(entry -> merged.put(entry.getKey(), entry.getValue()));
+    warningMap.stream().forEach(entry -> merged.put(entry.getKey(), entry.getValue()));
+    return extractEntries(merged, ignore);
+  }
+
+  synchronized List<Entry<String, ErrorTree>> getWarningEntries() {
+    if (isStrictWarnings()) {
+      return List.of();
+    }
+    return extractEntries(warningMap, exceptionManager.forDevice(getDeviceId()));
+  }
+
+  public boolean hasBlockingErrors() {
+    return !getErrorEntries().isEmpty();
+  }
+
+  public boolean hasWarnings() {
+    return !getWarningEntries().isEmpty();
   }
 
   public boolean hasErrors() {
-    return getErrorTree() != null;
+    return hasBlockingErrors();
   }
 
   String getNormalizedTimestamp() {
@@ -910,26 +1035,30 @@ class LocalDevice implements SiteDevice {
     try {
       validateConsistency();
     } catch (Exception e) {
-      exceptionMap.put(ExceptionCategory.validation, e);
+      recordIssue(exceptionMap, ExceptionCategory.validation, e, false);
     }
 
     File metadataFile = new File(outDir, NORMALIZED_JSON);
     if (metadata == null) {
       System.err.println("Deleting (invalid) " + metadataFile.getAbsolutePath());
       metadataFile.delete();
+      metadataNormalized = false;
       return;
     }
     metadata.timestamp = ofNullable(metadata.timestamp).orElseGet(Date::new);
     Metadata normalized = readNormalized();
     if (semanticallyEquals(normalized, metadata)) {
       metadata.timestamp = normalized.timestamp;
+      metadataNormalized = metadataFile.exists();
       return;
     }
     System.err.println("Writing normalized " + metadataFile.getAbsolutePath());
     try {
       writeString(metadataFile, compressJsonString(metadata, MAX_JSON_LENGTH));
+      metadataNormalized = true;
     } catch (Exception e) {
-      exceptionMap.put(ExceptionCategory.writing, e);
+      metadataNormalized = false;
+      recordIssue(exceptionMap, ExceptionCategory.writing, e, false);
     }
   }
 
@@ -962,12 +1091,14 @@ class LocalDevice implements SiteDevice {
   public void writeConfigFile() {
     File configFile = new File(outDir, GENERATED_CONFIG_JSON);
     configFile.delete();
+    configGenerated = false;
 
     String config = unquoteJson(getSettings().config);
 
     if (config != null) {
       try (OutputStream outputStream = Files.newOutputStream(configFile.toPath())) {
         outputStream.write(config.getBytes());
+        configGenerated = true;
       } catch (Exception e) {
         throw new RuntimeException("While writing " + configFile.getAbsolutePath(), e);
       }
@@ -1004,26 +1135,45 @@ class LocalDevice implements SiteDevice {
     if (metadata == null) {
       return DeviceStatus.INVALID;
     }
-    if (getTreeChildren().isEmpty()) {
-      return DeviceStatus.CLEAN;
+    if (hasBlockingErrors()) {
+      return DeviceStatus.ERROR;
     }
-    return DeviceStatus.ERROR;
+    if (hasWarnings()) {
+      return DeviceStatus.WARNING;
+    }
+    return DeviceStatus.CLEAN;
   }
 
   public void captureError(ExceptionCategory exceptionType, Exception exception) {
+    recordIssue(exceptionMap, exceptionType, exception, true);
+  }
+
+  public void captureWarning(ExceptionCategory exceptionType, Exception exception) {
+    recordIssue(warningMap, exceptionType, exception, true);
+  }
+
+  private void recordIssue(ExceptionMap targetMap, ExceptionCategory exceptionType,
+      Exception exception, boolean logToFile) {
     if (exception == null) {
       return;
     }
+    synchronized (this) {
+      targetMap.put(exceptionType, exception);
+      if (logToFile) {
+        appendExceptionLog(exceptionType, exception);
+      }
+    }
+  }
 
-    exceptionMap.put(exceptionType, exception);
+  private void appendExceptionLog(ExceptionCategory exceptionType, Exception exception) {
     File exceptionLog = new File(outDir, EXCEPTION_LOG_FILE);
     try {
       try (FileWriter fileWriter = new FileWriter(exceptionLog, true);
           PrintWriter printWriter = new PrintWriter(fileWriter)) {
         printWriter.println(exceptionType);
         exception.printStackTrace(printWriter);
-        if (exception instanceof ExceptionMap exceptionMap) {
-          exceptionMap.forEach(mapped -> mapped.printStackTrace(printWriter));
+        if (exception instanceof ExceptionMap mappedExceptions) {
+          mappedExceptions.forEach(mapped -> mapped.printStackTrace(printWriter));
         } else if (exception instanceof ErrorMapException errorMap) {
           errorMap.getMap().forEach((message, ex) -> ex.printStackTrace(printWriter));
         }
@@ -1047,11 +1197,9 @@ class LocalDevice implements SiteDevice {
   }
 
   public Set<Entry<String, ErrorTree>> getTreeChildren() {
-    ErrorTree errorTree = getErrorTree();
-    if (errorTree != null && errorTree.children != null) {
-      return errorTree.children.entrySet();
-    }
-    return Set.of();
+    Set<Entry<String, ErrorTree>> all = new LinkedHashSet<>(getErrorEntries());
+    all.addAll(getWarningEntries());
+    return all;
   }
 
   public Metadata getMetadata() {
@@ -1076,12 +1224,55 @@ class LocalDevice implements SiteDevice {
   }
 
   private void ifTrueWarn(boolean condition, String message) {
-    ifTrueThen(condition && siteModel.getStrictWarnings(),
-        () -> captureError(ExceptionCategory.metadata, new ValidationWarning(message)));
+    ifTrueThen(condition,
+        () -> captureWarning(ExceptionCategory.metadata, new ValidationWarning(message)));
   }
 
-  public boolean hasCategory(ExceptionCategory category) {
-    return exceptionMap.hasCategory(category);
+  public synchronized boolean hasCategory(ExceptionCategory category) {
+    return exceptionMap.hasCategory(category) || warningMap.hasCategory(category);
+  }
+
+  synchronized boolean hasErrorCategory(ExceptionCategory category) {
+    return exceptionMap.hasCategory(category)
+        || (isStrictWarnings() && warningMap.hasCategory(category));
+  }
+
+  synchronized boolean hasWarningCategory(ExceptionCategory category) {
+    return !isStrictWarnings() && warningMap.hasCategory(category);
+  }
+
+  void setAction(DeviceAction action) {
+    this.action = action;
+  }
+
+  void setConfigPushed(Boolean configPushed) {
+    this.configPushed = configPushed;
+  }
+
+  Boolean getConfigPushed() {
+    return configPushed;
+  }
+
+  void setOutcomeDetail(String outcomeDetail) {
+    this.outcomeDetail = outcomeDetail;
+  }
+
+  synchronized DeviceOutcome getOutcome() {
+    List<Entry<String, ErrorTree>> errors = getErrorEntries();
+    List<Entry<String, ErrorTree>> warnings = getWarningEntries();
+    DeviceOutcome outcome = new DeviceOutcome();
+    outcome.status = blocked ? DeviceStatus.BLOCKED
+        : metadata == null ? DeviceStatus.INVALID
+            : !errors.isEmpty() ? DeviceStatus.ERROR
+                : !warnings.isEmpty() ? DeviceStatus.WARNING : DeviceStatus.CLEAN;
+    outcome.action = ofNullable(action).orElse(DeviceAction.UNCHANGED);
+    outcome.config_generated = configGenerated;
+    outcome.metadata_normalized = metadataNormalized;
+    outcome.config_pushed = configPushed;
+    outcome.error_count = errors.size();
+    outcome.warning_count = warnings.size();
+    outcome.detail = outcomeDetail;
+    return outcome;
   }
 
   public List<String> getProxyIds() {
@@ -1092,11 +1283,49 @@ class LocalDevice implements SiteDevice {
     return outDir;
   }
 
+  /**
+   * Validation status for a local device.
+   */
   public enum DeviceStatus {
     CLEAN,
+    WARNING,
     ERROR,
     INVALID,
     BLOCKED
+  }
+
+  /**
+   * Final action taken for a device during a registrar run.
+   */
+  public enum DeviceAction {
+    CREATED,
+    UPDATED,
+    DELETED,
+    LOCAL_ONLY,
+    DRY_RUN_CREATE,
+    DRY_RUN_UPDATE,
+    DRY_RUN_DELETE,
+    SKIPPED_INVALID,
+    SKIPPED_ACTIVE,
+    SKIPPED_EXISTS,
+    UNCHANGED,
+    FAILED
+  }
+
+  /**
+   * Per-device outcome reported in the registration summary.
+   */
+  @SuppressWarnings("MemberName")
+  public static class DeviceOutcome {
+
+    public DeviceStatus status;
+    public DeviceAction action;
+    public boolean config_generated;
+    public boolean metadata_normalized;
+    public Boolean config_pushed;
+    public int error_count;
+    public int warning_count;
+    public String detail;
   }
 
   enum DeviceKind {
