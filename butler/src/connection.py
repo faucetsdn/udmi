@@ -1,17 +1,28 @@
 """Connection and messaging module for Butler services."""
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import ssl
 import sys
-import threading
 import time
 import uuid
 from cryptography.hazmat.primitives import serialization
 import jwt
 import paho.mqtt.client as mqtt
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_COMMON_PY = os.path.abspath(os.path.join(_SCRIPT_DIR, "../..", "common", "src", "main", "python"))
+if os.path.exists(_COMMON_PY) and _COMMON_PY not in sys.path:
+    sys.path.insert(0, _COMMON_PY)
+
+from udmi.common.uufi_auth import (  # pylint: disable=wrong-import-position
+    AUDIENCE_ENV,
+    CachedUufiJwtProvider,
+    DEFAULT_MQTT_AUDIENCE,
+    SIGNING_KEY_ENV,
+    parse_ttl_env,
+)
 
 DEFAULT_REGION = "us-central1"
 DEFAULT_BRIDGE_PORT = 8883
@@ -167,6 +178,7 @@ class ButlerConnection:
 
         self.key_file = find_key_file(site_model, device_id)
         self.key_obj, self.key_bytes = load_private_key(self.key_file)
+        self._uufi_jwt_providers = {}
 
         self._resolve_endpoint()
 
@@ -253,60 +265,20 @@ class ButlerConnection:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
 
-    def _acquire_uufi_token(self, client, principal, timeout=15.0):
-        """Performs a UUFI config/udmi session query to obtain a short-lived authToken."""
-        slug = principal.replace("@", "~")
-        prefix_seg = f"/{self.prefix}" if self.prefix else ""
-        hs_topic = f"{prefix_seg}/uufi/p/{slug}/c/config/udmi"
-        hs_txn = f"TXN-HS-{uuid.uuid4().hex[:8]}"
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        done = threading.Event()
-        holder = {}
-
-        def _on_msg(_client, _userdata, message):
-            try:
-                frame = json.loads(message.payload.decode("utf-8"))
-            except Exception:
-                return
-            if (
-                isinstance(frame, dict)
-                and frame.get("source") == "udmis"
-                and frame.get("transactionId") == hs_txn
-                and frame.get("principal") == principal
-            ):
-                tok = (frame.get("content") or {}).get("auth", {}).get("token")
-                if tok:
-                    holder["token"] = tok
-                    done.set()
-
-        client.message_callback_add(hs_topic, _on_msg)
-        try:
-            client.subscribe(hs_topic, qos=1)
-            time.sleep(0.2)
-            req = {
-                "plane": "control",
-                "subType": "config",
-                "subFolder": "udmi",
-                "transactionId": hs_txn,
-                "publishTime": now,
-                "source": principal,
-                "principal": principal,
-                "content": {
-                    "version": "1.5.7",
-                    "timestamp": now,
-                    "control": {"action": "query"},
-                },
-            }
-            inf = client.publish(hs_topic, json.dumps(req), qos=1)
-            inf.wait_for_publish(timeout=10)
-            if not done.wait(timeout=timeout) or "token" not in holder:
-                raise TimeoutError(
-                    f"Timed out acquiring UUFI authToken for principal '{principal}' on {hs_topic}"
-                )
-            return holder["token"]
-        finally:
-            client.message_callback_remove(hs_topic)
-            client.unsubscribe(hs_topic)
+    def _get_uufi_token(self, principal):
+        """Returns a cached, client-signed RS256 UUFI authToken for principal."""
+        provider = self._uufi_jwt_providers.get(principal)
+        if provider is None:
+            audience = os.environ.get(AUDIENCE_ENV) or DEFAULT_MQTT_AUDIENCE
+            signing_key = os.environ.get(SIGNING_KEY_ENV) or None
+            provider = CachedUufiJwtProvider(
+                principal,
+                audience,
+                signing_key=signing_key,
+                ttl_sec=parse_ttl_env(),
+            )
+            self._uufi_jwt_providers[principal] = provider
+        return provider.get_token()
 
     def publish_messages(self, topic_message_pairs):
         """Connects once and publishes multiple (topic, message_dict) pairs."""
@@ -359,7 +331,6 @@ class ButlerConnection:
         )
         client.connect(self.host, self.port, 60)
         client.loop_start()
-        tokens = {}
         try:
             for topic, msg in topic_message_pairs:
                 out_msg = msg
@@ -369,24 +340,16 @@ class ButlerConnection:
                     and not topic.startswith("/devices/")
                     and msg.get("principal")
                     and "authToken" not in msg
-                    and not (
-                        msg.get("subType") == "config"
-                        and msg.get("subFolder") == "udmi"
-                        and msg.get("plane") == "control"
-                    )
                 ):
-                    principal = msg["principal"]
-                    if principal not in tokens:
-                        tokens[principal] = self._acquire_uufi_token(client, principal)
                     out_msg = dict(msg)
-                    out_msg["authToken"] = tokens[principal]
+                    out_msg["authToken"] = self._get_uufi_token(msg["principal"])
                 log_msg = (
                     {**out_msg, "authToken": "<redacted>"}
                     if isinstance(out_msg, dict) and "authToken" in out_msg
                     else out_msg
                 )
                 print(f"Publishing message to {topic}: {log_msg}", file=sys.stderr)
-                inf = client.publish(topic, json.dumps(out_msg), qos=1)
+                inf = client.publish(topic, json.dumps(out_msg), qos=1, retain=False)
                 inf.wait_for_publish(timeout=10)
         finally:
             client.loop_stop()

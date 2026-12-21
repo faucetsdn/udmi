@@ -8,11 +8,11 @@ UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$UDMI_ROOT/etc/shell_common.sh"
 
 SNAKE_RE='^[a-z][a-z0-9]*(_[a-z0-9]+)*$'
-EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
-SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9.-]+\.gserviceaccount\.com$'
-IAM_MEMBER_RE='^(serviceAccount|user|group|principal|principalSet):.+$'
+SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gserviceaccount\.com$'
 MAX_PRINCIPAL_LEN=128
 UDMI_WIRE_VERSION="1.5.7"
+VERIFY_TOKEN_TTL_SEC=300
+WRONG_AUDIENCE="uufi://wrong-audience"
 
 print_usage() {
     cat >&2 <<EOF
@@ -23,23 +23,32 @@ project_spec:
   //pubsub/<project_id>[/<namespace>]
 
 commands:
-  create <principal> [--password <pw>] [--member <iam_member>]
-  get    <principal>
+  create <principal> [--password <pw>] [--public-key <pub_pem>] [--jwks-dir <dir>]
+  get    <principal> [--jwks-dir <dir>]
   list
-  update <principal> [--password <pw>] [--member <iam_member>]
-  delete <principal> [--member <iam_member>]
-  verify <principal> [--password <pw>] [--registry <reg>] [--device <dev>]
+  update <principal> [--password <pw>] [--public-key <pub_pem>] [--remove-kid <kid>]
+                     [--jwks-dir <dir>]
+  delete <principal> [--jwks-dir <dir>]
+  verify <principal> [--password <pw>] [--signing-key <priv_pem>] [--audience <aud>]
+                     [--registry <reg>] [--device <dev>]
                      [--cafile <path>] [--cert <path>] [--key <path>]
                      [--timeout <sec>]
 
 Notes:
-  - <principal> must be a lowercase email (<local>@<domain>) or lowercase
-    snake_case identifier (max 128 chars). Its transport slug maps '@' to '~'.
-  - MQTT create/verify require --password.
-  - Pub/Sub create requires --member unless <principal> is a
-    *.gserviceaccount.com email (which binds serviceAccount:<principal>).
+  - <principal> must be a lowercase GCP service account email ending in
+    .gserviceaccount.com (required on Pub/Sub; supported on MQTT) or a lowercase
+    snake_case identifier (MQTT only), max 128 chars. Its slug maps '@' to '~'.
+  - MQTT create/verify require --password. For snake_case principals, MQTT
+    create requires --public-key (RSA >= 2048-bit PEM) and verify requires
+    --signing-key. Both flags are rejected for *.gserviceaccount.com principals.
+  - Pub/Sub always binds serviceAccount:<principal> and signs verify JWTs via
+    gcloud iam service-accounts sign-jwt.
 EOF
     exit 1
+}
+
+is_sa_principal() {
+    [[ "$1" =~ $SA_EMAIL_RE ]]
 }
 
 validate_principal() {
@@ -47,8 +56,8 @@ validate_principal() {
     if [[ -z "$p" || ${#p} -gt $MAX_PRINCIPAL_LEN ]]; then
         fail "Invalid UUFI principal '$p': must be 1..${MAX_PRINCIPAL_LEN} characters."
     fi
-    if [[ ! "$p" =~ $SNAKE_RE && ! "$p" =~ $EMAIL_RE ]]; then
-        fail "Invalid UUFI principal '$p': must be lowercase snake_case or lowercase <local>@<domain>."
+    if [[ ! "$p" =~ $SNAKE_RE && ! "$p" =~ $SA_EMAIL_RE ]]; then
+        fail "Invalid UUFI principal '$p': must be lowercase *.gserviceaccount.com email or lowercase snake_case."
     fi
 }
 
@@ -63,21 +72,67 @@ slug_to_principal() {
     printf '%s\n' "${s//\~/@}"
 }
 
-resolve_iam_member() {
+uufi_auth_py() {
+    local py="python3"
+    if [[ -x "$UDMI_ROOT/venv/bin/python3" ]]; then
+        py="$UDMI_ROOT/venv/bin/python3"
+    fi
+    PYTHONPATH="$UDMI_ROOT/common/src/main/python${PYTHONPATH:+:$PYTHONPATH}" \
+        "$py" -m udmi.common.uufi_auth "$@"
+}
+
+jwks_write_jwk() {
+    local jwks_file="$1"
+    local jwk="$2"
+    local existing='{"keys":[]}' tmp
+    mkdir -p "$(dirname "$jwks_file")"
+    if [[ -f "$jwks_file" ]]; then
+        existing=$(cat "$jwks_file")
+    fi
+    tmp=$(mktemp "${jwks_file}.tmp.XXXXXX")
+    jq --argjson k "$jwk" '.keys = ([.keys[]? | select(.kid != $k.kid)] + [$k])' \
+        <<<"$existing" > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$jwks_file"
+}
+
+jwks_remove_kid() {
+    local jwks_file="$1"
+    local kid="$2"
+    local tmp
+    [[ -f "$jwks_file" ]] || fail "JWKS file not found: $jwks_file"
+    jq -e --arg kid "$kid" '.keys[]? | select(.kid == $kid)' "$jwks_file" >/dev/null \
+        || fail "Key id '$kid' not found in $jwks_file."
+    tmp=$(mktemp "${jwks_file}.tmp.XXXXXX")
+    jq --arg kid "$kid" '.keys = [.keys[]? | select(.kid != $kid)]' "$jwks_file" > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$jwks_file"
+}
+
+sign_jwt_for_verify() {
     local principal="$1"
-    local explicit_member="$2"
-    if [[ -n "$explicit_member" ]]; then
-        if [[ ! "$explicit_member" =~ $IAM_MEMBER_RE ]]; then
-            fail "Invalid IAM member '$explicit_member': expected <type>:<id> (e.g. serviceAccount:...)."
-        fi
-        printf '%s\n' "$explicit_member"
-        return 0
+    local audience="$2"
+    local tmpdir="$3"
+    local label="$4"
+    if is_sa_principal "$principal"; then
+        local iat exp claims_file out_file
+        iat=$(date -u +%s)
+        exp=$((iat + VERIFY_TOKEN_TTL_SEC))
+        claims_file="$tmpdir/claims_${label}.json"
+        out_file="$tmpdir/signed_${label}.jwt"
+        jq -nc --arg iss "$principal" --arg aud "$audience" \
+            --argjson iat "$iat" --argjson exp "$exp" \
+            '{iss:$iss,aud:$aud,iat:$iat,exp:$exp}' > "$claims_file"
+        gcloud iam service-accounts sign-jwt \
+            --iam-account="$principal" "$claims_file" "$out_file" >/dev/null
+        tr -d '\r\n' < "$out_file"
+    else
+        uufi_auth_py sign \
+            --principal "$principal" \
+            --audience "$audience" \
+            --signing-key "$OPT_SIGNING_KEY" \
+            --ttl "$VERIFY_TOKEN_TTL_SEC"
     fi
-    if [[ "$principal" =~ $SA_EMAIL_RE ]]; then
-        printf 'serviceAccount:%s\n' "$principal"
-        return 0
-    fi
-    fail "Flag --member <iam_member> is required for non-service-account principal '$principal'."
 }
 
 make_txn_id() {
@@ -115,7 +170,11 @@ if [[ "$COMMAND" != "list" ]]; then
 fi
 
 OPT_PASSWORD=""
-OPT_MEMBER=""
+OPT_PUBLIC_KEY=""
+OPT_REMOVE_KID=""
+OPT_JWKS_DIR=""
+OPT_SIGNING_KEY=""
+OPT_AUDIENCE=""
 OPT_REGISTRY="ZZ-TRI-FECTA"
 OPT_DEVICE="AHU-1"
 OPT_CAFILE=""
@@ -128,9 +187,21 @@ while [[ $# -gt 0 ]]; do
         --password)
             [[ $# -ge 2 && -n "$2" ]] || fail "--password requires a non-empty value."
             OPT_PASSWORD="$2"; shift 2 ;;
-        --member)
-            [[ $# -ge 2 && -n "$2" ]] || fail "--member requires a non-empty value."
-            OPT_MEMBER="$2"; shift 2 ;;
+        --public-key)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--public-key requires a non-empty value."
+            OPT_PUBLIC_KEY="$2"; shift 2 ;;
+        --remove-kid)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--remove-kid requires a non-empty value."
+            OPT_REMOVE_KID="$2"; shift 2 ;;
+        --jwks-dir)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--jwks-dir requires a non-empty value."
+            OPT_JWKS_DIR="$2"; shift 2 ;;
+        --signing-key)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--signing-key requires a non-empty value."
+            OPT_SIGNING_KEY="$2"; shift 2 ;;
+        --audience)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--audience requires a non-empty value."
+            OPT_AUDIENCE="$2"; shift 2 ;;
         --registry)
             [[ $# -ge 2 && -n "$2" ]] || fail "--registry requires a non-empty value."
             OPT_REGISTRY="$2"; shift 2 ;;
@@ -182,8 +253,9 @@ fi
 # ---------------------------------------------------------------------------
 
 mqtt_init() {
-    [[ -z "$OPT_MEMBER" ]] || fail "--member is only valid for //pubsub/ project specs."
     source "$UDMI_ROOT/etc/mosquitto_ctrl.sh"
+    MQTT_JWKS_DIR="${OPT_JWKS_DIR:-${UUFI_JWKS_DIR:-${UDMI_RUN_DIR:-$UDMI_ROOT}/var/uufi_jwks}}"
+    MQTT_AUDIENCE="${OPT_AUDIENCE:-${UUFI_AUTH_AUDIENCE:-uufi://local}}"
     if [[ -n "$MQTT_PREFIX" ]]; then
         MQTT_TOPIC_ROOT="/${MQTT_PREFIX}/uufi"
         MQTT_ROLE_PREFIX="uufi_p_${MQTT_PREFIX//\//_}__"
@@ -253,7 +325,17 @@ mqtt_apply_role_acls() {
 
 mqtt_create() {
     [[ -n "$OPT_PASSWORD" ]] || fail "MQTT create requires --password <pw>."
-    local slug role
+    [[ -z "$OPT_REMOVE_KID" ]] || fail "--remove-kid is only valid for MQTT update."
+    local slug role jwk=""
+    if is_sa_principal "$PRINCIPAL"; then
+        [[ -z "$OPT_PUBLIC_KEY" ]] \
+            || fail "--public-key is not allowed for GCP service account principal '$PRINCIPAL' (keys come from Google JWKS)."
+    else
+        [[ -n "$OPT_PUBLIC_KEY" ]] \
+            || fail "MQTT create for snake_case principal '$PRINCIPAL' requires --public-key <pub_pem>."
+        jwk=$(uufi_auth_py pem-to-jwk "$OPT_PUBLIC_KEY") \
+            || fail "Invalid RSA public key '$OPT_PUBLIC_KEY'."
+    fi
     slug=$(principal_to_slug "$PRINCIPAL")
     role=$(mqtt_role_name "$slug")
     if mqtt_client_exists "$slug"; then
@@ -266,7 +348,14 @@ mqtt_create() {
     mqtt_apply_role_acls "$role" "$slug"
     mosq_ctrl createClient "$slug" -p "$OPT_PASSWORD"
     mosq_ctrl addClientRole "$slug" "$role"
-    echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}')."
+    if [[ -n "$jwk" ]]; then
+        local jwks_file="${MQTT_JWKS_DIR}/${slug}.jwks.json"
+        rm -f "$jwks_file"
+        jwks_write_jwk "$jwks_file" "$jwk"
+        echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}', kid='$(jq -r '.kid' <<<"$jwk")')."
+    else
+        echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}')."
+    fi
 }
 
 mqtt_get() {
@@ -281,6 +370,15 @@ mqtt_get() {
     echo "slug: $slug"
     echo "private_topic: ${MQTT_TOPIC_ROOT}/p/${slug}/#"
     echo "role: $role"
+    if ! is_sa_principal "$PRINCIPAL"; then
+        local jwks_file="${MQTT_JWKS_DIR}/${slug}.jwks.json"
+        echo "jwks_file: $jwks_file"
+        if [[ -f "$jwks_file" ]]; then
+            echo "kids: $(jq -r '[.keys[]?.kid] | join(",")' "$jwks_file")"
+        else
+            echo "kids: "
+        fi
+    fi
     echo "--- client ---"
     printf '%s\n' "$client_info"
     echo "--- role ---"
@@ -305,7 +403,14 @@ mqtt_list() {
 }
 
 mqtt_update() {
-    local slug role
+    local slug role jwk=""
+    if is_sa_principal "$PRINCIPAL"; then
+        [[ -z "$OPT_PUBLIC_KEY" && -z "$OPT_REMOVE_KID" ]] \
+            || fail "--public-key/--remove-kid are not allowed for GCP service account principal '$PRINCIPAL'."
+    elif [[ -n "$OPT_PUBLIC_KEY" ]]; then
+        jwk=$(uufi_auth_py pem-to-jwk "$OPT_PUBLIC_KEY") \
+            || fail "Invalid RSA public key '$OPT_PUBLIC_KEY'."
+    fi
     slug=$(principal_to_slug "$PRINCIPAL")
     role=$(mqtt_role_name "$slug")
     mqtt_client_exists "$slug" \
@@ -320,6 +425,13 @@ mqtt_update() {
     if ! mosq_ctrl getClient "$slug" | grep -qF "$role"; then
         mosq_ctrl addClientRole "$slug" "$role"
     fi
+    local jwks_file="${MQTT_JWKS_DIR}/${slug}.jwks.json"
+    if [[ -n "$jwk" ]]; then
+        jwks_write_jwk "$jwks_file" "$jwk"
+    fi
+    if [[ -n "$OPT_REMOVE_KID" ]]; then
+        jwks_remove_kid "$jwks_file" "$OPT_REMOVE_KID"
+    fi
     echo "Updated MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
 }
 
@@ -333,11 +445,21 @@ mqtt_delete() {
     if mqtt_role_exists "$role"; then
         mosq_ctrl deleteRole "$role"
     fi
+    rm -f "${MQTT_JWKS_DIR}/${slug}.jwks.json"
     echo "Deleted MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
 }
 
 mqtt_verify() {
     [[ -n "$OPT_PASSWORD" ]] || fail "MQTT verify requires --password <pw>."
+    if is_sa_principal "$PRINCIPAL"; then
+        [[ -z "$OPT_SIGNING_KEY" ]] \
+            || fail "--signing-key is not allowed for GCP service account principal '$PRINCIPAL'."
+    else
+        [[ -n "$OPT_SIGNING_KEY" ]] \
+            || fail "MQTT verify for snake_case principal '$PRINCIPAL' requires --signing-key <priv_pem>."
+        [[ -f "$OPT_SIGNING_KEY" ]] \
+            || fail "Signing key not found: $OPT_SIGNING_KEY"
+    fi
     local slug role client_info role_info
     slug=$(principal_to_slug "$PRINCIPAL")
     role=$(mqtt_role_name "$slug")
@@ -383,7 +505,11 @@ mqtt_verify() {
     : > "$hs_out"
     : > "$l2_out"
 
-    # 1. Layer 1 session query -> receive opaque auth.token (never logged)
+    local auth_token wrong_aud_token
+    auth_token=$(sign_jwt_for_verify "$PRINCIPAL" "$MQTT_AUDIENCE" "$tmpdir" "valid")
+    wrong_aud_token=$(sign_jwt_for_verify "$PRINCIPAL" "$WRONG_AUDIENCE" "$tmpdir" "wrong_aud")
+
+    # 1. Authenticated config/udmi readiness query (must strip authToken and omit content.auth)
     local hs_topic="${MQTT_TOPIC_ROOT}/p/${slug}/c/config/udmi"
     local hs_txn ts hs_msg
     hs_txn=$(make_txn_id "hs")
@@ -394,8 +520,9 @@ mqtt_verify() {
 
     ts=$(now_utc)
     hs_msg=$(jq -nc \
-        --arg txn "$hs_txn" --arg ts "$ts" --arg p "$PRINCIPAL" --arg ver "$UDMI_WIRE_VERSION" \
-        '{plane:"control",subType:"config",subFolder:"udmi",transactionId:$txn,publishTime:$ts,source:"uufi_principal",principal:$p,content:{version:$ver,timestamp:$ts,control:{action:"query"}}}')
+        --arg txn "$hs_txn" --arg ts "$ts" --arg p "$PRINCIPAL" \
+        --arg ver "$UDMI_WIRE_VERSION" --arg tok "$auth_token" \
+        '{plane:"control",subType:"config",subFolder:"udmi",transactionId:$txn,publishTime:$ts,source:"uufi_principal",principal:$p,authToken:$tok,content:{version:$ver,timestamp:$ts,control:{action:"query"}}}')
     "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_hsp_$$" -t "$hs_topic" -m "$hs_msg"
 
     local hs_reply="" i
@@ -408,27 +535,27 @@ mqtt_verify() {
     wait "$hs_pid" 2>/dev/null || true
     hs_pid=""
     _UUFI_VERIFY_HS_PID=""
-    [[ -n "$hs_reply" ]] || fail "Timed out waiting for UUFI session query reply on $hs_topic."
+    [[ -n "$hs_reply" ]] || fail "Timed out waiting for authenticated UUFI config/udmi reply on $hs_topic."
 
-    local r_plane r_prin r_has_tok auth_token expires_at
+    local r_plane r_prin r_has_tok r_has_auth
     r_plane=$(jq -r '.plane // empty' <<<"$hs_reply")
     r_prin=$(jq -r '.principal // empty' <<<"$hs_reply")
     r_has_tok=$(jq -r 'has("authToken")' <<<"$hs_reply")
-    auth_token=$(jq -r '.content.auth.token // empty' <<<"$hs_reply")
-    expires_at=$(jq -r '.content.auth.expires_at // empty' <<<"$hs_reply")
+    r_has_auth=$(jq -r '.content | has("auth")' <<<"$hs_reply")
     [[ "$r_plane" == "data" && "$r_prin" == "$PRINCIPAL" ]] \
         || fail "Unexpected session reply headers (plane='$r_plane', principal='$r_prin')."
     [[ "$r_has_tok" == "false" ]] \
         || fail "Outbound session reply leaked envelope.authToken."
-    [[ -n "$auth_token" && -n "$expires_at" ]] \
-        || fail "Session reply missing content.auth.token or content.auth.expires_at."
-    echo "PASS: Layer 1 session query issued auth token (expires_at=$expires_at, token redacted)."
+    [[ "$r_has_auth" == "false" ]] \
+        || fail "Outbound session reply unexpectedly contained content.auth."
+    echo "PASS: Authenticated config/udmi query succeeded (no authToken or content.auth in reply)."
 
-    # 2. Layer 2 probes: missing, forged, mismatched-principal (must silent-drop), then valid
+    # 2. Resource probes: missing, forged, wrong-audience, mismatched-principal (silent drop), then valid
     local l2_topic="${MQTT_TOPIC_ROOT}/p/${slug}/r/${OPT_REGISTRY}/d/${OPT_DEVICE}/c/config/pointset"
-    local txn_missing txn_forged txn_mismatch txn_valid other_principal
+    local txn_missing txn_forged txn_wrong_aud txn_mismatch txn_valid other_principal
     txn_missing=$(make_txn_id "missing")
     txn_forged=$(make_txn_id "forged")
+    txn_wrong_aud=$(make_txn_id "wrongaud")
     txn_mismatch=$(make_txn_id "mismatch")
     txn_valid=$(make_txn_id "valid")
     other_principal="uufi_verify_other"
@@ -440,13 +567,16 @@ mqtt_verify() {
     sleep 1
 
     ts=$(now_utc)
-    local msg_missing msg_forged msg_mismatch msg_valid
+    local msg_missing msg_forged msg_wrong_aud msg_mismatch msg_valid
     msg_missing=$(jq -nc \
         --arg txn "$txn_missing" --arg ts "$ts" --arg p "$PRINCIPAL" \
         --arg reg "$OPT_REGISTRY" --arg dev "$OPT_DEVICE" --arg ver "$UDMI_WIRE_VERSION" \
         '{plane:"control",subType:"config",subFolder:"pointset",deviceRegistryId:$reg,deviceId:$dev,transactionId:$txn,publishTime:$ts,source:"uufi_principal",principal:$p,content:{version:$ver,timestamp:$ts,control:{action:"query"}}}')
     msg_forged=$(jq -nc --argjson base "$msg_missing" --arg txn "$txn_forged" \
         '$base + {transactionId:$txn, authToken:"forged.invalid.token"}')
+    msg_wrong_aud=$(jq -nc --argjson base "$msg_missing" --arg txn "$txn_wrong_aud" \
+        --arg tok "$wrong_aud_token" \
+        '$base + {transactionId:$txn, authToken:$tok}')
     msg_mismatch=$(jq -nc --argjson base "$msg_missing" --arg txn "$txn_mismatch" \
         --arg other "$other_principal" --arg tok "$auth_token" \
         '$base + {transactionId:$txn, principal:$other, authToken:$tok}')
@@ -455,8 +585,9 @@ mqtt_verify() {
 
     "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p1_$$" -t "$l2_topic" -m "$msg_missing"
     "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p2_$$" -t "$l2_topic" -m "$msg_forged"
-    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p3_$$" -t "$l2_topic" -m "$msg_mismatch"
-    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p4_$$" -t "$l2_topic" -m "$msg_valid"
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p3_$$" -t "$l2_topic" -m "$msg_wrong_aud"
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p4_$$" -t "$l2_topic" -m "$msg_mismatch"
+    "$MOSQUITTO_PUB" "${mqtt_args[@]}" -i "verify_${slug}_p5_$$" -t "$l2_topic" -m "$msg_valid"
 
     local valid_reply=""
     for ((i = 0; i < OPT_TIMEOUT * 5; i++)); do
@@ -464,16 +595,16 @@ mqtt_verify() {
         [[ -z "$valid_reply" ]] || break
         sleep 0.2
     done
-    [[ -n "$valid_reply" ]] || fail "Timed out waiting for authenticated Layer 2 reply on $l2_topic."
+    [[ -n "$valid_reply" ]] || fail "Timed out waiting for authenticated config/pointset reply on $l2_topic."
 
     local v_has_tok v_cat
     v_has_tok=$(jq -r 'has("authToken")' <<<"$valid_reply")
     v_cat=$(jq -r '.content.control.status.category // empty' <<<"$valid_reply")
-    [[ "$v_has_tok" == "false" ]] || fail "Outbound Layer 2 reply leaked envelope.authToken."
+    [[ "$v_has_tok" == "false" ]] || fail "Outbound config/pointset reply leaked envelope.authToken."
     [[ "$v_cat" != "system.auth.fail" ]] || fail "Valid authToken was rejected with system.auth.fail."
-    echo "PASS: Authenticated Layer 2 request accepted and authToken stripped from reply."
+    echo "PASS: Authenticated config/pointset request accepted and authToken stripped from reply."
 
-    # Quiet window to ensure the three invalid probes were silently dropped.
+    # Quiet window to ensure the invalid probes were silently dropped.
     sleep 2
     kill "$l2_pid" 2>/dev/null || true
     wait "$l2_pid" 2>/dev/null || true
@@ -481,13 +612,13 @@ mqtt_verify() {
     _UUFI_VERIFY_L2_PID=""
 
     local bad_label bad_txn bad_hit
-    for pair in "missing:$txn_missing" "forged:$txn_forged" "mismatched-principal:$txn_mismatch"; do
+    for pair in "missing:$txn_missing" "forged:$txn_forged" "wrong-audience:$txn_wrong_aud" "mismatched-principal:$txn_mismatch"; do
         bad_label="${pair%%:*}"
         bad_txn="${pair#*:}"
         bad_hit=$(jq -c --arg txn "$bad_txn" 'select(.source == "udmis" and .transactionId == $txn)' "$l2_out" 2>/dev/null | head -n 1 || true)
         [[ -z "$bad_hit" ]] || fail "Expected silent drop for $bad_label authToken probe, but got a reply."
     done
-    echo "PASS: Missing, forged, and mismatched-principal Layer 2 probes were silently dropped."
+    echo "PASS: Missing, forged, wrong-audience, and mismatched-principal probes were silently dropped."
 }
 
 # ---------------------------------------------------------------------------
@@ -496,10 +627,18 @@ mqtt_verify() {
 
 ps_init() {
     [[ -z "$OPT_PASSWORD" ]] || fail "--password is only valid for //mqtt/ project specs."
+    [[ -z "$OPT_PUBLIC_KEY" ]] || fail "--public-key is only valid for //mqtt/ project specs."
+    [[ -z "$OPT_REMOVE_KID" ]] || fail "--remove-kid is only valid for //mqtt/ project specs."
+    [[ -z "$OPT_JWKS_DIR" ]] || fail "--jwks-dir is only valid for //mqtt/ project specs."
+    [[ -z "$OPT_SIGNING_KEY" ]] || fail "--signing-key is only valid for //mqtt/ project specs."
+    if [[ -n "$PRINCIPAL" ]] && ! is_sa_principal "$PRINCIPAL"; then
+        fail "Pub/Sub UUFI principals must be canonical *.gserviceaccount.com emails (got '$PRINCIPAL')."
+    fi
     PS_PREFIX="${PS_NAMESPACE:+${PS_NAMESPACE}~}"
     PS_IN_TOPIC="${PS_PREFIX}udmi_uufi"
     PS_OUT_TOPIC="${PS_PREFIX}udmi_uufi_out"
     PS_SUB_PREFIX="${PS_PREFIX}udmi_uufi+"
+    PS_AUDIENCE="${OPT_AUDIENCE:-${UUFI_AUTH_AUDIENCE:-uufi://${PS_PROJECT}/${PS_IN_TOPIC}}}"
 }
 
 ps_sub_name() {
@@ -534,7 +673,7 @@ ps_create() {
     slug=$(principal_to_slug "$PRINCIPAL")
     sub=$(ps_sub_name "$slug")
     filter=$(ps_filter "$PRINCIPAL")
-    member=$(resolve_iam_member "$PRINCIPAL" "$OPT_MEMBER")
+    member="serviceAccount:${PRINCIPAL}"
 
     gcloud --project="$PS_PROJECT" pubsub topics describe "$PS_IN_TOPIC" >/dev/null \
         || fail "Inbound Pub/Sub topic '$PS_IN_TOPIC' not found in project '$PS_PROJECT'."
@@ -605,30 +744,26 @@ ps_update() {
         || fail "Pub/Sub subscription '$sub' not found in project '$PS_PROJECT'."
     ps_check_sub_shape "$sub" "$sub_json"
 
-    if [[ -n "$OPT_MEMBER" || "$PRINCIPAL" =~ $SA_EMAIL_RE ]]; then
-        member=$(resolve_iam_member "$PRINCIPAL" "$OPT_MEMBER")
-        iam_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
-        gcloud --project="$PS_PROJECT" pubsub topics add-iam-policy-binding "$PS_IN_TOPIC" \
-            --member="$member" \
-            --role="roles/pubsub.publisher" >/dev/null
-        gcloud --project="$PS_PROJECT" pubsub subscriptions add-iam-policy-binding "$sub" \
-            --member="$member" \
+    member="serviceAccount:${PRINCIPAL}"
+    iam_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
+    gcloud --project="$PS_PROJECT" pubsub topics add-iam-policy-binding "$PS_IN_TOPIC" \
+        --member="$member" \
+        --role="roles/pubsub.publisher" >/dev/null
+    gcloud --project="$PS_PROJECT" pubsub subscriptions add-iam-policy-binding "$sub" \
+        --member="$member" \
+        --role="roles/pubsub.subscriber" >/dev/null
+    while IFS= read -r old_member; do
+        [[ -n "$old_member" && "$old_member" != "$member" ]] || continue
+        gcloud --project="$PS_PROJECT" pubsub subscriptions remove-iam-policy-binding "$sub" \
+            --member="$old_member" \
             --role="roles/pubsub.subscriber" >/dev/null
-        while IFS= read -r old_member; do
-            [[ -n "$old_member" && "$old_member" != "$member" ]] || continue
-            gcloud --project="$PS_PROJECT" pubsub subscriptions remove-iam-policy-binding "$sub" \
+        if ! ps_member_used_by_other_sub "$old_member" "$sub"; then
+            gcloud --project="$PS_PROJECT" pubsub topics remove-iam-policy-binding "$PS_IN_TOPIC" \
                 --member="$old_member" \
-                --role="roles/pubsub.subscriber" >/dev/null
-            if ! ps_member_used_by_other_sub "$old_member" "$sub"; then
-                gcloud --project="$PS_PROJECT" pubsub topics remove-iam-policy-binding "$PS_IN_TOPIC" \
-                    --member="$old_member" \
-                    --role="roles/pubsub.publisher" >/dev/null || true
-            fi
-        done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$iam_json")
-        echo "Updated Pub/Sub UUFI principal '$PRINCIPAL' (subscription='$sub', member='$member')."
-    else
-        echo "Verified Pub/Sub UUFI principal '$PRINCIPAL' subscription '$sub' (no --member change)."
-    fi
+                --role="roles/pubsub.publisher" >/dev/null || true
+        fi
+    done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$iam_json")
+    echo "Updated Pub/Sub UUFI principal '$PRINCIPAL' (subscription='$sub', member='$member')."
 }
 
 ps_delete() {
@@ -639,13 +774,10 @@ ps_delete() {
         || fail "Pub/Sub subscription '$sub' not found in project '$PS_PROJECT'."
     iam_json=$(gcloud --project="$PS_PROJECT" pubsub subscriptions get-iam-policy "$sub" --format=json)
 
-    local -a members=()
+    local -a members=("serviceAccount:${PRINCIPAL}")
     while IFS= read -r member; do
         [[ -n "$member" ]] && members+=("$member")
     done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$iam_json")
-    if [[ -n "$OPT_MEMBER" ]]; then
-        members+=("$(resolve_iam_member "$PRINCIPAL" "$OPT_MEMBER")")
-    fi
 
     gcloud --project="$PS_PROJECT" pubsub subscriptions delete "$sub" --quiet
     local seen=" "
@@ -691,37 +823,44 @@ ps_verify() {
     in_iam=$(gcloud --project="$PS_PROJECT" pubsub topics get-iam-policy "$PS_IN_TOPIC" --format=json)
     out_iam=$(gcloud --project="$PS_PROJECT" pubsub topics get-iam-policy "$PS_OUT_TOPIC" --format=json)
 
+    local expected_member="serviceAccount:${PRINCIPAL}"
+    jq -e --arg m "$expected_member" \
+        '.bindings[]? | select(.role == "roles/pubsub.publisher") | .members[]? | select(. == $m)' \
+        <<<"$in_iam" >/dev/null \
+        || fail "Member '$expected_member' is missing roles/pubsub.publisher on inbound topic '$PS_IN_TOPIC'."
     while IFS= read -r member; do
         [[ -n "$member" ]] || continue
         if jq -e --arg m "$member" \
-            '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]? | select(. == $m)' \
+            '.bindings[]? | select(.role != "roles/pubsub.publisher") | .members[]? | select(. == $m)' \
             <<<"$in_iam" >/dev/null; then
-            fail "Member '$member' must not hold roles/pubsub.subscriber on inbound topic '$PS_IN_TOPIC'."
+            fail "Member '$member' must hold only roles/pubsub.publisher on inbound topic '$PS_IN_TOPIC'."
         fi
         if jq -e --arg m "$member" \
             '.bindings[]? | .members[]? | select(. == $m)' \
             <<<"$out_iam" >/dev/null; then
             fail "Member '$member' must not hold direct IAM bindings on outbound topic '$PS_OUT_TOPIC'."
         fi
-    done < <(jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$sub_iam")
+    done < <( { printf '%s\n' "$expected_member"; jq -r '.bindings[]? | select(.role == "roles/pubsub.subscriber") | .members[]?' <<<"$sub_iam"; } | sort -u )
     echo "PASS: Pub/Sub subscription topic, filter, and IAM isolation verified for '$PRINCIPAL'."
 
-    local tmpdir out_file run_tag ts body
+    local tmpdir out_file run_tag ts body auth_token wrong_aud_token
     tmpdir=$(mktemp -d)
     _UUFI_VERIFY_TMPDIR="$tmpdir"
     trap '[[ -z "${_UUFI_VERIFY_TMPDIR:-}" ]] || rm -rf "$_UUFI_VERIFY_TMPDIR"' EXIT
     out_file="$tmpdir/pulled.jsonl"
     : > "$out_file"
+    auth_token=$(sign_jwt_for_verify "$PRINCIPAL" "$PS_AUDIENCE" "$tmpdir" "valid")
+    wrong_aud_token=$(sign_jwt_for_verify "$PRINCIPAL" "$WRONG_AUDIENCE" "$tmpdir" "wrong_aud")
     run_tag=$(make_txn_id "ps")
     ts=$(now_utc)
     body=$(jq -nc --arg ts "$ts" --arg ver "$UDMI_WIRE_VERSION" \
         '{version:$ver,timestamp:$ts,control:{action:"query"}}')
 
-    # 1. Layer 1 session query
+    # 1. Authenticated config/udmi readiness query
     local hs_txn="${run_tag}-hs"
     gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" \
         --message="$body" \
-        --attribute="plane=control,subType=config,subFolder=udmi,principal=${PRINCIPAL},source=uufi_principal,transactionId=${hs_txn},publishTime=${ts}" >/dev/null
+        --attribute="plane=control,subType=config,subFolder=udmi,principal=${PRINCIPAL},source=uufi_principal,transactionId=${hs_txn},publishTime=${ts},authToken=${auth_token}" >/dev/null
 
     local hs_msg="" deadline=$((SECONDS + OPT_TIMEOUT))
     while (( SECONDS < deadline )); do
@@ -730,31 +869,33 @@ ps_verify() {
         [[ -z "$hs_msg" ]] || break
         sleep 1
     done
-    [[ -n "$hs_msg" ]] || fail "Timed out waiting for UUFI session query reply on subscription '$sub'."
+    [[ -n "$hs_msg" ]] || fail "Timed out waiting for authenticated UUFI config/udmi reply on subscription '$sub'."
 
-    local hs_has_tok hs_data auth_token expires_at
+    local hs_has_tok hs_data hs_has_auth
     hs_has_tok=$(jq -r '.attributes | has("authToken")' <<<"$hs_msg")
     [[ "$hs_has_tok" == "false" ]] || fail "Outbound session reply leaked authToken attribute."
     hs_data=$(jq -r '.data // empty' <<<"$hs_msg" | base64 -d)
-    auth_token=$(jq -r '.auth.token // empty' <<<"$hs_data")
-    expires_at=$(jq -r '.auth.expires_at // empty' <<<"$hs_data")
-    [[ -n "$auth_token" && -n "$expires_at" ]] \
-        || fail "Session reply missing auth.token or auth.expires_at."
-    echo "PASS: Layer 1 session query issued auth token (expires_at=$expires_at, token redacted)."
+    hs_has_auth=$(jq -r 'has("auth")' <<<"$hs_data")
+    [[ "$hs_has_auth" == "false" ]] \
+        || fail "Outbound session reply unexpectedly contained auth block."
+    echo "PASS: Authenticated config/udmi query succeeded (no authToken or auth block in reply)."
 
-    # 2. Layer 2 probes: missing, forged, mismatched-principal (silent drop), then valid
+    # 2. Resource probes: missing, forged, wrong-audience, mismatched-principal (silent drop), then valid
     local txn_missing="${run_tag}-missing"
     local txn_forged="${run_tag}-forged"
+    local txn_wrong_aud="${run_tag}-wrongaud"
     local txn_mismatch="${run_tag}-mismatch"
     local txn_valid="${run_tag}-valid"
-    local other_principal="uufi_verify_other"
-    [[ "$PRINCIPAL" != "$other_principal" ]] || other_principal="uufi_verify_alt"
+    local other_principal="uufi-verify-other@example.iam.gserviceaccount.com"
+    [[ "$PRINCIPAL" != "$other_principal" ]] || other_principal="uufi-verify-alt@example.iam.gserviceaccount.com"
     local base_attrs="plane=control,subType=config,subFolder=pointset,deviceRegistryId=${OPT_REGISTRY},deviceId=${OPT_DEVICE},source=uufi_principal,publishTime=${ts}"
 
     gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
         --attribute="${base_attrs},principal=${PRINCIPAL},transactionId=${txn_missing}" >/dev/null
     gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
         --attribute="${base_attrs},principal=${PRINCIPAL},transactionId=${txn_forged},authToken=forged.invalid.token" >/dev/null
+    gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
+        --attribute="${base_attrs},principal=${PRINCIPAL},transactionId=${txn_wrong_aud},authToken=${wrong_aud_token}" >/dev/null
     gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
         --attribute="${base_attrs},principal=${other_principal},transactionId=${txn_mismatch},authToken=${auth_token}" >/dev/null
     gcloud --project="$PS_PROJECT" pubsub topics publish "$PS_IN_TOPIC" --message="$body" \
@@ -768,25 +909,25 @@ ps_verify() {
         [[ -z "$valid_msg" ]] || break
         sleep 1
     done
-    [[ -n "$valid_msg" ]] || fail "Timed out waiting for authenticated Layer 2 reply on subscription '$sub'."
+    [[ -n "$valid_msg" ]] || fail "Timed out waiting for authenticated config/pointset reply on subscription '$sub'."
 
     local v_has_tok v_cat
     v_has_tok=$(jq -r '.attributes | has("authToken")' <<<"$valid_msg")
     v_cat=$(jq -r '.data // empty' <<<"$valid_msg" | base64 -d | jq -r '.control.status.category // empty')
-    [[ "$v_has_tok" == "false" ]] || fail "Outbound Layer 2 reply leaked authToken attribute."
+    [[ "$v_has_tok" == "false" ]] || fail "Outbound config/pointset reply leaked authToken attribute."
     [[ "$v_cat" != "system.auth.fail" ]] || fail "Valid authToken was rejected with system.auth.fail."
-    echo "PASS: Authenticated Layer 2 request accepted and authToken stripped from reply."
+    echo "PASS: Authenticated config/pointset request accepted and authToken stripped from reply."
 
     sleep 2
     ps_pull_matching "$sub" "$run_tag" "$out_file"
     local pair bad_label bad_txn bad_hit
-    for pair in "missing:$txn_missing" "forged:$txn_forged" "mismatched-principal:$txn_mismatch"; do
+    for pair in "missing:$txn_missing" "forged:$txn_forged" "wrong-audience:$txn_wrong_aud" "mismatched-principal:$txn_mismatch"; do
         bad_label="${pair%%:*}"
         bad_txn="${pair#*:}"
         bad_hit=$(jq -c --arg txn "$bad_txn" 'select(.attributes.transactionId == $txn)' "$out_file" | head -n 1 || true)
         [[ -z "$bad_hit" ]] || fail "Expected silent drop for $bad_label authToken probe, but got a reply."
     done
-    echo "PASS: Missing, forged, and mismatched-principal Layer 2 probes were silently dropped."
+    echo "PASS: Missing, forged, wrong-audience, and mismatched-principal probes were silently dropped."
 }
 
 # ---------------------------------------------------------------------------

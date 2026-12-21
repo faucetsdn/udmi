@@ -6,9 +6,20 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
-import time
 from urllib.parse import urlparse
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_COMMON_PY = os.path.join(_REPO_ROOT, "common", "src", "main", "python")
+if os.path.exists(_COMMON_PY) and _COMMON_PY not in sys.path:
+  sys.path.insert(0, _COMMON_PY)
+
+from udmi.common.uufi_auth import (  # pylint: disable=wrong-import-position,import-error
+    AUDIENCE_ENV,
+    DEFAULT_MQTT_AUDIENCE,
+    SIGNING_KEY_ENV,
+    parse_ttl_env,
+    sign_jwt_local,
+)
 
 # Usage: bin/site_trigger <action> <site_path> <device_id> <blob_id> <version>
 #                         [conn_spec]
@@ -131,11 +142,10 @@ payload = {
     }
 }
 
-# Build shared MQTT auth/TLS arguments for handshake and publish
+# Build shared MQTT auth/TLS arguments for publish
 principal = "site_trigger"
 prefix = url.path.strip("/") if (url.path and url.path != "/") else ""
 uufi_root = f"/{prefix}/uufi" if prefix else "/uufi"
-hs_topic = f"{uufi_root}/p/{principal}/c/config/udmi"
 topic = (
     f"{uufi_root}/p/{principal}/r/{registry_id}/d/{device_id}/c/model/system"
 )
@@ -180,67 +190,20 @@ client_key = os.path.join(site_path, "reflector", "rsa_private.pem")
 if os.path.exists(client_key):
   common_args.extend(["--key", client_key])
 
-# Acquire a short-lived UUFI authToken via the config/udmi session query.
-hs_txn = f"TXN-HS-{os.urandom(4).hex()}"
-hs_msg = {
-    "plane": "control",
-    "subType": "config",
-    "subFolder": "udmi",
-    "transactionId": hs_txn,
-    "publishTime": now_utc_str,
-    "source": principal,
-    "principal": principal,
-    "content": {
-        "version": "1.5.7",
-        "timestamp": now_utc_str,
-        "control": {"action": "query"},
-    },
-}
-auth_token = None
-with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as hs_file:
-  sub_cmd = [
-      "mosquitto_sub", *common_args, "-i", f"site_trigger_hs_{os.getpid()}",
-      "-t", hs_topic, "-F", "%p",
-  ]
-  with subprocess.Popen(sub_cmd, stdout=hs_file) as sub_proc:
-    try:
-      time.sleep(1)
-      subprocess.run(
-          ["mosquitto_pub", *common_args,
-           "-i", f"site_trigger_hsp_{os.getpid()}",
-           "-t", hs_topic, "-m", json.dumps(hs_msg)],
-          check=True,
-      )
-      deadline = time.monotonic() + 15.0
-      while time.monotonic() < deadline and not auth_token:
-        hs_file.seek(0)
-        for line in hs_file:
-          try:
-            frame = json.loads(line)
-          except json.JSONDecodeError:
-            continue
-          if (frame.get("source") == "udmis"
-              and frame.get("transactionId") == hs_txn):
-            content = frame.get("content") or {}
-            auth_token = content.get("auth", {}).get("token")
-            break
-        if not auth_token:
-          time.sleep(0.2)
-    finally:
-      sub_proc.terminate()
-      try:
-        sub_proc.wait(timeout=5)
-      except subprocess.TimeoutExpired:
-        sub_proc.kill()
-
-if not auth_token:
-  print(
-      f"Error: Timed out acquiring UUFI authToken on {hs_topic}",
-      file=sys.stderr,
+# Sign a short-lived RS256 UUFI authToken using UUFI_SIGNING_KEY.
+signing_key = os.environ.get(SIGNING_KEY_ENV, "").strip()
+if not signing_key:
+  sys.exit(
+      f"Error: {SIGNING_KEY_ENV} environment variable is required to sign "
+      f"UUFI authToken for principal '{principal}'."
   )
-  sys.exit(1)
-
-payload["authToken"] = auth_token
+audience = os.environ.get(AUDIENCE_ENV, "").strip() or DEFAULT_MQTT_AUDIENCE
+try:
+  payload["authToken"] = sign_jwt_local(
+      principal, audience, signing_key, ttl_sec=parse_ttl_env()
+  )
+except (OSError, ValueError) as e:
+  sys.exit(f"Error: Failed to sign UUFI authToken: {e}")
 
 # Use mosquitto_pub to publish the message
 cmd = ["mosquitto_pub", *common_args, "-t", topic, "-m", json.dumps(payload)]

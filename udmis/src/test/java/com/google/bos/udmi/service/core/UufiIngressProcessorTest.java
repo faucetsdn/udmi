@@ -17,6 +17,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.bos.udmi.service.access.IotAccessProvider.ConfigUpdateResult;
+import com.google.bos.udmi.service.core.UufiAuthenticator.JwksResponse;
 import com.google.bos.udmi.service.messaging.MessageDispatcher;
 import com.google.bos.udmi.service.messaging.impl.LocalMessagePipe;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.Bundle;
@@ -24,9 +25,12 @@ import com.google.bos.udmi.service.messaging.impl.MessageDispatcherImpl;
 import com.google.bos.udmi.service.pod.ContainerBase;
 import com.google.bos.udmi.service.pod.UdmiServicePod;
 import com.google.udmi.util.JsonUtil;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.AbstractMap.SimpleEntry;
@@ -60,12 +64,53 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
   private static final String DEV = "AHU-1";
   private static final String TS = "2026-12-05T10:00:00Z";
   private static final String CLIENT_PRINCIPAL = "client_1";
-  private static final String PS_PRINCIPAL = "app_ctrl@example.com";
-  private static final byte[] TEST_KEY =
-      "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
+  private static final String PS_PRINCIPAL = "app-ctrl@proj.iam.gserviceaccount.com";
+  private static final String TEST_AUDIENCE = "uufi://test";
+  private static final String TEST_KID = "test-kid-1";
   private static final Instant TEST_NOW = Instant.parse("2026-12-05T10:00:00Z");
-  private static final UufiAuthenticator TEST_AUTH =
-      new UufiAuthenticator(TEST_KEY, Clock.fixed(TEST_NOW, ZoneOffset.UTC));
+  private static final KeyPair TEST_KEY_PAIR = generateTestKeyPair();
+  private static final UufiAuthenticator TEST_AUTH = createTestAuthenticator();
+
+  private static KeyPair generateTestKeyPair() {
+    try {
+      KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+      gen.initialize(2048);
+      return gen.generateKeyPair();
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static UufiAuthenticator createTestAuthenticator() {
+    try {
+      String jwks = UufiAuthenticatorTest.toJwksJson(List.of(
+          UufiAuthenticatorTest.toPublicJwk(TEST_KID, (RSAPublicKey) TEST_KEY_PAIR.getPublic())));
+      Path jwksDir = Files.createTempDirectory("uufi_ingress_test_jwks");
+      jwksDir.toFile().deleteOnExit();
+      Path clientFile = jwksDir.resolve(CLIENT_PRINCIPAL + ".jwks.json");
+      Files.writeString(clientFile, jwks);
+      clientFile.toFile().deleteOnExit();
+      return UufiAuthenticator.fromConfig(
+          Map.of(
+              UufiAuthenticator.AUDIENCE_ENV, TEST_AUDIENCE,
+              UufiAuthenticator.ALLOWED_PRINCIPALS_ENV, PS_PRINCIPAL,
+              UufiAuthenticator.JWKS_DIR_ENV, jwksDir.toString()),
+          false,
+          Clock.fixed(TEST_NOW, ZoneOffset.UTC),
+          uri -> new JwksResponse(jwks, "public, max-age=600"));
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static String mintTestToken(String principal) {
+    return mintTestToken(principal, TEST_AUDIENCE, TEST_NOW.getEpochSecond(), 300);
+  }
+
+  private static String mintTestToken(String principal, String audience, long iat, long ttlSec) {
+    return UufiAuthenticatorTest.signJwt(
+        TEST_KEY_PAIR.getPrivate(), TEST_KID, principal, audience, iat, iat + ttlSec);
+  }
 
   @Override
   protected ProcessorBase getProcessor(EndpointConfiguration config,
@@ -149,11 +194,8 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     }
     if (principal != null) {
       frame.put("principal", principal);
-      boolean isSessionQuery = "control".equals(plane)
-          && "config".equals(type) && "udmi".equals(folder);
-      if (!isSessionQuery && !"udmis".equals(source)
-          && UufiAuthenticator.isCanonicalPrincipal(principal)) {
-        frame.put("authToken", TEST_AUTH.mint(principal).token());
+      if (!"udmis".equals(source) && UufiAuthenticator.isCanonicalPrincipal(principal)) {
+        frame.put("authToken", mintTestToken(principal));
       }
     }
     if (source != null) {
@@ -264,13 +306,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     assertNotNull(body.get("timestamp"));
     assertNull(ok.getKey().authToken);
     assertFalse(ok.getValue().containsKey("authToken"));
-    Map<String, Object> auth = (Map<String, Object>) body.get("auth");
-    assertNotNull(auth, "Session query reply must include auth block");
-    String issuedToken = (String) auth.get("token");
-    assertNotNull(issuedToken);
-    assertNotNull(auth.get("expires_at"));
-    assertEquals(UufiAuthenticator.Status.VALID,
-        TEST_AUTH.verify(issuedToken, CLIENT_PRINCIPAL).status());
+    assertFalse(body.containsKey("auth"), "Session query reply must not include auth block");
 
     Map<String, Object> badRegCtrl =
         (Map<String, Object>) ((Map<String, Object>) replies.get("UUFI:sess-bad-reg")
@@ -322,7 +358,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
               + "\"deviceRegistryId\":\"ZZ-TRI-FECTA\",\"deviceId\":\"AHU-1\","
               + "\"subSetKey\":\"zone_temp\",\"transactionId\":\"UUFI:w4-null\","
               + "\"principal\":\"" + CLIENT_PRINCIPAL + "\",\"source\":\"c1\","
-              + "\"authToken\":\"" + TEST_AUTH.mint(CLIENT_PRINCIPAL).token() + "\","
+              + "\"authToken\":\"" + mintTestToken(CLIENT_PRINCIPAL) + "\","
               + "\"publishTime\":\"" + TS + "\",\"content\":{\"set_value\":null}}",
           "UUFI:w4-null");
 
@@ -567,22 +603,36 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
       evEnv.deviceRegistryId = REG;
       evEnv.deviceId = DEV;
       evEnv.principal = PS_PRINCIPAL;
-      evEnv.authToken = TEST_AUTH.mint(PS_PRINCIPAL).token();
+      evEnv.authToken = mintTestToken(PS_PRINCIPAL);
       evEnv.source = "app-ctrl";
       evEnv.transactionId = "UUFI:ps-ev-1";
       evEnv.publishTime = JsonUtil.getDate(TS);
       clientPub.publishBundle(new Bundle(evEnv, MessageDispatcher.rawString(
           "{\"version\":\"1.5.7\",\"timestamp\":\"" + TS + "\",\"points\":{}}")));
 
-      // Missing required publishTime on PubSub rejected (transport parity)
+      // Missing required publishTime on PubSub rejected (still requires authToken)
       Envelope missingTs = new Envelope();
       missingTs.plane = "control";
       missingTs.subType = SubType.CONFIG;
       missingTs.subFolder = SubFolder.UDMI;
       missingTs.principal = PS_PRINCIPAL;
+      missingTs.authToken = mintTestToken(PS_PRINCIPAL);
       missingTs.source = "app-ctrl";
       missingTs.transactionId = "UUFI:ps-no-ts";
       clientPub.publishBundle(new Bundle(missingTs,
+          MessageDispatcher.rawString(stringify(controlAction("query")))));
+
+      // snake_case principal is rejected (silently dropped) on Pub/Sub
+      Envelope snakeEnv = new Envelope();
+      snakeEnv.plane = "control";
+      snakeEnv.subType = SubType.CONFIG;
+      snakeEnv.subFolder = SubFolder.UDMI;
+      snakeEnv.principal = CLIENT_PRINCIPAL;
+      snakeEnv.authToken = mintTestToken(CLIENT_PRINCIPAL);
+      snakeEnv.source = "client-1";
+      snakeEnv.transactionId = "UUFI:ps-snake";
+      snakeEnv.publishTime = JsonUtil.getDate(TS);
+      clientPub.publishBundle(new Bundle(snakeEnv,
           MessageDispatcher.rawString(stringify(controlAction("query")))));
     } finally {
       psProc.shutdown();
@@ -706,10 +756,15 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     AtomicReference<String> stored = new AtomicReference<>(null);
     wireStickyConfigStore(stored, 0L);
 
-    UufiAuthenticator oldMinter = new UufiAuthenticator(
-        TEST_KEY, Clock.fixed(TEST_NOW.minus(Duration.ofHours(25)), ZoneOffset.UTC));
-    final String expiredToken = oldMinter.mint(CLIENT_PRINCIPAL).token();
-    String otherPrincipalToken = TEST_AUTH.mint("other_client").token();
+    final String expiredToken = mintTestToken(
+        CLIENT_PRINCIPAL, TEST_AUDIENCE, TEST_NOW.getEpochSecond() - 600, 300);
+    final String otherPrincipalToken = mintTestToken("other_client");
+    final String wrongAudToken = mintTestToken(
+        CLIENT_PRINCIPAL, "uufi://wrong", TEST_NOW.getEpochSecond(), 300);
+
+    Map<String, Object> unauthSession = mqttFrame("control", "config", "udmi", null, null, null,
+        "UUFI:auth-sess-missing", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    unauthSession.remove("authToken");
 
     Map<String, Object> missingTok = mqttFrame("control", "config", "pointset", REG, DEV, null,
         "UUFI:auth-missing", CLIENT_PRINCIPAL, "c1", controlAction("query"));
@@ -722,6 +777,13 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     Map<String, Object> wrongSub = mqttFrame("control", "config", "pointset", REG, DEV, null,
         "UUFI:auth-wrong-sub", CLIENT_PRINCIPAL, "c1", controlAction("query"));
     wrongSub.put("authToken", otherPrincipalToken);
+
+    Map<String, Object> wrongAud = mqttFrame("control", "config", "pointset", REG, DEV, null,
+        "UUFI:auth-wrong-aud", CLIENT_PRINCIPAL, "c1", controlAction("query"));
+    wrongAud.put("authToken", wrongAudToken);
+
+    Map<String, Object> unallowlisted = mqttFrame("control", "config", "udmi", null, null, null,
+        "UUFI:auth-unallowlisted", "other_client", "c1", controlAction("query"));
 
     Map<String, Object> expired = mqttFrame("control", "config", "pointset", REG, DEV, null,
         "UUFI:auth-expired", CLIENT_PRINCIPAL, "c1", controlAction("query"));
@@ -739,12 +801,18 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
         "UUFI:auth-mismatch", CLIENT_PRINCIPAL, "c1", controlAction("query"));
 
     activeTestInstance(() -> {
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null),
+          stringify(unauthSession));
       sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
           stringify(missingTok));
       sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
           stringify(forgedTok));
       sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
           stringify(wrongSub));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
+          stringify(wrongAud));
+      sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null, "other_client"),
+          stringify(unallowlisted));
       sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.POINTSET, REG, DEV, null),
           stringify(expired));
       sendRawMqtt(topicEnv(SubType.CONFIG, SubFolder.UDMI, null, null, null, null),
@@ -758,9 +826,12 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
     });
 
     Map<String, Entry<Envelope, Map<String, Object>>> r = repliesByTxn();
+    assertFalse(r.containsKey("UUFI:auth-sess-missing"));
     assertFalse(r.containsKey("UUFI:auth-missing"));
     assertFalse(r.containsKey("UUFI:auth-forged"));
     assertFalse(r.containsKey("UUFI:auth-wrong-sub"));
+    assertFalse(r.containsKey("UUFI:auth-wrong-aud"));
+    assertFalse(r.containsKey("UUFI:auth-unallowlisted"));
     assertFalse(r.containsKey("UUFI:auth-shared"));
     assertFalse(r.containsKey("UUFI:auth-mismatch"));
     assertFalse(r.containsKey("UUFI:auth-noncanon"));
@@ -785,7 +856,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
   }
 
   @Test
-  public void disabledProcessorDoesNotRequireAuthKey() {
+  public void disabledProcessorDoesNotRequireAuthConfig() {
     for (String enabled : List.of("false", "")) {
       EndpointConfiguration disabled = new EndpointConfiguration();
       disabled.name = "uufi";
@@ -793,7 +864,7 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
       UufiIngressProcessor proc = assertDoesNotThrow(() -> new UufiIngressProcessor(disabled));
       assertFalse(proc.isEnabled());
     }
-    if (System.getenv(UufiAuthenticator.AUTH_KEY_ENV) == null) {
+    if (System.getenv(UufiAuthenticator.AUDIENCE_ENV) == null) {
       EndpointConfiguration enabled = new EndpointConfiguration();
       enabled.name = "uufi";
       enabled.enabled = "true";

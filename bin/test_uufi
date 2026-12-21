@@ -19,51 +19,101 @@ TEST_PRINCIPALS=(
     "uufi_test_client"
     "uufi_test_config"
     "site_trigger"
-    "uufi_crud@example.com"
+    "uufi_crud_svc"
+    "uufi_crud@example.iam.gserviceaccount.com"
 )
+
+KEY_DIR=$(mktemp -d)
+UUFI_PY="python3"
+[[ ! -x "$UDMI_ROOT/venv/bin/python3" ]] || UUFI_PY="$UDMI_ROOT/venv/bin/python3"
+
+gen_rsa_pair() {
+    local name="$1"
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+        -out "$KEY_DIR/${name}.key" 2>/dev/null
+    openssl pkey -in "$KEY_DIR/${name}.key" -pubout \
+        -out "$KEY_DIR/${name}.pub" 2>/dev/null
+}
 
 cleanup_uufi_test() {
     pkill -f pubber || true
     for p in "${TEST_PRINCIPALS[@]}"; do
         "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "$p" >/dev/null 2>&1 || true
     done
+    rm -rf "$KEY_DIR"
 }
 trap cleanup_uufi_test EXIT
 
-# 2. Exercise bin/uufi_principal CRUD + live authToken verification
-echo "Testing bin/uufi_principal CRUD and verify on $MQTT_SPEC..."
+for key_name in crud1 crud2 uufi_test_client uufi_test_config site_trigger; do
+    gen_rsa_pair "$key_name"
+done
+
+# 2. Exercise bin/uufi_principal CRUD, key rotation, and live RS256 JWT verification
+echo "Testing bin/uufi_principal CRUD, rotation, and verify on $MQTT_SPEC..."
 for p in "${TEST_PRINCIPALS[@]}"; do
     "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "$p" >/dev/null 2>&1 || true
 done
 
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "uufi_crud@example.com" --password "crud-pass-1"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "uufi_crud@example.com" | grep -q "uufi_crud~example.com"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "uufi_crud@example.com"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" update "uufi_crud@example.com" --password "crud-pass-2"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" verify "uufi_crud@example.com" \
+CRUD_SA="uufi_crud@example.iam.gserviceaccount.com"
+if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SA" \
+    --password "sa-pass-1" --public-key "$KEY_DIR/crud1.pub" >/dev/null 2>&1; then
+    fail "Expected --public-key to be rejected for service account principal $CRUD_SA"
+fi
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SA" --password "sa-pass-1"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SA" | grep -q "uufi_crud~example.iam.gserviceaccount.com"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SA"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "$CRUD_SA"
+if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SA"; then
+    fail "Deleted principal $CRUD_SA still present in list"
+fi
+
+CRUD_SVC="uufi_crud_svc"
+CRUD1_KID=$(PYTHONPATH="$UDMI_ROOT/common/src/main/python" "$UUFI_PY" -m udmi.common.uufi_auth \
+    pem-to-jwk "$KEY_DIR/crud1.pub" | jq -r '.kid')
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SVC" \
+    --password "crud-pass-1" --public-key "$KEY_DIR/crud1.pub"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SVC" | grep -q "slug: $CRUD_SVC"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SVC"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" update "$CRUD_SVC" \
+    --password "crud-pass-2" --public-key "$KEY_DIR/crud2.pub"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" verify "$CRUD_SVC" \
     --password "crud-pass-2" \
+    --signing-key "$KEY_DIR/crud1.key" \
     --cafile "$SITE_MODEL/reflector/ca.crt" \
     --cert "$SITE_MODEL/reflector/rsa_private.crt" \
     --key "$SITE_MODEL/reflector/rsa_private.pem"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "uufi_crud@example.com"
-if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "uufi_crud@example.com"; then
-    fail "Deleted principal uufi_crud@example.com still present in list"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" update "$CRUD_SVC" --remove-kid "$CRUD1_KID"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" verify "$CRUD_SVC" \
+    --password "crud-pass-2" \
+    --signing-key "$KEY_DIR/crud2.key" \
+    --cafile "$SITE_MODEL/reflector/ca.crt" \
+    --cert "$SITE_MODEL/reflector/rsa_private.crt" \
+    --key "$SITE_MODEL/reflector/rsa_private.pem"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "$CRUD_SVC"
+if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SVC"; then
+    fail "Deleted principal $CRUD_SVC still present in list"
 fi
 
 # Provision isolated principals for the UUFI integration clients
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "uufi_test_client" --password "client-pass"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "uufi_test_config" --password "config-pass"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "site_trigger" --password "trigger-pass"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "uufi_test_client" \
+    --password "client-pass" --public-key "$KEY_DIR/uufi_test_client.pub"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "uufi_test_config" \
+    --password "config-pass" --public-key "$KEY_DIR/uufi_test_config.pub"
+"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "site_trigger" \
+    --password "trigger-pass" --public-key "$KEY_DIR/site_trigger.pub"
 
 # 3. Run Comprehensive UUFI Tests with isolated principal credentials
 echo "Starting UUFI Test Client on port $PORT..."
 set +e
-SITE_TRIGGER_USER=site_trigger SITE_TRIGGER_PASS=trigger-pass \
+UUFI_SIGNING_KEY="$KEY_DIR/uufi_test_client.key" \
+    SITE_TRIGGER_USER=site_trigger SITE_TRIGGER_PASS=trigger-pass \
+    SITE_TRIGGER_KEY="$KEY_DIR/site_trigger.key" \
     $UDMI_ROOT/bin/test_uufi_client localhost "$PORT" uufi_test_client client-pass $SITE_MODEL
 TEST_EXIT=$?
 if [[ $TEST_EXIT -eq 0 ]]; then
     echo "Starting UUFI Config Test on port $PORT..."
-    $UDMI_ROOT/bin/test_uufi_config localhost "$PORT" uufi_test_config config-pass $SITE_MODEL
+    UUFI_SIGNING_KEY="$KEY_DIR/uufi_test_config.key" \
+        $UDMI_ROOT/bin/test_uufi_config localhost "$PORT" uufi_test_config config-pass $SITE_MODEL
     TEST_EXIT=$?
 fi
 set -e

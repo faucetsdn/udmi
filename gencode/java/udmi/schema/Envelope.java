@@ -89,11 +89,11 @@ public class Envelope {
     @JsonPropertyDescription("Caller or endpoint principal identifier (supports bare IDs, user@, user@domain, IAM prefixes, and /-delimited MQTT client paths)")
     public java.lang.String principal;
     /**
-     * Short-lived opaque bearer token authenticating the envelope principal on inbound Layer 2 UUFI messages. Must never appear on outbound messages.
+     * Short-lived compact RS256 JWT authenticating the envelope principal on inbound UUFI messages. Must never appear on outbound messages.
      * 
      */
     @JsonProperty("authToken")
-    @JsonPropertyDescription("Short-lived opaque bearer token authenticating the envelope principal on inbound Layer 2 UUFI messages. Must never appear on outbound messages.")
+    @JsonPropertyDescription("Short-lived compact RS256 JWT authenticating the envelope principal on inbound UUFI messages. Must never appear on outbound messages.")
     public java.lang.String authToken;
     @JsonProperty("publishTime")
     public Date publishTime;

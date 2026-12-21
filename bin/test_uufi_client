@@ -233,7 +233,8 @@ trap "GOT_MODEL=1" USR1
 sleep 2
 
 echo "Triggering System Model write using site_trigger..."
-$UDMI_ROOT/bin/site_trigger update "$SITE_MODEL" "$DUT_ID" "system_firmware" "v3" "mqtt://$ST_USER:$ST_PASS@$HOST:$PORT"
+UUFI_SIGNING_KEY="${SITE_TRIGGER_KEY:-$UUFI_SIGNING_KEY}" \
+    $UDMI_ROOT/bin/site_trigger update "$SITE_MODEL" "$DUT_ID" "system_firmware" "v3" "mqtt://$ST_USER:$ST_PASS@$HOST:$PORT"
 
 echo "Waiting for System Model Write Control Ack on the bus..."
 TIMEOUT=30

@@ -160,8 +160,18 @@ esac
 EOF
 chmod +x "$TMP_BIN/gcloud"
 
+JWKS_DIR="$TMP_DIR/jwks"
+KEY_DIR="$TMP_DIR/keys"
+mkdir -p "$JWKS_DIR" "$KEY_DIR"
+export UUFI_JWKS_DIR="$JWKS_DIR"
+
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEY_DIR/k1.key" 2>/dev/null
+openssl pkey -in "$KEY_DIR/k1.key" -pubout -out "$KEY_DIR/k1.pub" 2>/dev/null
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEY_DIR/k2.key" 2>/dev/null
+openssl pkey -in "$KEY_DIR/k2.key" -pubout -out "$KEY_DIR/k2.pub" 2>/dev/null
+
 # 1. Fail-fast validation checks
-for bad in "Bad_Case" "kebab-case" "user@" "/org/client" "app+tag@example.com" "1abc"; do
+for bad in "Bad_Case" "kebab-case" "user@" "user@example.com" "/org/client" "app+tag@proj.iam.gserviceaccount.com" "1abc"; do
     if bin/uufi_principal //mqtt/localhost:18833 get "$bad" >/dev/null 2>&1; then
         echo "FAIL: expected invalid principal '$bad' to be rejected" >&2
         exit 1
@@ -175,15 +185,32 @@ if bin/uufi_principal //mqtt/localhost:18833 create my_svc >/dev/null 2>&1; then
     echo "FAIL: expected MQTT create without --password to fail" >&2
     exit 1
 fi
+if bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw" >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT create for snake_case without --public-key to fail" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw" --public-key "$KEY_DIR/k1.key" >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT create with private key PEM to fail" >&2
+    exit 1
+fi
+if [[ -f "$STATE_DIR/mqtt_clients/my_svc" ]]; then
+    echo "FAIL: failed MQTT create must not leave a client behind" >&2
+    exit 1
+fi
 if bin/uufi_principal //pubsub/my-proj create my_svc >/dev/null 2>&1; then
-    echo "FAIL: expected Pub/Sub create for snake_case without --member to fail" >&2
+    echo "FAIL: expected Pub/Sub create for snake_case principal to fail" >&2
     exit 1
 fi
 
-# 2. MQTT CRUD (including email -> ~ slug and scoped ACLs)
+# 2. MQTT CRUD for service account (email -> ~ slug, scoped ACLs, rejects --public-key)
 SA="app@proj.iam.gserviceaccount.com"
 SA_SLUG="app~proj.iam.gserviceaccount.com"
+if bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1" --public-key "$KEY_DIR/k1.pub" >/dev/null 2>&1; then
+    echo "FAIL: expected --public-key to be rejected for service account principal" >&2
+    exit 1
+fi
 bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1"
+[[ ! -f "$JWKS_DIR/${SA_SLUG}.jwks.json" ]]
 if bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1" >/dev/null 2>&1; then
     echo "FAIL: expected duplicate MQTT create to fail" >&2
     exit 1
@@ -213,7 +240,30 @@ if bin/uufi_principal //mqtt/localhost:18833 delete "$SA" >/dev/null 2>&1; then
     exit 1
 fi
 
-# 3. Pub/Sub CRUD (namespaced, SA default member + snake_case explicit --member)
+# 2b. MQTT CRUD + multi-kid JWKS rotation for snake_case principal
+bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw1" --public-key "$KEY_DIR/k1.pub"
+[[ -f "$JWKS_DIR/my_svc.jwks.json" ]]
+[[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "1" ]]
+KID1=$(jq -r '.keys[0].kid' "$JWKS_DIR/my_svc.jwks.json")
+bin/uufi_principal //mqtt/localhost:18833 update my_svc --public-key "$KEY_DIR/k2.pub"
+[[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "2" ]]
+bin/uufi_principal //mqtt/localhost:18833 get my_svc | grep -qF "$KID1"
+bin/uufi_principal //mqtt/localhost:18833 update my_svc --remove-kid "$KID1"
+[[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "1" ]]
+[[ "$(jq -r '.keys[0].kid' "$JWKS_DIR/my_svc.jwks.json")" != "$KID1" ]]
+if bin/uufi_principal //mqtt/localhost:18833 update my_svc --remove-kid "$KID1" >/dev/null 2>&1; then
+    echo "FAIL: expected removing absent kid to fail" >&2
+    exit 1
+fi
+bin/uufi_principal //mqtt/localhost:18833 delete my_svc
+[[ ! -f "$JWKS_DIR/my_svc.jwks.json" ]]
+
+# 3. Pub/Sub CRUD (namespaced, service-account-only, always binds serviceAccount:<principal>)
+SA2="gummi@my-proj.iam.gserviceaccount.com"
+if bin/uufi_principal //pubsub/my-proj/dev create "$SA" --member "serviceAccount:${SA}" >/dev/null 2>&1; then
+    echo "FAIL: expected removed --member flag to be rejected" >&2
+    exit 1
+fi
 bin/uufi_principal //pubsub/my-proj/dev create "$SA"
 ps_out=$(bin/uufi_principal //pubsub/my-proj/dev get "$SA")
 [[ "$(jq -r '.subscription.topic' <<<"$ps_out")" == "projects/my-proj/topics/dev~udmi_uufi_out" ]]
@@ -221,12 +271,11 @@ ps_out=$(bin/uufi_principal //pubsub/my-proj/dev get "$SA")
 grep -q "topics add-iam-policy-binding dev~udmi_uufi --member=serviceAccount:${SA} --role=roles/pubsub.publisher" "$STATE_DIR/gcloud_calls.log"
 grep -q "subscriptions add-iam-policy-binding dev~udmi_uufi+${SA_SLUG} --member=serviceAccount:${SA} --role=roles/pubsub.subscriber" "$STATE_DIR/gcloud_calls.log"
 
-bin/uufi_principal //pubsub/my-proj/dev create "gummi_prod" --member "serviceAccount:gummi@my-proj.iam.gserviceaccount.com"
+bin/uufi_principal //pubsub/my-proj/dev create "$SA2"
 bin/uufi_principal //pubsub/my-proj/dev list | grep -qx "$SA"
-bin/uufi_principal //pubsub/my-proj/dev list | grep -qx "gummi_prod"
-bin/uufi_principal //pubsub/my-proj/dev update "gummi_prod" --member "serviceAccount:gummi2@my-proj.iam.gserviceaccount.com"
-grep -q "subscriptions remove-iam-policy-binding dev~udmi_uufi+gummi_prod --member=serviceAccount:gummi@my-proj.iam.gserviceaccount.com" "$STATE_DIR/gcloud_calls.log"
-bin/uufi_principal //pubsub/my-proj/dev delete "gummi_prod"
+bin/uufi_principal //pubsub/my-proj/dev list | grep -qx "$SA2"
+bin/uufi_principal //pubsub/my-proj/dev update "$SA2"
+bin/uufi_principal //pubsub/my-proj/dev delete "$SA2"
 bin/uufi_principal //pubsub/my-proj/dev delete "$SA"
 [[ -z "$(bin/uufi_principal //pubsub/my-proj/dev list)" ]]
 

@@ -67,25 +67,6 @@
           "type": "string"
         }
       }
-    },
-    "auth": {
-      "title": "Auth Udmi Config",
-      "description": "Short-lived session authentication credential issued by the System for the handshake principal.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["token", "expires_at"],
-      "properties": {
-        "token": {
-          "description": "Opaque bearer token to include verbatim in envelope authToken on inbound Layer 2 messages.",
-          "type": "string",
-          "maxLength": 1024
-        },
-        "expires_at": {
-          "description": "RFC 3339 UTC timestamp when the token expires.",
-          "type": "string",
-          "format": "date-time"
-        }
-      }
     }
   }
 }

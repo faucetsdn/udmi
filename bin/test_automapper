@@ -36,9 +36,23 @@ bin/registrar $site_path $project_spec GAT-123
 entries=$(wc -l < $site_path/out/registration_summary.csv)
 [[ $entries == 2 ]] || fail Unexpected registered entries, found $entries
 
+echo Provisioning temporary RSA-2048 UUFI signing key for butler
+butler_key_dir=$(mktemp -d)
+butler_jwks_dir="${UUFI_JWKS_DIR:-${UDMI_RUN_DIR:-$PWD}/var/uufi_jwks}"
+butler_jwks_file="$butler_jwks_dir/butler.jwks.json"
+butler_py="python3"
+[[ ! -x "$PWD/venv/bin/python3" ]] || butler_py="$PWD/venv/bin/python3"
+mkdir -p "$butler_jwks_dir"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$butler_key_dir/butler.key" 2>/dev/null
+openssl pkey -in "$butler_key_dir/butler.key" -pubout -out "$butler_key_dir/butler.pub" 2>/dev/null
+butler_jwk=$(PYTHONPATH="$PWD/common/src/main/python" "$butler_py" -m udmi.common.uufi_auth pem-to-jwk "$butler_key_dir/butler.pub")
+jq -nc --argjson k "$butler_jwk" '{keys:[$k]}' > "$butler_jwks_file"
+export UUFI_SIGNING_KEY="$butler_key_dir/butler.key"
+export UUFI_AUTH_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
+
 echo Launching bg pubber for testing using bin/start_dut
 serial_no="automapper-$RANDOM"
-trap "bin/start_dut stop $serial_no 2>/dev/null || true" EXIT
+trap 'bin/start_dut stop "$serial_no" 2>/dev/null || true; rm -rf "$butler_key_dir" "$butler_jwks_file"' EXIT
 bin/start_dut $site_path $project_spec GAT-123 $serial_no
 
 echo Enable the gateway to auto-provision
@@ -140,6 +154,7 @@ echo Second discovered generation is $second_generation
 
 echo Stopping DUT $serial_no...
 bin/start_dut stop $serial_no
+rm -rf "$butler_key_dir" "$butler_jwks_file"
 trap - EXIT
 
 echo

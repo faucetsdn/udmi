@@ -174,7 +174,7 @@ echo "=== Setting up Bridgehead prerequisites ==="
 
 # 1. Create var directories on host
 echo "Creating var directories..."
-mkdir -p var/mosquitto/data var/mosquitto/log var/mosquitto/certs var/etcd var/tmp var/sshKeys var/influxdb-storage
+mkdir -p var/mosquitto/data var/mosquitto/log var/mosquitto/certs var/etcd var/tmp var/sshKeys var/influxdb-storage var/uufi_jwks
 
 mkdir -p "$SITE_MODEL_PATH/out"
 
@@ -203,7 +203,8 @@ AUTH_PASS=aardvark
 SERV_USER=rocket
 SERV_PASS=monkey
 PROXY_PASS=$(openssl rand -hex 16)
-UUFI_AUTH_KEY=$(openssl rand -base64 32)
+UUFI_AUTH_AUDIENCE=uufi://bridgehead
+UUFI_ALLOWED_PRINCIPALS=
 INFLUXDB_TOKEN=$(openssl rand -hex 32)
 INFLUX_USER=bridgehead
 INFLUX_PASSWORD=password
@@ -216,9 +217,9 @@ else
     if [[ -z "$ENV_PROXY_PASS" ]]; then
         upsert_env_var PROXY_PASS "$(openssl rand -hex 16)"
     fi
-    ENV_UUFI_AUTH_KEY=$(grep -E '^UUFI_AUTH_KEY=' .env | tail -n 1 | cut -d= -f2- || true)
-    if [[ -z "$ENV_UUFI_AUTH_KEY" ]]; then
-        upsert_env_var UUFI_AUTH_KEY "$(openssl rand -base64 32)"
+    ENV_UUFI_AUTH_AUDIENCE=$(grep -E '^UUFI_AUTH_AUDIENCE=' .env | tail -n 1 | cut -d= -f2- || true)
+    if [[ -z "$ENV_UUFI_AUTH_AUDIENCE" ]]; then
+        upsert_env_var UUFI_AUTH_AUDIENCE "uufi://bridgehead"
     fi
 fi
 

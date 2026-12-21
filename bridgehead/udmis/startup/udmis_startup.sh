@@ -51,7 +51,9 @@ UDMIS_DIR=udmis
 
 
 [[ -n "${PROXY_PASS:-}" ]] || fail "PROXY_PASS environment variable is required for UDMIS use_password."
-[[ -n "${UUFI_AUTH_KEY:-}" ]] || fail "UUFI_AUTH_KEY environment variable is required for UDMIS UUFI authentication."
+export UUFI_AUTH_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://bridgehead}"
+export UUFI_JWKS_DIR="${UUFI_JWKS_DIR:-/root/var/uufi_jwks}"
+[[ -d "$UUFI_JWKS_DIR" ]] || mkdir -p "$UUFI_JWKS_DIR"
 
 jq --arg u "$SERV_USER" --arg p "$SERV_PASS" --arg host_var "$MQTT_HOST" --arg proxy_pass "$PROXY_PASS" \
 '(if (.iot_access | has("zanzara")) then "zanzara"

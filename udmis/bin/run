@@ -13,7 +13,7 @@ cd $ROOT
 
 echo
 echo Initial env:
-env | sed 's/^UUFI_AUTH_KEY=.*/UUFI_AUTH_KEY=<redacted>/'
+env
 echo
 
 more /etc/os-release $POD_CONFIG | cat
@@ -81,7 +81,7 @@ fi
 
 echo
 echo Final java env:
-env | sed 's/^UUFI_AUTH_KEY=.*/UUFI_AUTH_KEY=<redacted>/'
+env
 echo
 
 # Run with exec to replace shell so java receives SIGTERM signal.

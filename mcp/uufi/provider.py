@@ -28,6 +28,18 @@ if os.path.exists(common_py) and common_py not in sys.path:
 from mcp.uufi.errors import UUFIControlError
 import paho.mqtt.client as mqtt
 from udmi.common.site_model import find_ca_file, find_cert_file
+from udmi.common.uufi_auth import (
+    AUDIENCE_ENV,
+    CachedUufiJwtProvider,
+    DEFAULT_MQTT_AUDIENCE,
+    SIGNING_KEY_ENV,
+    TokenSigner,
+    is_service_account_principal,
+    parse_ttl_env,
+    principal_to_slug,
+    validate_principal,
+    validate_ttl_sec,
+)
 
 SYSTEM_SOURCES = ("udmis",)
 DEFAULT_PUBSUB_TOPIC = "udmi_uufi"
@@ -36,36 +48,6 @@ VALID_PLANES = frozenset({"data", "control"})
 VALID_CONTROL_RESULTS = frozenset({"deleted", "missing", "conflict", "error"})
 SUBSET_KEY_PATTERN = re.compile(r"^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 SUBSET_KEY_STRICT_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
-MAX_PRINCIPAL_LENGTH = 128
-PRINCIPAL_SNAKE_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
-PRINCIPAL_EMAIL_PATTERN = re.compile(
-    r"^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?"
-    r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
-)
-TOKEN_RENEWAL_FRACTION = 0.75
-
-
-def validate_principal(principal: str) -> str:
-    """Validates a canonical UUFI principal (lowercase email or snake_case, <= 128 chars)."""
-    if (
-        not isinstance(principal, str)
-        or not principal
-        or len(principal) > MAX_PRINCIPAL_LENGTH
-        or (
-            not PRINCIPAL_SNAKE_PATTERN.match(principal)
-            and not PRINCIPAL_EMAIL_PATTERN.match(principal)
-        )
-    ):
-        raise ValueError(
-            f"Invalid canonical UUFI principal {principal!r}; expected lowercase "
-            "snake_case or lowercase <local>@<domain> (max 128 chars)"
-        )
-    return principal
-
-
-def principal_to_slug(principal: str) -> str:
-    """Maps a canonical UUFI principal to its path-safe transport slug ('@' -> '~')."""
-    return validate_principal(principal).replace("@", "~")
 SCOPED_FOLDER_PATTERNS = {
     "pointset": SUBSET_KEY_STRICT_PATTERN,
     "discovery": SUBSET_KEY_STRICT_PATTERN,
@@ -107,6 +89,10 @@ class UUFIProvider:
         prefix: Optional[str] = None,
         auto_connect: bool = False,
         offline_capture: bool = False,
+        audience: Optional[str] = None,
+        signing_key: Optional[str] = None,
+        token_ttl_sec: Optional[int] = None,
+        token_signer: Optional[TokenSigner] = None,
     ):
         self.project_spec = project_spec or os.environ.get(
             "TARGET_PROJECT", "mqtt://localhost:1883"
@@ -118,10 +104,6 @@ class UUFIProvider:
         self.version: Optional[str] = None
         self.functions_min: Optional[int] = None
         self.functions_max: Optional[int] = None
-        self._auth_token: Optional[str] = None
-        self._auth_issued_at: Optional[float] = None
-        self._auth_expires_at: Optional[float] = None
-        self.auth_expires_at: Optional[str] = None
         self.offline_capture = offline_capture
 
         self.transport = "mqtt"
@@ -135,6 +117,23 @@ class UUFIProvider:
         self.pubsub_subscription: Optional[str] = None
 
         self._parse_transport_config(client_id=client_id, prefix=prefix)
+
+        default_audience = (
+            f"uufi://{self.project_id}/{self.pubsub_topic}"
+            if self.transport == "pubsub"
+            else DEFAULT_MQTT_AUDIENCE
+        )
+        self.audience = (audience or os.environ.get(AUDIENCE_ENV) or default_audience).strip()
+        self._signing_key = (
+            signing_key if signing_key is not None else (os.environ.get(SIGNING_KEY_ENV) or None)
+        )
+        self._token_ttl_sec = (
+            validate_ttl_sec(token_ttl_sec) if token_ttl_sec is not None else parse_ttl_env()
+        )
+        self._token_signer = token_signer
+        self._jwt_provider: Optional[CachedUufiJwtProvider] = None
+        if self._token_signer is not None or self._signing_key is not None:
+            self._jwt_provider = self._ensure_jwt_provider()
 
         # Inbound broadcast/uncorrelated event ring buffer
         self._lock = threading.RLock()
@@ -188,12 +187,12 @@ class UUFIProvider:
             self.transport = "pubsub"
             self.project_id = parsed.hostname
             self.prefix = prefix.strip("/") if prefix is not None else ""
-            user = (
-                urllib.parse.unquote(parsed.username)
-                if parsed.username
-                else (client_id or "unknown")
-            )
-            self.principal = validate_principal(user)
+            user = urllib.parse.unquote(parsed.username) if parsed.username else client_id
+            if not user:
+                raise ValueError(
+                    f"Missing GCP service account principal in pubsub:// URI: {spec}"
+                )
+            self.principal = validate_principal(user, pubsub_only=True)
             self.principal_slug = principal_to_slug(self.principal)
             self.pubsub_topic = path_segs[0] if path_segs else DEFAULT_PUBSUB_TOPIC
             self.pubsub_subscription = f"{self.pubsub_topic}+{self.principal_slug}"
@@ -445,30 +444,39 @@ class UUFIProvider:
             envelope["subSetKey"] = sub_set_key
         if update_from is not None:
             envelope["updateFrom"] = update_from
-        is_session_query = (
-            plane == "control"
-            and sub_type == "config"
-            and sub_folder == "udmi"
-            and isinstance(content.get("control"), dict)
-            and content["control"].get("action") == "query"
-        )
-        if not is_session_query:
-            if self.is_connected and self.needs_token_renewal():
-                self.handshake()
-            if self._auth_token:
-                envelope["authToken"] = self._auth_token
+        if self._jwt_provider is not None:
+            envelope["authToken"] = self._jwt_provider.get_token()
+        elif not self.offline_capture:
+            envelope["authToken"] = self._ensure_jwt_provider().get_token()
 
         return envelope
 
+    def _ensure_jwt_provider(self) -> CachedUufiJwtProvider:
+        """Lazily initializes and returns the cached RS256 JWT provider."""
+        if self._jwt_provider is None:
+            if (
+                self._token_signer is None
+                and not is_service_account_principal(self.principal)
+                and not self._signing_key
+            ):
+                raise ValueError(
+                    f"UUFI signing key is required for snake_case principal {self.principal!r} "
+                    f"(pass signing_key or set {SIGNING_KEY_ENV})"
+                )
+            self._jwt_provider = CachedUufiJwtProvider(
+                self.principal,
+                self.audience,
+                signing_key=self._signing_key,
+                ttl_sec=self._token_ttl_sec,
+                signer=self._token_signer,
+            )
+        return self._jwt_provider
+
     def needs_token_renewal(self, now: Optional[float] = None) -> bool:
-        """Returns True when no token is held or >= 75% of its lifetime has elapsed."""
-        if not self._auth_token or self._auth_expires_at is None or self._auth_issued_at is None:
+        """Returns True when no token is cached or the proactive refresh threshold has passed."""
+        if self._jwt_provider is None:
             return True
-        current = time.time() if now is None else now
-        lifetime = self._auth_expires_at - self._auth_issued_at
-        if lifetime <= 0:
-            return True
-        return (current - self._auth_issued_at) >= lifetime * TOKEN_RENEWAL_FRACTION
+        return self._jwt_provider.needs_refresh(now=now)
 
     # --------------------------------------------------------------------------
     # Connection Lifecycle
@@ -476,6 +484,7 @@ class UUFIProvider:
 
     def connect(self) -> bool:
         """Establishes connection to the configured MQTT or PubSub transport."""
+        self._ensure_jwt_provider()
         if self.transport == "pubsub":
             return self._connect_pubsub()
         return self._connect_mqtt()
@@ -1007,30 +1016,6 @@ class UUFIProvider:
                         raise RuntimeError(
                             f"Invalid UUFI session reply payload: {resp_content!r}"
                         )
-                    auth = resp_content.get("auth")
-                    auth_token = auth.get("token") if isinstance(auth, dict) else None
-                    expires_at = auth.get("expires_at") if isinstance(auth, dict) else None
-                    if (
-                        not isinstance(auth_token, str)
-                        or not auth_token
-                        or not isinstance(expires_at, str)
-                        or not expires_at
-                    ):
-                        raise RuntimeError(
-                            "Invalid UUFI session reply: missing auth.token or auth.expires_at"
-                        )
-                    try:
-                        exp_ts = datetime.fromisoformat(
-                            expires_at.replace("Z", "+00:00")
-                        ).timestamp()
-                    except ValueError as exc:
-                        raise RuntimeError(
-                            f"Invalid UUFI session reply auth.expires_at: {expires_at!r}"
-                        ) from exc
-                    self._auth_token = auth_token
-                    self._auth_issued_at = time.time()
-                    self._auth_expires_at = exp_ts
-                    self.auth_expires_at = expires_at
                     self.version = version
                     self.functions_min = functions_min
                     self.functions_max = functions_max
@@ -1040,7 +1025,6 @@ class UUFIProvider:
                         "version": version,
                         "functions_min": functions_min,
                         "functions_max": functions_max,
-                        "auth_expires_at": expires_at,
                         "transaction_id": tx_id,
                         "reply_topic": topic,
                     }

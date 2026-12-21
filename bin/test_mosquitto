@@ -137,11 +137,24 @@ echo "Testing site_trigger utility..."
 # Back up metadata.json
 cp sites/udmi_site_model/devices/AHU-1/metadata.json sites/udmi_site_model/devices/AHU-1/metadata.json.bak
 
-# Set up cleanup trap for metadata.json
-trap 'mv sites/udmi_site_model/devices/AHU-1/metadata.json.bak sites/udmi_site_model/devices/AHU-1/metadata.json 2>/dev/null || true' EXIT
+# Provision a temporary RSA-2048 signing key for site_trigger in UUFI_JWKS_DIR
+ST_KEY_DIR=$(mktemp -d)
+ST_JWKS_DIR="${UUFI_JWKS_DIR:-${UDMI_RUN_DIR:-$UDMI_ROOT}/var/uufi_jwks}"
+ST_JWKS_FILE="$ST_JWKS_DIR/site_trigger.jwks.json"
+ST_PY="python3"
+[[ ! -x "$UDMI_ROOT/venv/bin/python3" ]] || ST_PY="$UDMI_ROOT/venv/bin/python3"
+mkdir -p "$ST_JWKS_DIR"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$ST_KEY_DIR/site_trigger.key" 2>/dev/null
+openssl pkey -in "$ST_KEY_DIR/site_trigger.key" -pubout -out "$ST_KEY_DIR/site_trigger.pub" 2>/dev/null
+ST_JWK=$(PYTHONPATH="$UDMI_ROOT/common/src/main/python" "$ST_PY" -m udmi.common.uufi_auth pem-to-jwk "$ST_KEY_DIR/site_trigger.pub")
+jq -nc --argjson k "$ST_JWK" '{keys:[$k]}' > "$ST_JWKS_FILE"
+
+# Set up cleanup trap for metadata.json and temporary site_trigger key
+trap 'mv sites/udmi_site_model/devices/AHU-1/metadata.json.bak sites/udmi_site_model/devices/AHU-1/metadata.json 2>/dev/null || true; rm -rf "$ST_KEY_DIR" "$ST_JWKS_FILE"' EXIT
 
 # Run site_trigger
-bin/site_trigger update sites/udmi_site_model AHU-1 system v2 "mqtts://${CLNT_USER}:${CLNT_PASS}@${MQTT_HOST}:${MQTT_PORT}"
+UUFI_SIGNING_KEY="$ST_KEY_DIR/site_trigger.key" \
+    bin/site_trigger update sites/udmi_site_model AHU-1 system v2 "mqtts://${CLNT_USER}:${CLNT_PASS}@${MQTT_HOST}:${MQTT_PORT}"
 
 # Verify file was updated on disk
 updated_version=$(jq -r '.system.software.system' sites/udmi_site_model/devices/AHU-1/metadata.json)
@@ -155,8 +168,9 @@ sleep 2
 # Verify message was published and received
 fgrep site_trigger out/mosquitto.sub || fail "did not find expected site_trigger message in out/mosquitto.sub"
 
-# Restore metadata.json and clear trap
+# Restore metadata.json, remove temporary site_trigger key, and clear trap
 mv sites/udmi_site_model/devices/AHU-1/metadata.json.bak sites/udmi_site_model/devices/AHU-1/metadata.json
+rm -rf "$ST_KEY_DIR" "$ST_JWKS_FILE"
 trap - EXIT
 
 echo "site_trigger test successful!"
