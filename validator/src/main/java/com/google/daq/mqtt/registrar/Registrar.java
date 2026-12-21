@@ -108,6 +108,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -166,6 +167,8 @@ public class Registrar {
   private final AtomicInteger updatedDevices = new AtomicInteger();
   private final Map<String, ExternalProcessor> processors = new ConcurrentHashMap<>();
   private Map<Credential, Set<String>> credentialDevices;
+  private BiFunction<ExecutionConfiguration, String, CloudIotManager> cloudIotManagerFactory =
+      CloudIotManager::new;
   private CloudIotManager cloudIotManager;
   private File schemaBase;
   private PubSubPusher updatePusher;
@@ -403,6 +406,9 @@ public class Registrar {
 
   @VisibleForTesting
   protected void execute(Runnable modelMunger) {
+    workingDevices = null;
+    extraDevices = null;
+    cloudModels = null;
     boolean errorsWritten = false;
     try {
       if (projectId != null) {
@@ -732,7 +738,7 @@ public class Registrar {
 
   private void initializeCloudProject() {
     PubSubReflector.setReflectTopic(reflectTopic);
-    cloudIotManager = new CloudIotManager(siteModel.getExecutionConfiguration(),
+    cloudIotManager = cloudIotManagerFactory.apply(siteModel.getExecutionConfiguration(),
         REGISTRAR_TOOL_NAME);
     System.err.printf(
         "Working with project %s registry %s/%s%n",
@@ -749,6 +755,12 @@ public class Registrar {
     blockUnknown = ofNullable(blockUnknown)
         .orElse(Objects.requireNonNullElse(cloudIotManager.executionConfiguration.block_unknown,
             DEFAULT_BLOCK_UNKNOWN));
+  }
+
+  @VisibleForTesting
+  void setCloudIotManagerFactory(
+      BiFunction<ExecutionConfiguration, String, CloudIotManager> factory) {
+    cloudIotManagerFactory = requireNonNull(factory);
   }
 
   private <T> void ifNullUpdate(T old, T next, Consumer<T> update) {

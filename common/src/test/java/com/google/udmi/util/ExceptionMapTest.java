@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.collect.ImmutableList;
 import com.google.udmi.util.ExceptionMap.ErrorTree;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import java.util.List;
@@ -56,5 +57,26 @@ public class ExceptionMapTest {
     String filesRendered = root.children.get("files").asString();
     assertTrue(filesRendered.contains("Missing files: [a.pem]"));
     assertTrue(filesRendered.contains("Extra files: [b.txt]"));
+  }
+
+  @Test
+  public void formatHandlesValidationExceptionBlankAndDuplicateMessages() {
+    ValidationException nullFirst = new ValidationException(null);
+    ValidationException nullSecond = new ValidationException(null);
+    ValidationException empty = new ValidationException("");
+    ValidationException whitespace = new ValidationException("  \n  ");
+    ValidationException dupFirst = new ValidationException("  duplicate  ");
+    ValidationException dupSecond = new ValidationException("duplicate");
+    ValidationException parent = new ValidationException("6 schema violations found",
+        ImmutableList.of(nullFirst, nullSecond, empty, whitespace, dupFirst, dupSecond));
+
+    ErrorTree tree = ExceptionMap.format(parent);
+    assertEquals(6, tree.children.size());
+    assertTrue(tree.children.containsKey(nullFirst.toString()));
+    assertTrue(tree.children.containsKey(nullSecond + " (2)"));
+    assertTrue(tree.children.containsKey(empty.toString()));
+    assertTrue(tree.children.containsKey(whitespace.toString()));
+    assertTrue(tree.children.containsKey("duplicate"));
+    assertTrue(tree.children.containsKey("duplicate (2)"));
   }
 }

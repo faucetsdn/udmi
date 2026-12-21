@@ -23,6 +23,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -55,6 +56,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
 import org.jetbrains.annotations.NotNull;
@@ -559,6 +561,23 @@ public class RegistrarTest {
     registrar.execute(() -> {
       Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
       Metadata metadata = localDevices.get(GATEWAY_ID).getMetadata();
+      metadata.pointset.points.put(null, new PointPointsetModel());
+    });
+
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    assertTrue("Gateway should record settings error for null point name",
+        gateway.hasErrorCategory(ExceptionCategory.settings));
+    assertTrue("Settings error should be a blocking error", gateway.hasBlockingErrors());
+    assertEquals("Gateway should have ERROR status", DeviceStatus.ERROR, gateway.getStatus());
+    assertGatewayCredentialsPreserved(registrar, gateway);
+  }
+
+  @Test
+  public void credentialsPreservedOnValidationWarningTest() {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
+      Metadata metadata = localDevices.get(GATEWAY_ID).getMetadata();
       PointPointsetModel blankUnitsPoint = new PointPointsetModel();
       blankUnitsPoint.units = "";
       metadata.pointset.points.put("bad_blank_units_point", blankUnitsPoint);
@@ -569,6 +588,10 @@ public class RegistrarTest {
         gateway.hasWarningCategory(ExceptionCategory.validation));
     assertFalse("Blank units should not be a blocking error", gateway.hasBlockingErrors());
     assertEquals("Gateway should have WARNING status", DeviceStatus.WARNING, gateway.getStatus());
+    assertGatewayCredentialsPreserved(registrar, gateway);
+  }
+
+  private void assertGatewayCredentialsPreserved(Registrar registrar, LocalDevice gateway) {
     assertEquals("Gateway settings should still load public key credentials",
         1, gateway.getSettings().credentials.size());
     assertEquals("Gateway credential format should be ES256",
@@ -1044,6 +1067,151 @@ public class RegistrarTest {
     } finally {
       Files.deleteIfExists(tempCsv.toPath());
     }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void executeFinallyFlushesSummaryAndCreatesOutDirBeforeInitTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File devDir = new File(tempSite, "devices/" + GATEWAY_ID);
+      Files.writeString(new File(devDir, "metadata.json").toPath(), "{not json");
+      File devOutDir = new File(devDir, "out");
+      FileUtils.deleteDirectory(devOutDir);
+      assertFalse(devOutDir.exists());
+
+      Registrar registrar = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", GATEWAY_ID));
+      RuntimeException thrown = assertThrows(RuntimeException.class, () -> registrar.execute(() -> {
+        throw new IllegalStateException("abort before init");
+      }));
+      assertTrue(friendlyStackTrace(thrown).contains("abort before init"));
+
+      File errorsFile = new File(devOutDir, Registrar.DEVICE_ERRORS_MAP);
+      assertTrue("errors.map should be written even when out/ was missing", errorsFile.exists());
+      assertTrue(Files.readString(errorsFile.toPath()).contains("[loading]"));
+
+      File summaryFile = new File(tempSite, "out/registration_summary.json");
+      assertTrue("registration_summary.json should be flushed on abort", summaryFile.exists());
+      Map<String, Object> onDisk = JsonUtil.loadFileRequired(Map.class, summaryFile);
+      Map<String, String> loadingErrors = getCategorySummary(
+          onDisk, Registrar.ERRORS_KEY, ExceptionCategory.loading);
+      assertNotNull(loadingErrors);
+      assertTrue(loadingErrors.containsKey(GATEWAY_ID));
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void expungeDryRunPreservesExtrasAndSkipsCloudMutationsTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File extraDir = new File(tempSite, "extras/EXT-1");
+      Files.createDirectories(extraDir.toPath());
+      File extraModelFile = new File(extraDir, "cloud_model.json");
+      Files.writeString(extraModelFile.toPath(), "{}");
+
+      Registrar registrar = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-x", "-j"),
+          (config, toolName) -> new CloudIotManager(config, toolName) {
+            @Override
+            public Map<String, CloudModel> fetchCloudModels() {
+              Map<String, CloudModel> models = new HashMap<>(super.fetchCloudModels());
+              models.put("EXT-1", new CloudModel());
+              return models;
+            }
+          });
+      registrar.execute();
+
+      assertTrue("Dry-run expunge must preserve extras directory", extraModelFile.exists());
+      assertNoMutatingMockActions(registrar.getMockActions());
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void processLocalDeviceInfersConfigPushedFromExceptionMapTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      DeviceOutcome configFailed = runWithRegisterFailure(tempSite, ExceptionCategory.configuring);
+      assertEquals(DeviceAction.FAILED, configFailed.action);
+      assertEquals(DeviceStatus.ERROR, configFailed.status);
+      assertEquals(Boolean.FALSE, configFailed.config_pushed);
+
+      DeviceOutcome updateFailed = runWithRegisterFailure(tempSite, ExceptionCategory.updating);
+      assertEquals(DeviceAction.FAILED, updateFailed.action);
+      assertEquals(DeviceStatus.ERROR, updateFailed.status);
+      assertEquals(Boolean.TRUE, updateFailed.config_pushed);
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  private DeviceOutcome runWithRegisterFailure(File tempSite, ExceptionCategory failureCategory) {
+    Registrar registrar = registrarWithCloudManager(
+        ImmutableList.of(tempSite.getAbsolutePath(), MOCK_CLEAN, GATEWAY_ID),
+        (config, toolName) -> new CloudIotManager(config, toolName) {
+          @Override
+          public boolean registerDevice(String deviceId, CloudDeviceSettings settings) {
+            ExceptionMap failure = new ExceptionMap("registering");
+            failure.put(failureCategory, new RuntimeException(failureCategory + " boom"));
+            throw failure;
+          }
+        });
+    registrar.execute();
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    assertTrue(gateway.hasErrorCategory(ExceptionCategory.registering));
+    return gateway.getOutcome();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void deleteFailureRecordsRegisteringErrorAndFlushesSummaryTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      Registrar registrar = registrarWithCloudManager(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-d", GATEWAY_ID),
+          (config, toolName) -> new CloudIotManager(config, toolName) {
+            @Override
+            public void deleteDevice(String deviceId, Set<String> unbindIds) {
+              throw new RuntimeException("delete denied");
+            }
+          });
+      RuntimeException thrown = assertThrows(RuntimeException.class, registrar::execute);
+      assertTrue(friendlyStackTrace(thrown).contains("Did not delete all devices!"));
+
+      LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+      assertTrue(gateway.hasErrorCategory(ExceptionCategory.registering));
+      DeviceOutcome outcome = gateway.getOutcome();
+      assertEquals(DeviceAction.FAILED, outcome.action);
+      assertEquals(DeviceStatus.ERROR, outcome.status);
+      assertEquals(1, outcome.error_count);
+      assertNotNull(outcome.detail);
+      assertTrue(outcome.detail.contains("delete denied"));
+
+      Map<String, Object> onDisk = JsonUtil.loadFileRequired(
+          Map.class, new File(tempSite, "out/registration_summary.json"));
+      Map<String, String> regErrors = getCategorySummary(
+          onDisk, Registrar.ERRORS_KEY, ExceptionCategory.registering);
+      assertNotNull(regErrors);
+      assertTrue(regErrors.get(GATEWAY_ID).contains("delete denied"));
+      Map<String, Object> outcomes = (Map<String, Object>) onDisk.get(Registrar.OUTCOMES_KEY);
+      Map<String, Object> gwOutcome = (Map<String, Object>) outcomes.get(GATEWAY_ID);
+      assertEquals("FAILED", gwOutcome.get("action"));
+      assertEquals("ERROR", gwOutcome.get("status"));
+      assertTrue(String.valueOf(gwOutcome.get("detail")).contains("delete denied"));
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  private Registrar registrarWithCloudManager(List<String> args,
+      BiFunction<ExecutionConfiguration, String, CloudIotManager> factory) {
+    Registrar registrar = new Registrar();
+    registrar.setCloudIotManagerFactory(factory);
+    return registrar.processArgs(args);
   }
 
   private File copyMinimalTestSite(String deviceId) throws Exception {

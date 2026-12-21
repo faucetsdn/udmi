@@ -1,7 +1,6 @@
 package com.google.udmi.util;
 
 import static com.google.udmi.util.GeneralUtils.multiTrim;
-import static java.util.Optional.ofNullable;
 
 import com.google.udmi.util.ErrorMap.ErrorMapException;
 import java.io.ByteArrayOutputStream;
@@ -64,21 +63,17 @@ public class ExceptionMap extends RuntimeException {
     } else if (e instanceof ErrorMapException errorMap) {
       errorMap.getMap().forEach((key, sub) ->
           errorTree.children.put(key, format(sub, newPrefix, indent)));
-    } else if (e instanceof ValidationException) {
-      ((ValidationException) e)
-          .getCausingExceptions()
-          .forEach(sub -> errorTree.children.put(
-              ofNullable(multiTrim(sub.getMessage())).orElseGet(sub::toString),
-              format(sub, newPrefix, indent)));
+    } else if (e instanceof ValidationException validationException) {
+      for (ValidationException sub : validationException.getCausingExceptions()) {
+        String trimmed = multiTrim(sub.getMessage());
+        String baseKey = trimmed.isBlank() ? sub.toString() : trimmed;
+        putUniqueChild(errorTree.children, baseKey, format(sub, newPrefix, indent));
+      }
     } else if (e instanceof ExceptionList exceptionList) {
       for (Exception sub : exceptionList.exceptions()) {
-        String baseKey = ofNullable(sub.getMessage()).orElseGet(sub::toString);
-        String key = baseKey;
-        int suffix = 1;
-        while (errorTree.children.containsKey(key)) {
-          key = baseKey + " (" + (++suffix) + ")";
-        }
-        errorTree.children.put(key, format(sub, newPrefix, indent));
+        String message = sub.getMessage();
+        String baseKey = (message == null || message.isBlank()) ? sub.toString() : message;
+        putUniqueChild(errorTree.children, baseKey, format(sub, newPrefix, indent));
       }
     } else if (e.getCause() != null) {
       errorTree.child = format(e.getCause(), newPrefix, indent);
@@ -90,6 +85,16 @@ public class ExceptionMap extends RuntimeException {
       errorTree.message = e.toString();
     }
     return errorTree;
+  }
+
+  private static void putUniqueChild(Map<String, ErrorTree> children, String baseKey,
+      ErrorTree child) {
+    String key = baseKey;
+    int suffix = 1;
+    while (children.containsKey(key)) {
+      key = baseKey + " (" + (++suffix) + ")";
+    }
+    children.put(key, child);
   }
 
   private void forEach(BiConsumer<ExceptionCategory, Exception> consumer) {

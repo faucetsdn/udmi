@@ -72,6 +72,7 @@ abstract class Summarizer {
         writer.println(CSV_JOINER.join(headers));
         combined.forEach(deviceId -> {
           LocalDevice localDevice = localDevices.get(deviceId);
+          DeviceOutcome outcome = localDevice != null ? localDevice.getOutcome() : null;
           CloudModel cloudModel = cloudModels.get(deviceId);
           String numId;
           String status;
@@ -79,7 +80,7 @@ abstract class Summarizer {
           String detail;
           if (cloudModel != null) {
             ModelOperation operation = ofNullable(cloudModel.operation).orElse(ModelOperation.READ);
-            if (localDevice != null && localDevice.hasBlockingErrors()) {
+            if (outcome != null && outcome.error_count > 0) {
               operation = ModelOperation.ERROR;
             }
             numId = ofNullable(cloudModel.num_id).orElse(UNKNOWN_NUM_ID);
@@ -88,7 +89,7 @@ abstract class Summarizer {
             detail = ofNullable(cloudModel.detail).orElse(NO_DETAIL);
           } else {
             numId = ofNullable(localDevice.getDeviceNumIdRaw()).orElse(UNKNOWN_NUM_ID);
-            status = localDevice.getStatus().toString();
+            status = outcome.status.toString();
             lastActive = localDevice.getLastActive();
             detail = NO_DETAIL;
           }
@@ -97,8 +98,7 @@ abstract class Summarizer {
           String metadataNormalized;
           int errorCount;
           int warningCount;
-          if (localDevice != null) {
-            DeviceOutcome outcome = localDevice.getOutcome();
+          if (outcome != null) {
             action = sanitizeCsv(ofNullable(outcome.action).map(Enum::toString).orElse(NO_DETAIL));
             configGenerated = Boolean.toString(outcome.config_generated);
             metadataNormalized = Boolean.toString(outcome.metadata_normalized);
