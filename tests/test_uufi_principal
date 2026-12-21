@@ -223,11 +223,13 @@ if grep -qF "publishClientSend : allow : /uufi/r/#" <<<"$out"; then
     echo "FAIL: MQTT role must not allow publishing to /uufi/r/#" >&2
     exit 1
 fi
-bin/uufi_principal //mqtt/localhost:18833 list | grep -qx "$SA"
+mqtt_list=$(bin/uufi_principal //mqtt/localhost:18833 list)
+grep -qx "$SA" <<<"$mqtt_list"
 bin/uufi_principal //mqtt/localhost:18833 update "$SA" --password "secret2"
 grep -q "setClientPassword ${SA_SLUG} secret2" "$STATE_DIR/mqtt_calls.log"
 bin/uufi_principal //mqtt/localhost:18833 delete "$SA"
-if bin/uufi_principal //mqtt/localhost:18833 list | grep -qx "$SA"; then
+mqtt_list=$(bin/uufi_principal //mqtt/localhost:18833 list)
+if grep -qx "$SA" <<<"$mqtt_list"; then
     echo "FAIL: deleted MQTT principal still listed" >&2
     exit 1
 fi
@@ -247,7 +249,8 @@ bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw1" --publi
 KID1=$(jq -r '.keys[0].kid' "$JWKS_DIR/my_svc.jwks.json")
 bin/uufi_principal //mqtt/localhost:18833 update my_svc --public-key "$KEY_DIR/k2.pub"
 [[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "2" ]]
-bin/uufi_principal //mqtt/localhost:18833 get my_svc | grep -qF "$KID1"
+svc_out=$(bin/uufi_principal //mqtt/localhost:18833 get my_svc)
+grep -qF "$KID1" <<<"$svc_out"
 bin/uufi_principal //mqtt/localhost:18833 update my_svc --remove-kid "$KID1"
 [[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "1" ]]
 [[ "$(jq -r '.keys[0].kid' "$JWKS_DIR/my_svc.jwks.json")" != "$KID1" ]]
@@ -272,8 +275,9 @@ grep -q "topics add-iam-policy-binding dev~udmi_uufi --member=serviceAccount:${S
 grep -q "subscriptions add-iam-policy-binding dev~udmi_uufi+${SA_SLUG} --member=serviceAccount:${SA} --role=roles/pubsub.subscriber" "$STATE_DIR/gcloud_calls.log"
 
 bin/uufi_principal //pubsub/my-proj/dev create "$SA2"
-bin/uufi_principal //pubsub/my-proj/dev list | grep -qx "$SA"
-bin/uufi_principal //pubsub/my-proj/dev list | grep -qx "$SA2"
+ps_list=$(bin/uufi_principal //pubsub/my-proj/dev list)
+grep -qx "$SA" <<<"$ps_list"
+grep -qx "$SA2" <<<"$ps_list"
 bin/uufi_principal //pubsub/my-proj/dev update "$SA2"
 bin/uufi_principal //pubsub/my-proj/dev delete "$SA2"
 bin/uufi_principal //pubsub/my-proj/dev delete "$SA"

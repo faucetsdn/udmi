@@ -60,10 +60,13 @@ if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SA" \
     fail "Expected --public-key to be rejected for service account principal $CRUD_SA"
 fi
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SA" --password "sa-pass-1"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SA" | grep -q "uufi_crud~example.iam.gserviceaccount.com"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SA"
+crud_out=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SA")
+grep -q "uufi_crud~example.iam.gserviceaccount.com" <<<"$crud_out"
+crud_list=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list)
+grep -qx "$CRUD_SA" <<<"$crud_list"
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "$CRUD_SA"
-if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SA"; then
+crud_list=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list)
+if grep -qx "$CRUD_SA" <<<"$crud_list"; then
     fail "Deleted principal $CRUD_SA still present in list"
 fi
 
@@ -72,8 +75,10 @@ CRUD1_KID=$(PYTHONPATH="$UDMI_ROOT/common/src/main/python" "$UUFI_PY" -m udmi.co
     pem-to-jwk "$KEY_DIR/crud1.pub" | jq -r '.kid')
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SVC" \
     --password "crud-pass-1" --public-key "$KEY_DIR/crud1.pub"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SVC" | grep -q "slug: $CRUD_SVC"
-"$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SVC"
+crud_out=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SVC")
+grep -q "slug: $CRUD_SVC" <<<"$crud_out"
+crud_list=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list)
+grep -qx "$CRUD_SVC" <<<"$crud_list"
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" update "$CRUD_SVC" \
     --password "crud-pass-2" --public-key "$KEY_DIR/crud2.pub"
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" verify "$CRUD_SVC" \
@@ -90,7 +95,8 @@ CRUD1_KID=$(PYTHONPATH="$UDMI_ROOT/common/src/main/python" "$UUFI_PY" -m udmi.co
     --cert "$SITE_MODEL/reflector/rsa_private.crt" \
     --key "$SITE_MODEL/reflector/rsa_private.pem"
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" delete "$CRUD_SVC"
-if "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list | grep -qx "$CRUD_SVC"; then
+crud_list=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" list)
+if grep -qx "$CRUD_SVC" <<<"$crud_list"; then
     fail "Deleted principal $CRUD_SVC still present in list"
 fi
 

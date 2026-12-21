@@ -149,6 +149,7 @@ services:
       - ./var/mosquitto/certs:/etc/mosquitto/certs
       - ./var/tmp:/usr/local/bin/udmis
       - ./var/sshKeys:/tmp/ssh_public_key
+      - ./var/uufi_keys/butler.key:/root/var/uufi_keys/butler.key:ro
     depends_on:
       udmis:
         condition: service_started
@@ -162,6 +163,8 @@ services:
       - POSTGRES_PORT=5432
       - POSTGRES_USER=postgres
       - POSTGRES_DB=postgres
+      - UUFI_AUTH_AUDIENCE=${UUFI_AUTH_AUDIENCE:-uufi://bridgehead}
+      - UUFI_SIGNING_KEY=/root/var/uufi_keys/butler.key
       
   influxdb:
     container_name: influxdb

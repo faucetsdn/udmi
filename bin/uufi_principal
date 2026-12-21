@@ -422,7 +422,9 @@ mqtt_update() {
         mosq_ctrl createRole "$role"
     fi
     mqtt_apply_role_acls "$role" "$slug"
-    if ! mosq_ctrl getClient "$slug" | grep -qF "$role"; then
+    local client_info
+    client_info=$(mosq_ctrl getClient "$slug")
+    if ! grep -qF "$role" <<<"$client_info"; then
         mosq_ctrl addClientRole "$slug" "$role"
     fi
     local jwks_file="${MQTT_JWKS_DIR}/${slug}.jwks.json"
