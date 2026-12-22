@@ -52,18 +52,18 @@
           },
           "modbus": {
             "adjunct.paths": {
-              "serial_port": { "style": "bold" },
-              "baud_rate": { "style": "bold" },
-              "data_bits": { "style": "bold" },
-              "stop_bits": { "style": "bold" },
+              "protocol": { "style": "bold" },
+              "device": { "style": "bold" },
+              "baud": { "style": "bold" },
               "parity": { "style": "bold" },
-              "encoding": { "style": "bold" }
+              "data_bits": { "style": "bold" },
+              "stop_bits": { "style": "bold" }
             }
           },
           "mbus": {
             "adjunct.paths": {
-              "serial_port": { "style": "bold" },
-              "baud_rate": { "style": "bold" },
+              "device": { "style": "bold" },
+              "baud": { "style": "bold" },
               "secondary_addr": { "style": "bold" }
             }
           },
@@ -79,8 +79,11 @@
       "description": "Named local network definitions",
       "additionalProperties": false,
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetModel>",
+      "propertyNames": {
+        "maxLength": 253
+      },
       "patternProperties": {
-        "^[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
+        "^([a-z][a-z0-9]*([_-][a-z0-9]+)*|\\.(([a-z0-9]|[a-z0-9][a-z0-9-]{0,61}[a-z0-9])\\.)*([a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9]))$": {
           "$ref": "file:model_localnet_family.json"
         }
       }

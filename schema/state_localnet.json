@@ -27,14 +27,23 @@
     "networks": {
       "additionalProperties": false,
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetState>",
+      "propertyNames": {
+        "maxLength": 253
+      },
       "patternProperties": {
-        "^[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
+        "^([a-z][a-z0-9]*([_-][a-z0-9]+)*|\\.(([a-z0-9]|[a-z0-9][a-z0-9-]{0,61}[a-z0-9])\\.)*([a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9]))$": {
           "$ref": "file:state_localnet_family.json"
         }
       }
     }
   },
-  "required": [
-    "families"
-  ]
+  "not": {
+    "allOf": [
+      { "not": { "required": ["families"] } },
+      { "not": { "required": ["networks"] } }
+    ]
+  },
+  "message": {
+    "not": "at least one of families or networks is required"
+  }
 }

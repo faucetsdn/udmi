@@ -3,6 +3,7 @@ package com.google.daq.mqtt.util.providers;
 import static com.google.udmi.util.GeneralUtils.CSV_JOINER;
 import static com.google.udmi.util.GeneralUtils.catchToMessage;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableSet;
@@ -88,5 +89,13 @@ public class EtherFamilyProviderTest {
         .map(ref -> validate(() -> provider.validateUrl(ref)))
         .filter(GeneralUtils::isNotEmpty).toList();
     assertEquals("Not enough validation errors for refs", BAD_REFERENCES.size(), badErrors.size());
+  }
+
+  @Test
+  public void ether_url_does_not_strip_mac_octet_as_port() {
+    String url = "ether://12:72:9f:28:0a:9b";
+    assertEquals("12:72:9f:28:0a:9b", FamilyProvider.extractUrlAddr(url));
+    assertFalse(FamilyProvider.hasExplicitPort(url));
+    FamilyProvider.validateUrlNetwork(url, null);
   }
 }

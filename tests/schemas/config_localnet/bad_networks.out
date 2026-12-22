@@ -1,0 +1,5 @@
+4 schema violations found
+  $.networks: property '.123' is not defined in the schema and the schema does not allow additional properties
+  $.networks: property '.c' is not defined in the schema and the schema does not allow additional properties
+  $.networks: property '.xn--ab-' is not defined in the schema and the schema does not allow additional properties
+  $.networks: property 'Panel-A' is not defined in the schema and the schema does not allow additional properties

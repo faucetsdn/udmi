@@ -50,6 +50,7 @@ import org.junit.Test;
 import udmi.schema.CloudModel;
 import udmi.schema.Credential.Key_format;
 import udmi.schema.ExecutionConfiguration;
+import udmi.schema.FamilyLocalnetConfig;
 import udmi.schema.FamilyLocalnetModel;
 import udmi.schema.IotAccess.IotProvider;
 import udmi.schema.LocalnetModel;
@@ -510,6 +511,24 @@ public class RegistrarTest {
   }
 
   @Test
+  public void missingGatewayLoadErrorNotMaskedTest() {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
+      localDevices.get("SNS-4").getMetadata().gateway.gateway_id = "GAT-100";
+    });
+
+    LocalDevice device = registrar.getWorkingDevices().get("SNS-4");
+    String errors = device.getTreeChildren().stream()
+        .map(entry -> entry.getKey() + ": " + entry.getValue().asString())
+        .collect(Collectors.joining("\n"));
+    assertTrue("Expected gateway load error to surface instead of being masked, got: " + errors,
+        errors.contains("While loading device metadata for GAT-100"));
+    assertFalse("Should not mask gateway load error as missing localnet.networks, got: " + errors,
+        errors.contains("No localnet.networks defined on gateway"));
+  }
+
+  @Test
   public void localnetWithoutFamiliesTest() {
     Registrar registrar = getRegistrar(ImmutableList.of());
     registrar.execute(() -> {
@@ -522,13 +541,43 @@ public class RegistrarTest {
       localDevices.get(GATEWAY_ID).getMetadata().localnet.families = null;
     });
 
-    for (String deviceId : ImmutableList.of("SNS-8", GATEWAY_ID)) {
-      LocalDevice device = registrar.getWorkingDevices().get(deviceId);
-      assertEquals(deviceId + " should have no errors", Set.of(), device.getTreeChildren());
-      assertNotNull(deviceId + " generated config should exist", device.getSettings().config);
-      assertNull(deviceId + " generated config.localnet should be null when families is omitted",
-          device.deviceConfigObject().localnet);
-    }
+    LocalDevice sns8 = registrar.getWorkingDevices().get("SNS-8");
+    assertEquals("SNS-8 should have no errors", Set.of(), sns8.getTreeChildren());
+    assertNotNull("SNS-8 generated config should exist", sns8.getSettings().config);
+    assertNull("SNS-8 generated config.localnet should be null when families and networks omitted",
+        sns8.deviceConfigObject().localnet);
+
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    assertEquals(GATEWAY_ID + " should have no errors", Set.of(), gateway.getTreeChildren());
+    assertNotNull(GATEWAY_ID + " generated config should exist", gateway.getSettings().config);
+    assertNotNull(GATEWAY_ID + " generated config.localnet should exist when networks is defined",
+        gateway.deviceConfigObject().localnet);
+    assertNull(GATEWAY_ID + " generated config.localnet.families should be null",
+        gateway.deviceConfigObject().localnet.families);
+    FamilyLocalnetConfig modbusNet =
+        gateway.deviceConfigObject().localnet.networks.get("modbus_rtu_1");
+    assertNotNull("modbus_rtu_1 network config should be delivered to gateway", modbusNet);
+    assertEquals("modbus", modbusNet.family);
+    assertEquals("RTU", modbusNet.adjunct.get("protocol"));
+    assertEquals("COM1", modbusNet.adjunct.get("device"));
+    assertEquals("9600", modbusNet.adjunct.get("baud"));
+    assertEquals("none", modbusNet.adjunct.get("parity"));
+    assertEquals("8", modbusNet.adjunct.get("data_bits"));
+    assertEquals("1", modbusNet.adjunct.get("stop_bits"));
+  }
+
+  @Test
+  public void emptySingleLabelNetworkRejectedTest() {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
+      localDevices.get(GATEWAY_ID).getMetadata().localnet.networks
+          .put("panel-a", new FamilyLocalnetModel());
+    });
+
+    LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+    assertTrue("Gateway with empty single-label network should record schema violation",
+        gateway.hasCategory(ExceptionCategory.schema));
   }
 
   @Test

@@ -34,6 +34,7 @@ import udmi.schema.DiscoveryConfig;
 import udmi.schema.FamilyDiscoveryConfig;
 import udmi.schema.FamilyDiscoveryModel;
 import udmi.schema.FamilyLocalnetConfig;
+import udmi.schema.FamilyLocalnetModel;
 import udmi.schema.GatewayConfig;
 import udmi.schema.LocalnetConfig;
 import udmi.schema.Metadata;
@@ -316,6 +317,15 @@ public class ConfigManager {
             }
 
             getFamilyProvider(targetFamily).validateUrl(fullRef);
+            String gatewayId = getGatewayId();
+            if (siteModel != null && gatewayId != null
+                && FamilyProvider.urlRequiresNetworkMatch(fullRef)) {
+              Metadata gatewayMetadata = siteModel.loadDeviceMetadata(gatewayId);
+              Map<String, FamilyLocalnetModel> gatewayNetworks =
+                  gatewayMetadata != null && gatewayMetadata.localnet != null
+                      ? gatewayMetadata.localnet.networks : null;
+              FamilyProvider.validateUrlNetwork(fullRef, gatewayNetworks);
+            }
           });
     }
     return pointRef;
@@ -326,25 +336,51 @@ public class ConfigManager {
   }
 
   private LocalnetConfig getDeviceLocalnetConfig() {
-    if (metadata.localnet == null || metadata.localnet.families == null) {
+    if (metadata.localnet == null
+        || (metadata.localnet.families == null && metadata.localnet.networks == null)) {
       return null;
     }
 
-    // Just get the addr and networks to validate that they're defined properly.
-    metadata.localnet.families.keySet().forEach(family -> {
-      if (NAMED_FAMILIES.containsKey(family)) {
-        getLocalnetAddr(family);
-        getLocalnetNetwork(family);
-      } else {
-        addWarning("Unrecognized localnet protocol family " + family);
-      }
-    });
-
     LocalnetConfig localnetConfig = new LocalnetConfig();
-    localnetConfig.families = new HashMap<>();
-    metadata.localnet.families.keySet()
-        .forEach(family -> localnetConfig.families.put(family, new FamilyLocalnetConfig()));
+    if (metadata.localnet.families != null) {
+      // Just get the addr and networks to validate that they're defined properly.
+      metadata.localnet.families.keySet().forEach(family -> {
+        if (NAMED_FAMILIES.containsKey(family)) {
+          getLocalnetAddr(family);
+          getLocalnetNetwork(family);
+        } else {
+          addWarning("Unrecognized localnet protocol family " + family);
+        }
+      });
+      localnetConfig.families = new HashMap<>();
+      metadata.localnet.families.keySet()
+          .forEach(family -> localnetConfig.families.put(family, new FamilyLocalnetConfig()));
+    }
+
+    if (metadata.localnet.networks != null) {
+      localnetConfig.networks = new HashMap<>();
+      metadata.localnet.networks.forEach((networkKey, networkModel) -> {
+        captureSchemaViolation(
+            format("localnet network %s", networkKey),
+            () -> FamilyProvider.validateGatewayNetwork(networkKey, networkModel));
+        localnetConfig.networks.put(networkKey, toNetworkConfig(networkModel));
+      });
+    }
+
     return localnetConfig;
+  }
+
+  private FamilyLocalnetConfig toNetworkConfig(FamilyLocalnetModel networkModel) {
+    FamilyLocalnetConfig networkConfig = new FamilyLocalnetConfig();
+    if (networkModel != null) {
+      networkConfig.family = networkModel.family;
+      networkConfig.addr = networkModel.addr;
+      networkConfig.network = networkModel.network;
+      if (networkModel.adjunct != null) {
+        networkConfig.adjunct = new HashMap<>(networkModel.adjunct);
+      }
+    }
+    return networkConfig;
   }
 
   private void addWarning(String warning) {

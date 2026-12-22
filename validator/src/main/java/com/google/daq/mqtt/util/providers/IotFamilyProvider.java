@@ -14,6 +14,11 @@ public class IotFamilyProvider implements FamilyProvider {
   }
 
   @Override
+  public boolean usesGatewayNetworks() {
+    return false;
+  }
+
+  @Override
   public void validateAddr(String addr) {
     // TODO: Make this lookup the address as a device in the siteModel.
   }

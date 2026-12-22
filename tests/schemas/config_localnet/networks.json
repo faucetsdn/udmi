@@ -1,0 +1,52 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2026-11-24T19:00:01Z",
+  "families": {
+    "ipv4": {}
+  },
+  "networks": {
+    "modbus_rtu_1": {
+      "family": "modbus",
+      "adjunct": {
+        "protocol": "RTU",
+        "device": "/dev/ttyUSB0",
+        "baud": "9600",
+        "parity": "none",
+        "data_bits": "8",
+        "stop_bits": "1"
+      }
+    },
+    "localhost": {
+      "family": "modbus",
+      "addr": "127.0.0.1",
+      "adjunct": {
+        "protocol": "TCP"
+      }
+    },
+    "bacnet_1": {
+      "family": "bacnet",
+      "addr": "19233",
+      "network": "9288"
+    },
+    "bacnet_mstp_1": {
+      "family": "bacnet",
+      "addr": "19234",
+      "network": "9289",
+      "adjunct": {
+        "protocol": "MSTP",
+        "device": "/dev/ttyUSB1",
+        "baud": "38400",
+        "parity": "none",
+        "data_bits": "8",
+        "stop_bits": "1",
+        "mac": "1"
+      }
+    },
+    ".bms.site.local": {
+      "family": "fqdn"
+    },
+    ".xn--fsqu00a.com": {
+      "family": "fqdn"
+    }
+  }
+}

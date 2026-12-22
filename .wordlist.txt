@@ -42,6 +42,8 @@ EOF
 ETHMAC
 ETL
 FCU
+FQDN
+FQDNs
 Fallbacks
 FastMCP
 GCP
@@ -127,8 +129,10 @@ Serialisation
 Stackdriver
 Subprocess
 SystemModel
+TLD
 TLS
 TODO
+TP
 Tagabase
 Teardown
 Tekton
@@ -232,6 +236,7 @@ googlegroups
 hardcoded
 hoc
 hostname
+hostnames
 http
 https
 idToken
@@ -260,6 +265,7 @@ loglevel
 lookups
 loopback
 lsb
+mDNS
 mTLS
 macos
 mcp

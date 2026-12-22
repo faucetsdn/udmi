@@ -1267,13 +1267,25 @@
         "41489"
       ]
     },
-    "localnet.families.modbus.adjunct.serial_port": {
+    "localnet.families.modbus.adjunct.protocol": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
       "type": "string"
     },
-    "localnet.families.modbus.adjunct.baud_rate": {
+    "localnet.families.modbus.adjunct.device": {
+      "style": "bold",
+      "display": "show",
+      "section": "localnet",
+      "type": "string"
+    },
+    "localnet.families.modbus.adjunct.baud": {
+      "style": "bold",
+      "display": "show",
+      "section": "localnet",
+      "type": "string"
+    },
+    "localnet.families.modbus.adjunct.parity": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
@@ -1291,18 +1303,6 @@
       "section": "localnet",
       "type": "string"
     },
-    "localnet.families.modbus.adjunct.parity": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.encoding": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
     "localnet.families.mbus.addr": {
       "display": "show",
       "style": "bold",
@@ -1314,13 +1314,13 @@
         "41489"
       ]
     },
-    "localnet.families.mbus.adjunct.serial_port": {
+    "localnet.families.mbus.adjunct.device": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
       "type": "string"
     },
-    "localnet.families.mbus.adjunct.baud_rate": {
+    "localnet.families.mbus.adjunct.baud": {
       "style": "bold",
       "display": "show",
       "section": "localnet",

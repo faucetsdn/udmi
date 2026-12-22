@@ -35,7 +35,37 @@ The local device address `device` can be defined in one of two places, but **not
 The effective device address is resolved as:
 `device_address = metadata.localnet.families.<family>.addr != null ? localnet.families.<family>.addr : gateway.target.addr`
 
-*   **Addr Syntax Constraint:** For families like `modbus`, the effective device address (the `<addr>` component of the URL) must either **start with an alphabetical character** (e.g., `modbus_rtu_1` or `my-host`), or be formatted as a **valid 4-part IPv4 address** (e.g., `192.168.1.1` — starting with a number and having 4 octets separated by dots). A purely numeric, non-IP value like `"2"` is invalid as a host.
+#### Address Authority Classification & Gateway `localnet.networks` Matching
+Port stripping is delegated to the URL scheme's `FamilyProvider.validatePort` (for example, `ether` does not support ports, so colons in a MAC address such as `ether://12:72:9f:28:0a:9b` are preserved as part of the address; `ipv6` only treats `:` immediately following `]` as a port). Families that do not participate in gateway network lookup (`vendor` and `iot`) bypass `localnet.networks` matching. For participating families, the non-port `<addr>` authority component is validated under one of three mutually exclusive syntactic forms:
+
+1. **Self-Routed Literal** (e.g., IPv4 `192.168.1.1`, canonical bracketed IPv6 `[2001:db8::1]`, Ethernet MAC `12:72:9f:28:0a:9b`, or BACnet device instance `1234`):
+   * Validated directly against the protocol family's address format.
+   * Does not require an entry in the parent gateway's `localnet.networks` map.
+2. **Single-Label Identifier** (no `.`, matching `^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$`, e.g., `modbus_rtu_1`, `localhost`):
+   * Represents a named `localnet.networks` key (such as a serial/fieldbus network or an explicit exact-host alias). Bare, unqualified single-label hostnames and mDNS short names are **not** allowed; hostnames must be multi-label FQDNs (for example `panel-a.local`). If an alias such as `localhost` is needed, its `localnet.networks` entry must specify the exact target host in `addr` (such as `127.0.0.1`).
+   * Single-label entries are **protocol-scoped**: each key is owned by the single protocol `family` declared in its entry and is not shared across protocol families. If two protocols must reach the same host, use an IP literal, a multi-label FQDN under a shared leading-dot suffix, or distinct single-label alias keys (one per protocol family).
+   * When validated in a site model under a parent gateway (`gateway.gateway_id`), requires an **exact key match** in the gateway's `metadata.localnet.networks` map (`addr.equals(key)`). The matched entry must declare a known `family` and satisfy that family's network model rules; empty entries and unknown `family` values are rejected.
+3. **Canonical Multi-Label FQDN** (contains `.`, lowercase RFC 1123 labels ending in a valid public or private TLD such as `.com`, `.goog`, `.local`, `.lan`, with **no trailing dot**, e.g., `foo.google.com` or `sensor-1.local`):
+   * Validated via `FqdnFamilyProvider` (trailing root dots such as `foo.google.com.` are rejected to enforce a single canonical representation).
+   * When validated in a site model under a parent gateway, requires a **strict suffix match** against a leading-dot domain key in the gateway's `metadata.localnet.networks` map (e.g., `".google.com"` or `".local"`).
+
+Across all non-literal `<addr>` authorities, gateway network resolution evaluates the following predicate over the keys `key` of the parent gateway's `localnet.networks` map:
+
+```java
+key.startsWith(".") ? addr.endsWith(key) : addr.equals(key)
+```
+
+When multiple keys match (for example, both `.local` and `.bms.local` match `plc.bms.local`), the **longest matching key** is selected deterministically. Because every domain suffix key starts with `.` and valid `<addr>` values never start or end with `.`, `addr.endsWith(key)` inherently enforces DNS label boundaries (`foo.google.com` and `a.b.google.com` match `.google.com`, whereas `badgoogle.com` and apex `google.com` do not). Leading-dot suffix entries allow `family` to be omitted, or set to `"fqdn"` (any other or unknown `family` is rejected), so a single domain suffix entry covers all FQDN-addressed protocols on that gateway. Single-label entries always require a known `family` and are validated against the matched entry's provider rules.
+
+#### `localnet.networks` Entry Kinds
+
+| Entry Kind | Key Form | `family` | `addr` | `network` | `adjunct` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **DNS suffix zone** | Leading-dot suffix (e.g., `.bms.local`) | Optional; must be `fqdn` if set | Unused | Unused | Disallowed |
+| **Modbus serial bus** | Single-label key (e.g., `modbus_rtu_1`) | Required: `modbus` | Unused | Unused | Required: `protocol` (`RTU` or `ASCII`), `device`, `baud`, `parity`, `data_bits`, `stop_bits` |
+| **Modbus TCP exact-host alias** | Single-label key (e.g., `localhost`) | Required: `modbus` | Required: IPv4, canonical IPv6, or lowercase FQDN | Unused | Required: `protocol` (`TCP`); serial keys disallowed |
+| **BACnet network (default / IP)** | Single-label key (e.g., `bacnet_1`) | Required: `bacnet` | Optional: gateway device instance (`1`–`4194303`) | Optional: BACnet network number (`1`–`65534`) | Optional; if set, `protocol: "IP"` (serial keys and `mac` disallowed) |
+| **BACnet MS/TP serial bus** | Single-label key (e.g., `bacnet_mstp_1`) | Required: `bacnet` | Optional: gateway device instance (`1`–`4194303`) | Optional: BACnet network number (`1`–`65534`) | Required: `protocol` (`MSTP`), `device`, `baud`, `parity`, `data_bits`, `stop_bits`; optional `mac` (`0`–`127`) |
 
 ### 2. URL Combination Logic
 For standard configurations, the system constructs the complete URL by concatenating the components:
@@ -147,9 +177,9 @@ An address family representing BACnet devices and objects.
 An address family representing Modbus registers.
 * **Combined Example:**
   * **Gateway Target Family**: `modbus`
-  * **Gateway Target Addr**: `2`
-  * **Point Ref**: `3/40005?type=UINT32&worder=LWF&scale=0.01&network=modbus_rtu_1`
-  * **Resulting URL**: `modbus://2/3/40005?type=UINT32&worder=LWF&scale=0.01&network=modbus_rtu_1`
+  * **Gateway Target Addr**: `modbus_rtu_1/2`
+  * **Point Ref**: `3/40005?type=UINT32&worder=LWF&scale=0.01`
+  * **Resulting URL**: `modbus://modbus_rtu_1/2/3/40005?type=UINT32&worder=LWF&scale=0.01`
 
 ---
 
@@ -206,7 +236,7 @@ In the example below, the device collects data from a BACnet device (`1234`) and
         "ref": "bacnet://1234/AI/1"
       },
       "fan_power": {
-        "ref": "modbus://2/3/40001/1?type=INT16&network=modbus_rtu_1"
+        "ref": "modbus://modbus_rtu_1/2/3/40001/1?type=INT16"
       }
     }
   }
@@ -214,4 +244,4 @@ In the example below, the device collects data from a BACnet device (`1234`) and
 ```
 **Generated & Validated URLs:**
 * `room_temperature`: `bacnet://1234/AI/1` (Validated under `"bacnet"` due to the `bacnet://` prefix)
-* `fan_power`: `modbus://2/3/40001/1?type=INT16&network=modbus_rtu_1` (Validated under `"modbus"` due to the `modbus://` prefix)
+* `fan_power`: `modbus://modbus_rtu_1/2/3/40001/1?type=INT16` (Validated under `"modbus"` due to the `modbus://` prefix)

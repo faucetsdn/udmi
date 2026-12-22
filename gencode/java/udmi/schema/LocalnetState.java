@@ -32,11 +32,6 @@ public class LocalnetState {
     @JsonProperty("version")
     @JsonPropertyDescription("Version of the UDMI schema")
     public java.lang.String version;
-    /**
-     * 
-     * (Required)
-     * 
-     */
     @JsonProperty("families")
     public HashMap<String, FamilyLocalnetState> families;
     @JsonProperty("networks")

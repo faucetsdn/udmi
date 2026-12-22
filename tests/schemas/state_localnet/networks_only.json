@@ -1,0 +1,10 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2026-11-24T19:00:01Z",
+  "networks": {
+    "modbus_rtu_1": {
+      "addr": "/dev/ttyUSB0"
+    },
+    ".xn--fsqu00a.com": {}
+  }
+}
