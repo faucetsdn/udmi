@@ -13,7 +13,9 @@ import json
 import os
 import sys
 from typing import Any, Dict, FrozenSet, Iterable, Optional, Type
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from mcp.uufi.errors import UUFIControlError
 from mcp.uufi.provider import UUFIProvider
@@ -864,6 +866,39 @@ def run_http_server(
         provider.disconnect()
 
 
+def check_http_health(
+    host: str = "127.0.0.1",
+    port: int = 8087,
+    auth_token: Optional[str] = None,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    """Probes a running UUFI MCP HTTP server's authenticated /health endpoint."""
+    resolved_token = _validate_auth_token(
+        auth_token if auth_token is not None else os.environ.get(AUTH_TOKEN_ENV)
+    )
+    normalized_host = _normalize_allowed_host(host)
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port: {port!r}")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError(f"Invalid timeout: {timeout!r}")
+    host_part = f"[{normalized_host}]" if ":" in normalized_host else normalized_host
+    url = f"http://{host_part}:{port}/health"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {resolved_token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Health check failed for {url}: HTTP {resp.status}")
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Health check failed for {url}: HTTP {e.code}") from e
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"Health check failed for {url}: {e}") from e
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Constructs the CLI argument parser for mcp.uufi.server."""
     parser = argparse.ArgumentParser(description="UDMI UUFI MCP Server")
@@ -887,6 +922,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     health_parser = subparsers.add_parser("health", help="Check UUFI connection health")
     health_parser.add_argument("--project-spec", default=None, help="Target UUFI URI")
+
+    healthcheck_parser = subparsers.add_parser(
+        "healthcheck", help="Probe a running HTTP server's authenticated /health endpoint"
+    )
+    healthcheck_parser.add_argument(
+        "--host", default="127.0.0.1", help="Target host (default: 127.0.0.1)"
+    )
+    healthcheck_parser.add_argument(
+        "--port", type=int, default=8087, help="Target port (default: 8087)"
+    )
+    healthcheck_parser.add_argument(
+        "--timeout", type=float, default=3.0, help="Request timeout seconds (default: 3.0)"
+    )
 
     hs_parser = subparsers.add_parser("handshake", help="Execute single-channel session query")
     hs_parser.add_argument("--project-spec", default=None, help="Target UUFI URI")
@@ -991,6 +1039,18 @@ def main():
             print(json.dumps(provider.health(), indent=2))
         finally:
             provider.disconnect()
+        return
+
+    if args.command == "healthcheck":
+        try:
+            check_http_health(
+                host=args.host,
+                port=args.port,
+                timeout=args.timeout,
+            )
+        except (ValueError, RuntimeError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         return
 
     if args.command == "handshake":

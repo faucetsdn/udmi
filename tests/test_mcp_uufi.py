@@ -28,6 +28,7 @@ from mcp.uufi.server import (
     MCP_TOOLS,
     UUFIMcpServer,
     build_arg_parser,
+    check_http_health,
     make_http_handler,
     resolve_allowed_hosts,
     run_http_server,
@@ -1316,6 +1317,112 @@ class TestUUFIMcpServerAndClient(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn(AUTH_TOKEN_ENV, proc.stderr)
+
+    def test_http_healthcheck_helper_and_cli(self):
+        """Verifies check_http_health and the `healthcheck` CLI subcommand against /health."""
+        provider = UUFIProvider(
+            project_spec="mqtt://localhost:18833",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        server = UUFIMcpServer(provider)
+        token = "healthcheck-token"
+        httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_http_handler(server, auth_token=token)
+        )
+        port = httpd.server_port
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        base_env = {k: v for k, v in os.environ.items() if k != AUTH_TOKEN_ENV}
+        base_env["PYTHONPATH"] = (
+            f"{os.path.join(REPO_ROOT, 'common', 'src', 'main', 'python')}:{REPO_ROOT}"
+        )
+        cmd = [
+            sys.executable,
+            "-m",
+            "mcp.uufi.server",
+            "healthcheck",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--timeout",
+            "3",
+        ]
+
+        try:
+            with patch.object(provider, "health", return_value={"status": "UP"}):
+                self.assertEqual(
+                    check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=3.0),
+                    {"status": "UP"},
+                )
+
+                ok = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env={**base_env, AUTH_TOKEN_ENV: token},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+
+                missing = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn(AUTH_TOKEN_ENV, missing.stderr)
+
+                wrong = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env={**base_env, AUTH_TOKEN_ENV: "wrong-token"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(wrong.returncode, 0)
+                self.assertIn("HTTP 401", wrong.stderr)
+
+            with patch.object(provider, "health", return_value={"status": "DOWN"}):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                    check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=3.0)
+
+                unhealthy = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env={**base_env, AUTH_TOKEN_ENV: token},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(unhealthy.returncode, 0)
+                self.assertIn("HTTP 503", unhealthy.stderr)
+
+            with self.assertRaises(ValueError):
+                check_http_health(host="127.0.0.1", port=port, auth_token="")
+            with self.assertRaises(ValueError):
+                check_http_health(host="0.0.0.0", port=port, auth_token=token)
+            with self.assertRaises(ValueError):
+                check_http_health(host="127.0.0.1", port=0, auth_token=token)
+            with self.assertRaises(ValueError):
+                check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        with self.assertRaises(RuntimeError):
+            check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=1.0)
 
 
 if __name__ == "__main__":

@@ -180,26 +180,30 @@ spec:
           exec:
             command:
             - python3
-            - -c
-            - >-
-              import os, urllib.request;
-              req = urllib.request.Request(
-              'http://127.0.0.1:8087/health',
-              headers={'Authorization': 'Bearer ' + os.environ['UUFI_MCP_AUTH_TOKEN']});
-              urllib.request.urlopen(req, timeout=3).read()
+            - -m
+            - mcp.uufi.server
+            - healthcheck
+            - --host
+            - 127.0.0.1
+            - --port
+            - "8087"
+            - --timeout
+            - "3"
           initialDelaySeconds: 5
           periodSeconds: 10
         readinessProbe:
           exec:
             command:
             - python3
-            - -c
-            - >-
-              import os, urllib.request;
-              req = urllib.request.Request(
-              'http://127.0.0.1:8087/health',
-              headers={'Authorization': 'Bearer ' + os.environ['UUFI_MCP_AUTH_TOKEN']});
-              urllib.request.urlopen(req, timeout=3).read()
+            - -m
+            - mcp.uufi.server
+            - healthcheck
+            - --host
+            - 127.0.0.1
+            - --port
+            - "8087"
+            - --timeout
+            - "3"
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
