@@ -1,5 +1,6 @@
 """Unit and integration test suite for UDMI UUFI MCP Server, Provider, and Client (v3 contract)."""
 
+import http.client
 import json
 import os
 import socket
@@ -21,12 +22,16 @@ from mcp.uufi.client import UUFIClient
 from mcp.uufi.errors import UUFIControlError
 from mcp.uufi.provider import UUFIProvider
 from mcp.uufi.server import (
+    AUTH_TOKEN_ENV,
     JSONRPC_CONTROL_CONFLICT_CODE,
     JSONRPC_CONTROL_ERROR_CODE,
     MCP_TOOLS,
     UUFIMcpServer,
     build_arg_parser,
+    check_http_health,
     make_http_handler,
+    resolve_allowed_hosts,
+    run_http_server,
 )
 from http.server import ThreadingHTTPServer
 
@@ -160,6 +165,93 @@ class TestUUFIProvider(unittest.TestCase):
             UUFIProvider._parse_uufi_topic_segments(t_multi),
             ("ZZ-TRI-FECTA", "AHU-1", "config", "pointset", "zone_temp"),
         )
+
+    def test_registry_and_device_id_segment_validation(self):
+        """Rejects unsafe topic segments, empty/non-string IDs, and device_id without registry_id."""
+        bad_segments = (
+            "",
+            "   ",
+            "REG/sub",
+            "REG\\sub",
+            "+",
+            "REG+1",
+            "#",
+            "REG#1",
+            "REG 1",
+            "REG\t1",
+            "REG\n",
+            "REG\r",
+            "REG\x001",
+            123,
+        )
+        for bad in bad_segments:
+            with self.subTest(bad_registry=bad):
+                with self.assertRaises(ValueError):
+                    self.provider.get_topic("config", "pointset", registry_id=bad, device_id="AHU-1")
+                with self.assertRaises(ValueError):
+                    self.provider.create_envelope(
+                        "config", "pointset", registry_id=bad, device_id="AHU-1", inner_payload={}
+                    )
+            with self.subTest(bad_device=bad):
+                with self.assertRaises(ValueError):
+                    self.provider.get_topic(
+                        "config", "pointset", registry_id="ZZ-TRI-FECTA", device_id=bad
+                    )
+                with self.assertRaises(ValueError):
+                    self.provider.create_envelope(
+                        "config",
+                        "pointset",
+                        registry_id="ZZ-TRI-FECTA",
+                        device_id=bad,
+                        inner_payload={},
+                    )
+
+        # device_id without registry_id must fail fast instead of silently dropping device_id.
+        with self.assertRaises(ValueError):
+            self.provider.get_topic("config", "pointset", registry_id=None, device_id="AHU-1")
+        with self.assertRaises(ValueError):
+            self.provider.create_envelope(
+                "config", "pointset", registry_id=None, device_id="AHU-1", inner_payload={}
+            )
+
+        # Registry-only and global topics remain valid.
+        self.assertEqual(
+            self.provider.get_topic("config", "udmi", registry_id="ZZ-TRI-FECTA"),
+            "/uufi/r/ZZ-TRI-FECTA/c/config/udmi",
+        )
+        self.assertEqual(self.provider.get_topic("config", "udmi"), "/uufi/c/config/udmi")
+
+    def test_sub_set_key_rejects_trailing_newline(self):
+        """Verifies SUBSET_KEY_PATTERN and SUBSET_KEY_STRICT_PATTERN reject trailing newlines."""
+        cases = (
+            ("config", "pointset", "zone_temp\n"),
+            ("state", "pointset", "zone_temp\n"),
+            ("config", "discovery", "ether\n"),
+            ("config", "blobset", "_iot_endpoint_config\n"),
+            ("state", "blobset", "firmware\n"),
+            ("events", "pointset", "zone_temp\n"),
+            ("events", "blobset", "_iot_endpoint_config\n"),
+            ("config", "pointset", "zone_temp\r\n"),
+        )
+        for sub_type, sub_folder, key in cases:
+            with self.subTest(sub_type=sub_type, sub_folder=sub_folder, key=key):
+                with self.assertRaises(ValueError):
+                    self.provider.get_topic(
+                        sub_type,
+                        sub_folder,
+                        registry_id="ZZ-TRI-FECTA",
+                        device_id="AHU-1",
+                        sub_set_key=key,
+                    )
+                with self.assertRaises(ValueError):
+                    self.provider.create_envelope(
+                        sub_type,
+                        sub_folder,
+                        registry_id="ZZ-TRI-FECTA",
+                        device_id="AHU-1",
+                        sub_set_key=key,
+                        inner_payload={},
+                    )
 
     def test_envelope_creation_content_plane_and_opaque_update_from(self):
         """Verifies content/plane framing, omitted projectId on MQTT, and opaque updateFrom."""
@@ -941,11 +1033,14 @@ class TestUUFIMcpServerAndClient(unittest.TestCase):
         port = sock.getsockname()[1]
         sock.close()
 
-        httpd = ThreadingHTTPServer(("127.0.0.1", port), make_http_handler(server))
+        token = "test-bearer-token"
+        httpd = ThreadingHTTPServer(
+            ("127.0.0.1", port), make_http_handler(server, auth_token=token)
+        )
         srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         srv_thread.start()
         try:
-            client = UUFIClient(port=port, timeout=5.0)
+            client = UUFIClient(port=port, timeout=5.0, auth_token=token)
             with patch.object(
                 provider,
                 "publish_config",
@@ -1007,6 +1102,327 @@ class TestUUFIMcpServerAndClient(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_http_security_cors_host_origin_and_bearer_auth(self):
+        """Verifies no CORS headers, strict Host/Origin validation, and required Bearer auth."""
+        provider = UUFIProvider(
+            project_spec="mqtt://localhost:18833",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        server = UUFIMcpServer(provider)
+        token = "s3cr3t-uufi-token"
+        httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_http_handler(server, auth_token=token)
+        )
+        port = httpd.server_port
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        def _req(method, path, headers, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        delete_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "delete_config",
+                "params": {
+                    "registry_id": "ZZ-TRI-FECTA",
+                    "device_id": "AHU-1",
+                    "sub_folder": "localnet",
+                    "wait_for_ack": False,
+                },
+            }
+        )
+        valid_host = f"127.0.0.1:{port}"
+        auth_header = f"Bearer {token}"
+
+        try:
+            # Invalid Host headers are rejected with 403 even with a valid token.
+            for bad_host in (
+                "evil.example",
+                f"evil.example:{port}",
+                "127.0.0.1",
+                f"127.0.0.1:{port + 1}",
+                f"user@127.0.0.1:{port}",
+                "127.0.0.1:",
+            ):
+                with self.subTest(bad_host=bad_host):
+                    status, hdrs, _ = _req(
+                        "POST",
+                        "/rpc",
+                        {
+                            "Host": bad_host,
+                            "Authorization": auth_header,
+                            "Content-Type": "application/json",
+                        },
+                        body=delete_body,
+                    )
+                    self.assertEqual(status, 403)
+                    self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+            # Cross-origin and malformed Origin headers are rejected with 403 even with a valid token.
+            for bad_origin in (
+                "https://evil.example",
+                "http://evil.example",
+                f"http://localhost:{port}",
+                f"https://127.0.0.1:{port}",
+                f"http://127.0.0.1:{port + 1}",
+                f"http://127.0.0.1:{port}/extra",
+                "null",
+                "",
+            ):
+                with self.subTest(bad_origin=bad_origin):
+                    status, hdrs, _ = _req(
+                        "POST",
+                        "/rpc",
+                        {
+                            "Host": valid_host,
+                            "Origin": bad_origin,
+                            "Authorization": auth_header,
+                            "Content-Type": "application/json",
+                        },
+                        body=delete_body,
+                    )
+                    self.assertEqual(status, 403)
+                    self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+            # Missing or invalid Bearer tokens are rejected with 401 on all endpoints.
+            for method, path, body in (
+                ("POST", "/rpc", delete_body),
+                ("GET", "/api/events", None),
+                ("GET", "/health", None),
+                ("HEAD", "/health", None),
+                ("OPTIONS", "/rpc", None),
+            ):
+                for bad_auth in (None, "", "Basic abc", f"bearer {token}", "Bearer wrong", f"Bearer  {token}"):
+                    with self.subTest(method=method, path=path, bad_auth=bad_auth):
+                        headers = {"Host": valid_host}
+                        if bad_auth is not None:
+                            headers["Authorization"] = bad_auth
+                        if body is not None:
+                            headers["Content-Type"] = "application/json"
+                        status, hdrs, resp_body = _req(method, path, headers, body=body)
+                        self.assertEqual(status, 401)
+                        self.assertEqual(hdrs.get("WWW-Authenticate"), "Bearer")
+                        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+                        if method == "HEAD":
+                            self.assertEqual(resp_body, b"")
+
+            # None of the rejected requests may have dispatched delete_config.
+            self.assertEqual(provider.get_published_messages(), [])
+
+            # Authenticated same-origin POST, localhost Host, GET, and OPTIONS succeed without CORS.
+            status, hdrs, _ = _req(
+                "POST",
+                "/rpc",
+                {
+                    "Host": valid_host,
+                    "Origin": f"http://{valid_host}",
+                    "Authorization": auth_header,
+                    "Content-Type": "application/json",
+                },
+                body=delete_body,
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+            self.assertEqual(len(provider.get_published_messages()), 1)
+
+            status, hdrs, _ = _req(
+                "GET",
+                "/api/events",
+                {"Host": f"localhost:{port}", "Authorization": auth_header},
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+            status, hdrs, _ = _req(
+                "OPTIONS",
+                "/rpc",
+                {"Host": valid_host, "Authorization": auth_header},
+            )
+            self.assertEqual(status, 204)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+            # UUFIClient reads UUFI_MCP_AUTH_TOKEN from the environment when auth_token is omitted.
+            with patch.dict(os.environ, {AUTH_TOKEN_ENV: token}):
+                env_client = UUFIClient(port=port, timeout=5.0)
+                events = env_client.poll_events()
+                self.assertEqual(events["events"], [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_http_server_config_fails_fast(self):
+        """Verifies missing/invalid auth token and wildcard bind without --allowed-host fail fast."""
+        provider = UUFIProvider(
+            project_spec="mqtt://localhost:18833",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        server = UUFIMcpServer(provider)
+
+        for bad_token in (None, "", "   ", "has space", "trailing\n"):
+            with self.subTest(bad_token=bad_token):
+                with self.assertRaises(ValueError):
+                    make_http_handler(server, auth_token=bad_token)
+
+        with self.assertRaises(ValueError):
+            UUFIClient(port=8087, auth_token="")
+        with self.assertRaises(ValueError):
+            UUFIClient(port=8087, auth_token="bad token")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(AUTH_TOKEN_ENV, None)
+            with self.assertRaises(ValueError):
+                run_http_server(provider, port=0, host="127.0.0.1")
+
+        for wildcard in ("0.0.0.0", "::", ""):
+            with self.assertRaises(ValueError):
+                resolve_allowed_hosts(wildcard)
+        for bad_allowed in ("0.0.0.0", "::", "uufi-mcp:8087", "[::1]:8087", "bad/host", ""):
+            with self.assertRaises(ValueError):
+                resolve_allowed_hosts("0.0.0.0", [bad_allowed])
+        with self.assertRaises(ValueError):
+            resolve_allowed_hosts("0.0.0.0", [])
+
+        self.assertEqual(
+            resolve_allowed_hosts("0.0.0.0", ["UUFI-MCP", "127.0.0.1", "[::1]"]),
+            frozenset({"uufi-mcp", "127.0.0.1", "::1"}),
+        )
+        self.assertEqual(
+            resolve_allowed_hosts("127.0.0.1"),
+            frozenset({"127.0.0.1", "localhost", "::1"}),
+        )
+        self.assertEqual(resolve_allowed_hosts("uufi-mcp"), frozenset({"uufi-mcp"}))
+
+        # CLI `serve` exits non-zero when UUFI_MCP_AUTH_TOKEN is unset.
+        env = {k: v for k, v in os.environ.items() if k != AUTH_TOKEN_ENV}
+        env["PYTHONPATH"] = f"{os.path.join(REPO_ROOT, 'common', 'src', 'main', 'python')}:{REPO_ROOT}"
+        proc = subprocess.run(
+            [sys.executable, "-m", "mcp.uufi.server", "serve", "--port", "0"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(AUTH_TOKEN_ENV, proc.stderr)
+
+    def test_http_healthcheck_helper_and_cli(self):
+        """Verifies check_http_health and the `healthcheck` CLI subcommand against /health."""
+        provider = UUFIProvider(
+            project_spec="mqtt://localhost:18833",
+            auto_connect=False,
+            offline_capture=True,
+        )
+        server = UUFIMcpServer(provider)
+        token = "healthcheck-token"
+        httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_http_handler(server, auth_token=token)
+        )
+        port = httpd.server_port
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        base_env = {k: v for k, v in os.environ.items() if k != AUTH_TOKEN_ENV}
+        base_env["PYTHONPATH"] = (
+            f"{os.path.join(REPO_ROOT, 'common', 'src', 'main', 'python')}:{REPO_ROOT}"
+        )
+        cmd = [
+            sys.executable,
+            "-m",
+            "mcp.uufi.server",
+            "healthcheck",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--timeout",
+            "3",
+        ]
+
+        try:
+            with patch.object(provider, "health", return_value={"status": "UP"}):
+                self.assertEqual(
+                    check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=3.0),
+                    {"status": "UP"},
+                )
+
+                ok = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env={**base_env, AUTH_TOKEN_ENV: token},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+
+                missing = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn(AUTH_TOKEN_ENV, missing.stderr)
+
+                wrong = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env={**base_env, AUTH_TOKEN_ENV: "wrong-token"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(wrong.returncode, 0)
+                self.assertIn("HTTP 401", wrong.stderr)
+
+            with patch.object(provider, "health", return_value={"status": "DOWN"}):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                    check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=3.0)
+
+                unhealthy = subprocess.run(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env={**base_env, AUTH_TOKEN_ENV: token},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(unhealthy.returncode, 0)
+                self.assertIn("HTTP 503", unhealthy.stderr)
+
+            with self.assertRaises(ValueError):
+                check_http_health(host="127.0.0.1", port=port, auth_token="")
+            with self.assertRaises(ValueError):
+                check_http_health(host="0.0.0.0", port=port, auth_token=token)
+            with self.assertRaises(ValueError):
+                check_http_health(host="127.0.0.1", port=0, auth_token=token)
+            with self.assertRaises(ValueError):
+                check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        with self.assertRaises(RuntimeError):
+            check_http_health(host="127.0.0.1", port=port, auth_token=token, timeout=1.0)
 
 
 if __name__ == "__main__":

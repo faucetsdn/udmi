@@ -6,17 +6,25 @@ specification (docs/specs/uufi.md) over MCP JSON-RPC 2.0 (stdio and HTTP).
 """
 
 import argparse
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
+import os
 import sys
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict, FrozenSet, Iterable, Optional, Type
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from mcp.uufi.errors import UUFIControlError
 from mcp.uufi.provider import UUFIProvider
 
 JSONRPC_CONTROL_ERROR_CODE = -32000
 JSONRPC_CONTROL_CONFLICT_CODE = -32001
+AUTH_TOKEN_ENV = "UUFI_MCP_AUTH_TOKEN"
+LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+WILDCARD_HOSTS: FrozenSet[str] = frozenset({"0.0.0.0", "::", ""})
 
 
 class UnknownToolError(Exception):
@@ -547,35 +555,214 @@ class UUFIMcpServer:
                 sys.stdout.flush()
 
 
+def _validate_auth_token(auth_token: Optional[str]) -> str:
+    """Validates that the configured HTTP bearer token is non-empty and whitespace-free."""
+    if not isinstance(auth_token, str) or not auth_token:
+        raise ValueError(f"Missing required bearer token; set {AUTH_TOKEN_ENV}")
+    if any(ch.isspace() for ch in auth_token):
+        raise ValueError("Bearer token must not contain whitespace")
+    return auth_token
+
+
+def _normalize_allowed_host(host: str) -> str:
+    """Normalizes a configured hostname or IP literal (without port) for Host validation."""
+    if not isinstance(host, str) or not host or host != host.strip():
+        raise ValueError(f"Invalid allowed host: {host!r}")
+    if any(ch in host for ch in ("/", "\\", "?", "#", "@")) or any(ch.isspace() for ch in host):
+        raise ValueError(f"Invalid allowed host: {host!r}")
+    if host.startswith("["):
+        candidate = host
+    elif host.count(":") >= 2:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as e:
+            raise ValueError(f"Invalid allowed host: {host!r}") from e
+        candidate = f"[{host}]"
+    else:
+        if ":" in host:
+            raise ValueError(
+                f"Invalid allowed host {host!r}: expected a hostname or IP without port"
+            )
+        candidate = host
+    parsed = urllib.parse.urlsplit(f"//{candidate}")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"Invalid allowed host: {host!r}") from e
+    if (
+        not parsed.hostname
+        or port is not None
+        or candidate.endswith(":")
+        or parsed.hostname in WILDCARD_HOSTS
+    ):
+        raise ValueError(
+            f"Invalid allowed host {host!r}: expected a non-wildcard hostname or IP without port"
+        )
+    if candidate.startswith("["):
+        try:
+            return str(ipaddress.IPv6Address(parsed.hostname))
+        except ValueError as e:
+            raise ValueError(f"Invalid allowed host: {host!r}") from e
+    return parsed.hostname
+
+
+def resolve_allowed_hosts(
+    bind_host: str,
+    allowed_hosts: Optional[Iterable[str]] = None,
+) -> FrozenSet[str]:
+    """Resolves the strict set of allowed HTTP Host header hostnames for a bind address."""
+    if allowed_hosts is not None:
+        normalized = frozenset(_normalize_allowed_host(h) for h in allowed_hosts)
+        if not normalized:
+            raise ValueError("allowed_hosts must not be empty")
+        return normalized
+    clean_bind = bind_host.strip().lower().strip("[]") if isinstance(bind_host, str) else ""
+    if clean_bind in WILDCARD_HOSTS:
+        raise ValueError(
+            f"Binding to wildcard host {bind_host!r} requires explicit --allowed-host values"
+        )
+    if clean_bind in LOOPBACK_HOSTS:
+        return LOOPBACK_HOSTS
+    return frozenset({_normalize_allowed_host(bind_host)})
+
+
 class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
-    """HTTP handler supporting JSON-RPC 2.0 and health endpoints."""
+    """HTTP handler supporting authenticated JSON-RPC 2.0 and health endpoints."""
 
     server_instance: Optional[UUFIMcpServer] = None
+    auth_token: Optional[str] = None
+    allowed_hosts: FrozenSet[str] = frozenset()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
-    def send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD")
-        self.send_header("Access-Control-Allow-Headers", "*")
+    def _send_json_error(
+        self,
+        status: int,
+        message: str,
+        is_head: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        body = json.dumps({"error": message}).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if not is_head:
+            self.wfile.write(body)
+
+    def _validated_host(self) -> Optional[str]:
+        host_headers = self.headers.get_all("Host")
+        if not host_headers or len(host_headers) != 1:
+            return None
+        raw_host = host_headers[0]
+        if (
+            not raw_host
+            or raw_host != raw_host.strip()
+            or raw_host.endswith(":")
+            or any(ch in raw_host for ch in ("/", "\\", "?", "#", "@"))
+            or any(ch.isspace() for ch in raw_host)
+        ):
+            return None
+        parsed = urllib.parse.urlsplit(f"//{raw_host}")
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        hostname = parsed.hostname
+        if not hostname or hostname not in self.allowed_hosts:
+            return None
+        effective_port = port if port is not None else 80
+        if effective_port != self.server.server_port:
+            return None
+        return hostname
+
+    def _is_valid_origin(self, request_hostname: str) -> bool:
+        origin_headers = self.headers.get_all("Origin")
+        if origin_headers is None:
+            return True
+        if len(origin_headers) != 1:
+            return False
+        raw_origin = origin_headers[0]
+        if (
+            not raw_origin
+            or raw_origin == "null"
+            or raw_origin != raw_origin.strip()
+            or any(ch.isspace() for ch in raw_origin)
+        ):
+            return False
+        parsed = urllib.parse.urlsplit(raw_origin)
+        if (
+            parsed.scheme != "http"
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.netloc.endswith(":")
+            or "@" in parsed.netloc
+            or "\\" in parsed.netloc
+        ):
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        effective_port = port if port is not None else 80
+        return parsed.hostname == request_hostname and effective_port == self.server.server_port
+
+    def _is_authenticated(self) -> bool:
+        if not self.auth_token:
+            return False
+        auth_headers = self.headers.get_all("Authorization")
+        if not auth_headers or len(auth_headers) != 1:
+            return False
+        header = auth_headers[0]
+        if not header.startswith("Bearer "):
+            return False
+        candidate = header[len("Bearer "):]
+        return hmac.compare_digest(candidate.encode("utf-8"), self.auth_token.encode("utf-8"))
+
+    def _authorize_request(self, is_head: bool = False) -> bool:
+        request_hostname = self._validated_host()
+        if request_hostname is None:
+            self._send_json_error(403, "Forbidden: invalid Host header", is_head=is_head)
+            return False
+        if not self._is_valid_origin(request_hostname):
+            self._send_json_error(403, "Forbidden: invalid Origin header", is_head=is_head)
+            return False
+        if not self._is_authenticated():
+            self._send_json_error(
+                401,
+                "Unauthorized: valid Bearer token required",
+                is_head=is_head,
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        return True
 
     def do_OPTIONS(self) -> None:
+        if not self._authorize_request():
+            return
         self.send_response(204)
-        self.send_cors_headers()
+        self.send_header("Allow", "GET, POST, HEAD, OPTIONS")
         self.end_headers()
 
     def do_POST(self) -> None:
-        content_len = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+        if not self._authorize_request():
+            return
         try:
+            content_len = int(self.headers.get("Content-Length", 0))
+            if content_len < 0:
+                raise ValueError("Invalid negative Content-Length")
+            body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
             req_data = json.loads(body)
             resp = self.server_instance.handle_request(req_data)
             resp_bytes = json.dumps(resp).encode("utf-8") if resp else b""
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
-            self.send_cors_headers()
             self.end_headers()
             if resp_bytes:
                 self.wfile.write(resp_bytes)
@@ -586,7 +773,6 @@ class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
             self.send_response(500)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(err_bytes)))
-            self.send_cors_headers()
             self.end_headers()
             self.wfile.write(err_bytes)
 
@@ -594,6 +780,8 @@ class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
         self.do_GET(is_head=True)
 
     def do_GET(self, is_head: bool = False) -> None:
+        if not self._authorize_request(is_head=is_head):
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
 
@@ -604,7 +792,6 @@ class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
-            self.send_cors_headers()
             self.end_headers()
             if not is_head:
                 self.wfile.write(content)
@@ -618,7 +805,6 @@ class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
-            self.send_cors_headers()
             self.end_headers()
             if not is_head:
                 self.wfile.write(content)
@@ -626,16 +812,26 @@ class UUFIMcpHttpHandler(BaseHTTPRequestHandler):
 
         self.send_response(404)
         self.send_header("Content-Type", "text/plain")
-        self.send_cors_headers()
         self.end_headers()
         if not is_head:
             self.wfile.write(b"Not Found")
 
 
-def make_http_handler(server: UUFIMcpServer) -> Type[UUFIMcpHttpHandler]:
-    """Creates a per-server HTTP handler class bound to the given UUFIMcpServer instance."""
+def make_http_handler(
+    server: UUFIMcpServer,
+    auth_token: str,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
+) -> Type[UUFIMcpHttpHandler]:
+    """Creates a per-server HTTP handler class bound to the server, bearer token, and host list."""
+    validated_token = _validate_auth_token(auth_token)
+    validated_hosts = frozenset(_normalize_allowed_host(h) for h in allowed_hosts)
+    if not validated_hosts:
+        raise ValueError("allowed_hosts must not be empty")
+
     class BoundUUFIMcpHttpHandler(UUFIMcpHttpHandler):
         server_instance = server
+        auth_token = validated_token
+        allowed_hosts = validated_hosts
 
     return BoundUUFIMcpHttpHandler
 
@@ -644,10 +840,20 @@ def run_http_server(
     provider: UUFIProvider,
     port: int = 8087,
     host: str = "127.0.0.1",
+    auth_token: Optional[str] = None,
+    allowed_hosts: Optional[Iterable[str]] = None,
 ) -> None:
     """Starts standalone multi-threaded HTTP JSON-RPC 2.0 daemon."""
+    resolved_token = _validate_auth_token(
+        auth_token if auth_token is not None else os.environ.get(AUTH_TOKEN_ENV)
+    )
+    resolved_hosts = resolve_allowed_hosts(host, allowed_hosts)
     server = UUFIMcpServer(provider)
-    handler_cls = make_http_handler(server)
+    handler_cls = make_http_handler(
+        server,
+        auth_token=resolved_token,
+        allowed_hosts=resolved_hosts,
+    )
 
     httpd = ThreadingHTTPServer((host, port), handler_cls)
     print(f"UUFI MCP Server listening on http://{host}:{port}/rpc", file=sys.stderr)
@@ -660,6 +866,39 @@ def run_http_server(
         provider.disconnect()
 
 
+def check_http_health(
+    host: str = "127.0.0.1",
+    port: int = 8087,
+    auth_token: Optional[str] = None,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    """Probes a running UUFI MCP HTTP server's authenticated /health endpoint."""
+    resolved_token = _validate_auth_token(
+        auth_token if auth_token is not None else os.environ.get(AUTH_TOKEN_ENV)
+    )
+    normalized_host = _normalize_allowed_host(host)
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port: {port!r}")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError(f"Invalid timeout: {timeout!r}")
+    host_part = f"[{normalized_host}]" if ":" in normalized_host else normalized_host
+    url = f"http://{host_part}:{port}/health"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {resolved_token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Health check failed for {url}: HTTP {resp.status}")
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Health check failed for {url}: HTTP {e.code}") from e
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"Health check failed for {url}: {e}") from e
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Constructs the CLI argument parser for mcp.uufi.server."""
     parser = argparse.ArgumentParser(description="UDMI UUFI MCP Server")
@@ -668,11 +907,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     serve_parser = subparsers.add_parser("serve", help="Start HTTP JSON-RPC 2.0 server daemon")
     serve_parser.add_argument("--port", type=int, default=8087, help="Listen port (default: 8087)")
     serve_parser.add_argument("--host", default="127.0.0.1", help="Listen host (default: 127.0.0.1)")
+    serve_parser.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        default=None,
+        help=(
+            "Allowed HTTP Host header hostname or IP without port (repeatable; defaults to "
+            "loopback hosts when bound to loopback, required for wildcard bind hosts)"
+        ),
+    )
     serve_parser.add_argument("--project-spec", default=None, help="Target UUFI URI")
     serve_parser.add_argument("--site-model", default=None, help="Site model directory")
 
     health_parser = subparsers.add_parser("health", help="Check UUFI connection health")
     health_parser.add_argument("--project-spec", default=None, help="Target UUFI URI")
+
+    healthcheck_parser = subparsers.add_parser(
+        "healthcheck", help="Probe a running HTTP server's authenticated /health endpoint"
+    )
+    healthcheck_parser.add_argument(
+        "--host", default="127.0.0.1", help="Target host (default: 127.0.0.1)"
+    )
+    healthcheck_parser.add_argument(
+        "--port", type=int, default=8087, help="Target port (default: 8087)"
+    )
+    healthcheck_parser.add_argument(
+        "--timeout", type=float, default=3.0, help="Request timeout seconds (default: 3.0)"
+    )
 
     hs_parser = subparsers.add_parser("handshake", help="Execute single-channel session query")
     hs_parser.add_argument("--project-spec", default=None, help="Target UUFI URI")
@@ -751,12 +1013,24 @@ def main():
     args = build_arg_parser().parse_args()
 
     if args.command == "serve":
+        try:
+            auth_token = _validate_auth_token(os.environ.get(AUTH_TOKEN_ENV))
+            allowed_hosts = resolve_allowed_hosts(args.host, args.allowed_hosts)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         provider = UUFIProvider(
             project_spec=args.project_spec,
             site_model=args.site_model,
             auto_connect=True,
         )
-        run_http_server(provider, port=args.port, host=args.host)
+        run_http_server(
+            provider,
+            port=args.port,
+            host=args.host,
+            auth_token=auth_token,
+            allowed_hosts=allowed_hosts,
+        )
         return
 
     if args.command == "health":
@@ -765,6 +1039,18 @@ def main():
             print(json.dumps(provider.health(), indent=2))
         finally:
             provider.disconnect()
+        return
+
+    if args.command == "healthcheck":
+        try:
+            check_http_health(
+                host=args.host,
+                port=args.port,
+                timeout=args.timeout,
+            )
+        except (ValueError, RuntimeError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         return
 
     if args.command == "handshake":
