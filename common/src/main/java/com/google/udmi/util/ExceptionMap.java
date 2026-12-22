@@ -65,16 +65,11 @@ public class ExceptionMap extends RuntimeException {
           errorTree.children.put(key, format(sub, newPrefix, indent)));
     } else if (e instanceof ValidationException validationException) {
       for (ValidationException sub : validationException.getCausingExceptions()) {
-        String trimmed = multiTrim(sub.getMessage());
-        String baseKey = trimmed.isBlank() ? formatExceptionFallback(sub) : trimmed;
-        putUniqueChild(errorTree.children, baseKey, format(sub, newPrefix, indent));
+        putUniqueChild(errorTree.children, childKey(sub), format(sub, newPrefix, indent));
       }
     } else if (e instanceof ExceptionList exceptionList) {
       for (Exception sub : exceptionList.exceptions()) {
-        String message = sub.getMessage();
-        String baseKey = (message == null || message.isBlank())
-            ? formatExceptionFallback(sub) : message;
-        putUniqueChild(errorTree.children, baseKey, format(sub, newPrefix, indent));
+        putUniqueChild(errorTree.children, childKey(sub), format(sub, newPrefix, indent));
       }
     } else if (e.getCause() != null) {
       errorTree.child = format(e.getCause(), newPrefix, indent);
@@ -87,6 +82,11 @@ public class ExceptionMap extends RuntimeException {
       errorTree.message = formatExceptionFallback(e);
     }
     return errorTree;
+  }
+
+  private static String childKey(Throwable sub) {
+    String trimmed = multiTrim(sub.getMessage());
+    return trimmed.isBlank() ? formatExceptionFallback(sub) : trimmed;
   }
 
   private static String formatExceptionFallback(Throwable e) {
@@ -138,6 +138,9 @@ public class ExceptionMap extends RuntimeException {
    * @param exception exception to add
    */
   public void put(ExceptionCategory key, Exception exception) {
+    if (exception == null) {
+      return;
+    }
     Exception previous = exceptions.get(key);
     if (previous == null) {
       exceptions.put(key, exception);
@@ -262,7 +265,8 @@ public class ExceptionMap extends RuntimeException {
         children =
             children.entrySet().stream()
                 .filter(entry -> !entry.getValue().purge(ignoreErrors))
-                .collect(Collectors.toMap(Entry::getKey, Entry::getValue));
+                .collect(Collectors.toMap(
+                    Entry::getKey, Entry::getValue, (first, second) -> first, TreeMap::new));
         return children.isEmpty();
       }
       return false;

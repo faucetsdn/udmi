@@ -9,6 +9,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.udmi.util.ExceptionMap.ErrorTree;
 import com.google.udmi.util.ExceptionMap.ExceptionCategory;
 import java.util.List;
+import java.util.TreeMap;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.junit.Test;
 
@@ -92,5 +94,49 @@ public class ExceptionMapTest {
         rendered.lines().filter(l -> l.equals("  duplicate")).count());
     assertFalse("No trailing colon-space or raw blank lines:\n" + rendered,
         rendered.contains(className + ":") || rendered.lines().anyMatch(String::isBlank));
+  }
+
+  @Test
+  public void exceptionListTrimsKeysAndPutIgnoresNull() {
+    ExceptionMap map = new ExceptionMap("Warnings");
+    map.put(ExceptionCategory.validation, null);
+    assertTrue(map.isEmpty());
+
+    map.put(ExceptionCategory.validation, new RuntimeException("  dup  "));
+    map.put(ExceptionCategory.validation, null);
+    ErrorTree single = ExceptionMap.format(map).children.get("validation");
+    assertEquals("dup", single.message);
+
+    map.put(ExceptionCategory.validation, new RuntimeException("dup\n"));
+    map.put(ExceptionCategory.validation, new RuntimeException("  \n  "));
+    ErrorTree list = ExceptionMap.format(map).children.get("validation");
+    assertEquals(List.of("dup", "dup (2)", RuntimeException.class.getName()),
+        List.copyOf(list.children.keySet()));
+  }
+
+  @Test
+  public void purgePreservesSortedTreeMapOrder() {
+    ExceptionList nested = new ExceptionList(List.of(
+        new RuntimeException("zeta"),
+        new RuntimeException("alpha"),
+        new RuntimeException("skip-me"),
+        new RuntimeException("middle")));
+    ExceptionMap map = new ExceptionMap("Errors");
+    map.put(ExceptionCategory.validation, nested);
+    map.put(ExceptionCategory.credentials, new RuntimeException("bad key"));
+    map.put(ExceptionCategory.files, new RuntimeException("skip-me"));
+
+    ErrorTree tree = ExceptionMap.format(map);
+    assertFalse(tree.purge(List.of(Pattern.compile("skip-me"))));
+    assertTrue(tree.children instanceof TreeMap);
+    assertEquals(List.of("credentials", "validation"), List.copyOf(tree.children.keySet()));
+
+    ErrorTree validation = tree.children.get("validation");
+    assertTrue(validation.children instanceof TreeMap);
+    assertEquals(List.of("alpha", "middle", "zeta"), List.copyOf(validation.children.keySet()));
+
+    assertTrue(tree.purge(List.of(Pattern.compile("alpha|middle|zeta|bad key"))));
+    assertTrue(tree.children instanceof TreeMap);
+    assertTrue(tree.children.isEmpty());
   }
 }

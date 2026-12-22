@@ -85,7 +85,6 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -949,7 +948,7 @@ class LocalDevice implements SiteDevice {
       writeErrorTreeNode(out, node.child);
     }
     if (node.children != null) {
-      new TreeMap<>(node.children).values().forEach(child -> writeErrorTreeNode(out, child));
+      node.children.values().forEach(child -> writeErrorTreeNode(out, child));
     }
   }
 
@@ -992,7 +991,7 @@ class LocalDevice implements SiteDevice {
       collectLeafMessages(node.child, leaves);
     }
     if (hasChildren) {
-      new TreeMap<>(node.children).values().forEach(child -> collectLeafMessages(child, leaves));
+      node.children.values().forEach(child -> collectLeafMessages(child, leaves));
     }
   }
 
@@ -1009,7 +1008,7 @@ class LocalDevice implements SiteDevice {
     if (tree.purge(ignoreErrors) || tree.children == null) {
       return List.of();
     }
-    return new ArrayList<>(new TreeMap<>(tree.children).entrySet());
+    return new ArrayList<>(tree.children.entrySet());
   }
 
   synchronized List<Entry<String, ErrorTree>> getErrorEntries() {
@@ -1030,16 +1029,12 @@ class LocalDevice implements SiteDevice {
     return extractEntries(warningMap, exceptionManager.forDevice(getDeviceId()));
   }
 
-  public boolean hasBlockingErrors() {
+  public boolean hasErrors() {
     return !getErrorEntries().isEmpty();
   }
 
   public boolean hasWarnings() {
     return !getWarningEntries().isEmpty();
-  }
-
-  public boolean hasErrors() {
-    return hasBlockingErrors();
   }
 
   String getNormalizedTimestamp() {
@@ -1144,19 +1139,7 @@ class LocalDevice implements SiteDevice {
   }
 
   public DeviceStatus getStatus() {
-    if (blocked) {
-      return DeviceStatus.BLOCKED;
-    }
-    if (metadata == null) {
-      return DeviceStatus.INVALID;
-    }
-    if (hasBlockingErrors()) {
-      return DeviceStatus.ERROR;
-    }
-    if (hasWarnings()) {
-      return DeviceStatus.WARNING;
-    }
-    return DeviceStatus.CLEAN;
+    return getOutcome().status;
   }
 
   public void captureError(ExceptionCategory exceptionType, Exception exception) {
@@ -1243,17 +1226,19 @@ class LocalDevice implements SiteDevice {
         () -> captureWarning(ExceptionCategory.metadata, new ValidationWarning(message)));
   }
 
+  // Inspects raw (unpurged) maps for backwards compatibility with existing callers.
   public synchronized boolean hasCategory(ExceptionCategory category) {
     return exceptionMap.hasCategory(category) || warningMap.hasCategory(category);
   }
 
   synchronized boolean hasErrorCategory(ExceptionCategory category) {
-    return exceptionMap.hasCategory(category)
-        || (isStrictWarnings() && warningMap.hasCategory(category));
+    String key = category.toString();
+    return getErrorEntries().stream().anyMatch(entry -> entry.getKey().equals(key));
   }
 
   synchronized boolean hasWarningCategory(ExceptionCategory category) {
-    return !isStrictWarnings() && warningMap.hasCategory(category);
+    String key = category.toString();
+    return getWarningEntries().stream().anyMatch(entry -> entry.getKey().equals(key));
   }
 
   void setAction(DeviceAction action) {

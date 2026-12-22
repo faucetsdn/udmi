@@ -410,6 +410,8 @@ public class Registrar {
     extraDevices = null;
     cloudModels = null;
     lastErrorSummary = null;
+    operationCounts.clear();
+    updatedDevices.set(0);
     summarizers.forEach(summarizer -> summarizer.outFile.delete());
     boolean errorsWritten = false;
     try {
@@ -427,7 +429,13 @@ public class Registrar {
         processSiteMetadata();
         processAllDevices(modelMunger);
       }
-      errorsWritten = true;
+      if (workingDevices != null) {
+        try {
+          writeDeviceErrorMaps();
+        } finally {
+          errorsWritten = true;
+        }
+      }
       writeErrors();
     } catch (ExceptionMap em) {
       ExceptionMap.format(em).write(System.err);
@@ -477,6 +485,17 @@ public class Registrar {
   @VisibleForTesting
   protected Map<String, LocalDevice> getWorkingDevices() {
     return workingDevices;
+  }
+
+  @VisibleForTesting
+  Map<ModelOperation, Integer> getOperationCounts() {
+    return operationCounts.entrySet().stream()
+        .collect(Collectors.toMap(Entry::getKey, entry -> entry.getValue().get()));
+  }
+
+  @VisibleForTesting
+  int getUpdatedDevices() {
+    return updatedDevices.get();
   }
 
   private void processSiteMetadata() {
@@ -544,14 +563,31 @@ public class Registrar {
   }
 
   private void writeDeviceErrorMaps() {
-    ifNotTrueThen(doNotUpdate, () -> workingDevices.values().forEach(LocalDevice::writeErrors));
+    if (doNotUpdate) {
+      return;
+    }
+    RuntimeException firstFailure = null;
+    for (LocalDevice device : new TreeMap<>(workingDevices).values()) {
+      try {
+        device.writeErrors();
+      } catch (RuntimeException e) {
+        if (firstFailure == null) {
+          firstFailure = e;
+        } else {
+          firstFailure.addSuppressed(e);
+        }
+      }
+    }
+    if (firstFailure != null) {
+      throw firstFailure;
+    }
   }
 
   private void writeDeviceErrorMapsOnAbort() {
     if (doNotUpdate) {
       return;
     }
-    for (LocalDevice device : workingDevices.values()) {
+    for (LocalDevice device : new TreeMap<>(workingDevices).values()) {
       try {
         device.writeErrorsOnAbort();
       } catch (Exception secondary) {
@@ -565,7 +601,6 @@ public class Registrar {
     if (workingDevices == null) {
       return;
     }
-    writeDeviceErrorMaps();
 
     Map<String, String> statusMap = new TreeMap<>();
     Map<String, Map<String, String>> errorsByCategory = new TreeMap<>();
@@ -664,7 +699,7 @@ public class Registrar {
     System.err.printf("  Outcomes: %sconfig_generated: %d/%d, metadata_normalized: %d/%d%n",
         actionBreakdown.isEmpty() ? "" : actionBreakdown + " | ",
         configGeneratedCount, totalDevices, metadataNormalizedCount, totalDevices);
-    printCategorySummary("Blocking errors:", errorsByCategory);
+    printCategorySummary("Errors:", errorsByCategory);
     printCategorySummary("Warnings (non-blocking):", warningsByCategory);
     if (!siteMetadataIssues.isEmpty()) {
       String label = siteModel.getStrictWarnings()

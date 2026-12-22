@@ -130,7 +130,7 @@ abstract class Summarizer {
       if (value == null) {
         return NO_DETAIL;
       }
-      return value.replace(',', ';').replace('\n', ' ').replace('\r', ' ');
+      return value.replace(',', ';').replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ');
     }
   }
 }

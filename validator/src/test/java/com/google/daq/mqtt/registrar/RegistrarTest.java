@@ -59,6 +59,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
@@ -570,7 +572,7 @@ public class RegistrarTest {
     LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
     assertTrue("Gateway should record settings error for null point name",
         gateway.hasErrorCategory(ExceptionCategory.settings));
-    assertTrue("Settings error should be a blocking error", gateway.hasBlockingErrors());
+    assertTrue("Settings error should be recorded as an error", gateway.hasErrors());
     assertEquals("Gateway should have ERROR status", DeviceStatus.ERROR, gateway.getStatus());
     assertGatewayCredentialsPreserved(registrar, gateway);
   }
@@ -589,7 +591,7 @@ public class RegistrarTest {
     LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
     assertTrue("Gateway should record validation warning for blank units",
         gateway.hasWarningCategory(ExceptionCategory.validation));
-    assertFalse("Blank units should not be a blocking error", gateway.hasBlockingErrors());
+    assertFalse("Blank units should not be recorded as an error", gateway.hasErrors());
     assertEquals("Gateway should have WARNING status", DeviceStatus.WARNING, gateway.getStatus());
     assertGatewayCredentialsPreserved(registrar, gateway);
   }
@@ -725,7 +727,7 @@ public class RegistrarTest {
 
     LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
     assertEquals(DeviceStatus.WARNING, gateway.getStatus());
-    assertFalse(gateway.hasBlockingErrors());
+    assertFalse(gateway.hasErrors());
     assertTrue(gateway.hasWarnings());
 
     DeviceOutcome outcome = gateway.getOutcome();
@@ -793,7 +795,7 @@ public class RegistrarTest {
 
     LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
     assertEquals(DeviceStatus.ERROR, gateway.getStatus());
-    assertTrue(gateway.hasBlockingErrors());
+    assertTrue(gateway.hasErrors());
     DeviceOutcome outcome = gateway.getOutcome();
     assertFalse(outcome.config_generated);
     assertTrue(outcome.metadata_normalized);
@@ -853,7 +855,7 @@ public class RegistrarTest {
 
     LocalDevice device = registrar.getWorkingDevices().get(DEVICE_ID);
     assertEquals(DeviceStatus.ERROR, device.getStatus());
-    assertTrue(device.hasBlockingErrors());
+    assertTrue(device.hasErrors());
     assertFalse(device.hasWarnings());
 
     Map<String, Object> summary = registrar.getLastErrorSummary();
@@ -1082,7 +1084,7 @@ public class RegistrarTest {
       assertEquals("Newlines in detail must not split CSV row", 2, lines.size());
       String[] cols = lines.get(1).split(", ");
       assertEquals("Commas in detail must not shift CSV columns", 10, cols.length);
-      assertEquals("first; second  third", cols[4]);
+      assertEquals("first; second third", cols[4]);
       assertEquals("ERROR", cols[5]);
       assertEquals("1", cols[8]);
     } finally {
@@ -1207,8 +1209,12 @@ public class RegistrarTest {
       JsonUtil.writeFile(siteCfg, iotConfig);
 
       final AtomicBoolean primaryRan = new AtomicBoolean();
+      final AtomicBoolean primaryGwHasErrors = new AtomicBoolean(true);
+      final AtomicInteger primaryUpdated = new AtomicInteger();
+      final AtomicReference<Map<ModelOperation, Integer>> primaryOps = new AtomicReference<>();
+      final AtomicReference<Registrar> registrarRef = new AtomicReference<>();
       Registrar registrar = registrarWithCloudManager(
-          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-A"),
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-A", "-u"),
           (config, toolName) -> new CloudIotManager(config, toolName) {
             @Override
             public Map<String, CloudModel> fetchCloudModels() {
@@ -1216,14 +1222,36 @@ public class RegistrarTest {
                 throw new RuntimeException("alt registry fetch failed");
               }
               primaryRan.set(true);
-              return super.fetchCloudModels();
+              Map<String, CloudModel> models = new HashMap<>(super.fetchCloudModels());
+              models.get(GATEWAY_ID).num_id = "999999";
+              return models;
+            }
+
+            @Override
+            public void shutdown() {
+              if (!ALT_REGISTRY.equals(config.registry_id)) {
+                Registrar current = registrarRef.get();
+                primaryOps.set(current.getOperationCounts());
+                primaryUpdated.set(current.getUpdatedDevices());
+                primaryGwHasErrors.set(current.getWorkingDevices().get(GATEWAY_ID).hasErrors());
+              }
+              super.shutdown();
             }
           });
-      RuntimeException thrown = assertThrows(RuntimeException.class, registrar::execute);
+      registrarRef.set(registrar);
+      final RuntimeException thrown = assertThrows(RuntimeException.class, registrar::execute);
       assertTrue(primaryRan.get());
+      assertFalse("Primary gateway should succeed without errors", primaryGwHasErrors.get());
+      assertNotNull(primaryOps.get());
+      assertFalse("Primary run must record operations", primaryOps.get().isEmpty());
+      assertEquals("Primary run must increment updatedDevices", 1, primaryUpdated.get());
       assertTrue(friendlyStackTrace(thrown).contains("alt registry fetch failed"));
       assertNull("Aborted alt-registry run must clear lastErrorSummary",
           registrar.getLastErrorSummary());
+      assertTrue("Aborted alt-registry run must clear operationCounts",
+          registrar.getOperationCounts().isEmpty());
+      assertEquals("Aborted alt-registry run must reset updatedDevices",
+          0, registrar.getUpdatedDevices());
       assertFalse("Aborted alt-registry run must not leave stale registration_summary.json",
           new File(tempSite, "out/registration_summary.json").exists());
       assertFalse("Aborted alt-registry run must not leave stale registration_summary.csv",
@@ -1234,6 +1262,95 @@ public class RegistrarTest {
       afterAbort.execute();
       assertTrue("Next -o run must still process devices after alt-registry abort",
           afterAbort.getWorkingDevices().containsKey(GATEWAY_ID));
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void writeDeviceErrorMapsContinuesAfterSingleDeviceFailureTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      String trailingId = "ZZZ-1";
+      assertTrue(DEVICE_ID.compareTo(GATEWAY_ID) < 0 && GATEWAY_ID.compareTo(trailingId) < 0);
+      List<String> failingIds = ImmutableList.of(DEVICE_ID, trailingId);
+      for (String failingId : failingIds) {
+        File failingDir = new File(tempSite, "devices/" + failingId);
+        FileUtils.copyDirectory(new File(MOCK_SITE, "devices/" + DEVICE_ID), failingDir);
+        Files.writeString(new File(failingDir, "metadata.json").toPath(), "{not json");
+      }
+
+      File gwErrors = new File(tempSite, "devices/" + GATEWAY_ID + "/out/"
+          + Registrar.DEVICE_ERRORS_MAP);
+      Files.createDirectories(gwErrors.getParentFile().toPath());
+      Files.writeString(gwErrors.toPath(), "stale content\n");
+
+      Registrar registrar = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q"));
+      ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+      PrintStream originalErr = System.err;
+      RuntimeException thrown;
+      try {
+        System.setErr(new PrintStream(errBytes));
+        thrown = assertThrows(RuntimeException.class, () -> registrar.execute(() -> {
+          try {
+            // Replace out/ with a file after loading so errors.map does not exist, ensuring
+            // both writeErrors() and any abort-cleanup retry would fail on createDirectories().
+            for (String failingId : failingIds) {
+              File outPath = new File(tempSite, "devices/" + failingId + "/out");
+              FileUtils.deleteDirectory(outPath);
+              Files.writeString(outPath.toPath(), "not a directory");
+            }
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+          PointPointsetModel blankUnits = new PointPointsetModel();
+          blankUnits.units = "";
+          registrar.getWorkingDevices().get(GATEWAY_ID).getMetadata().pointset.points
+              .put("blank_units_point", blankUnits);
+        }));
+      } finally {
+        System.setErr(originalErr);
+      }
+      Throwable primary = thrown.getCause();
+      assertNotNull(primary);
+      assertTrue(friendlyStackTrace(primary).contains(DEVICE_ID));
+      assertTrue(friendlyStackTrace(primary).contains(Registrar.DEVICE_ERRORS_MAP));
+      Throwable[] suppressed = primary.getSuppressed();
+      assertEquals(1, suppressed.length);
+      assertTrue(friendlyStackTrace(suppressed[0]).contains(trailingId));
+      assertTrue(friendlyStackTrace(suppressed[0]).contains(Registrar.DEVICE_ERRORS_MAP));
+      assertFalse("Abort cleanup must not retry after writeDeviceErrorMaps():\n" + errBytes,
+          errBytes.toString().contains("during failure cleanup"));
+      String gwContent = Files.readString(gwErrors.toPath());
+      assertTrue("Remaining device must receive full writeErrors update:\n" + gwContent,
+          gwContent.contains("Warnings for " + GATEWAY_ID));
+      assertFalse(new File(tempSite, "out/registration_summary.json").exists());
+      assertFalse(new File(tempSite, "out/registration_summary.csv").exists());
+    } finally {
+      FileUtils.deleteDirectory(tempSite);
+    }
+  }
+
+  @Test
+  public void categoryPredicatesRespectExceptionsJsonPurgeTest() throws Exception {
+    File tempSite = copyMinimalTestSite(GATEWAY_ID);
+    try {
+      File devDir = new File(tempSite, "devices/" + GATEWAY_ID);
+      Files.delete(new File(devDir, "ec_public.pem").toPath());
+      Files.createDirectories(new File(devDir, "samples").toPath());
+      Files.writeString(new File(tempSite, "exceptions.json").toPath(),
+          "{\"GAT-\": {\"Missing files: \\\\[ec_public\\\\.pem\\\\]\": {},"
+              + " \"Deprecated samples/ directory\": {}}}");
+
+      Registrar registrar = new Registrar().processArgs(
+          ImmutableList.of(tempSite.getAbsolutePath(), MOCK_PROJECT, "-q", GATEWAY_ID));
+      registrar.execute();
+      LocalDevice gateway = registrar.getWorkingDevices().get(GATEWAY_ID);
+      assertFalse(gateway.hasErrorCategory(ExceptionCategory.files));
+      assertTrue(gateway.hasCategory(ExceptionCategory.files));
+      assertFalse(gateway.hasWarningCategory(ExceptionCategory.samples));
+      assertTrue(gateway.hasCategory(ExceptionCategory.samples));
     } finally {
       FileUtils.deleteDirectory(tempSite);
     }
@@ -1427,14 +1544,14 @@ public class RegistrarTest {
       csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of());
       String[] localOnlyCols = Files.readAllLines(tempCsv.toPath()).get(1).split(", ");
       assertEquals(10, localOnlyCols.length);
-      assertEquals("bad; config  retry", localOnlyCols[4]);
+      assertEquals("bad; config retry", localOnlyCols[4]);
 
       CloudModel noDetailCloud = new CloudModel();
       noDetailCloud.num_id = "10";
       csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of(GATEWAY_ID, noDetailCloud));
       String[] nullCloudDetailCols = Files.readAllLines(tempCsv.toPath()).get(1).split(", ");
       assertEquals(10, nullCloudDetailCols.length);
-      assertEquals("bad; config  retry", nullCloudDetailCols[4]);
+      assertEquals("bad; config retry", nullCloudDetailCols[4]);
 
       CloudModel withDetailCloud = new CloudModel();
       withDetailCloud.num_id = "10";
@@ -1447,7 +1564,7 @@ public class RegistrarTest {
       blankDetailCloud.num_id = "10";
       blankDetailCloud.detail = "   ";
       csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of(GATEWAY_ID, blankDetailCloud));
-      assertEquals("bad; config  retry",
+      assertEquals("bad; config retry",
           Files.readAllLines(tempCsv.toPath()).get(1).split(", ")[4]);
 
       gateway.setOutcomeDetail("   ");
@@ -1459,6 +1576,11 @@ public class RegistrarTest {
       gateway.setOutcomeDetail("");
       csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of());
       assertEquals(CsvSummarizer.NO_DETAIL,
+          Files.readAllLines(tempCsv.toPath()).get(1).split(", ")[4]);
+
+      gateway.setOutcomeDetail("line1\rline2\nline3");
+      csv.summarize(Map.of(GATEWAY_ID, gateway), Map.of(), Map.of());
+      assertEquals("line1 line2 line3",
           Files.readAllLines(tempCsv.toPath()).get(1).split(", ")[4]);
     } finally {
       Files.deleteIfExists(tempCsv.toPath());
