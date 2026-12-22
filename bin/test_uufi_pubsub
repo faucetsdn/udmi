@@ -1,0 +1,458 @@
+#!/bin/bash -eu
+#
+# Provision, deploy, verify, and tear down a live GCP Pub/Sub UUFI RS256 JWT
+# authentication test deployment (for example, in bos-platform-dev).
+#
+
+UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$UDMI_ROOT/etc/shell_common.sh"
+
+SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gserviceaccount\.com$'
+SA_ID_RE='^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
+DEFAULT_SIGNER_ROLE="roles/iam.serviceAccountTokenCreator"
+
+log_step() {
+    printf '[%s] ==> %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+print_usage() {
+    cat >&2 <<EOF
+Usage: $0 <project_spec> <action> [options]
+
+project_spec:
+  //pubsub/<project_id>[/<namespace>]
+
+action:
+  setup     Create UUFI Pub/Sub topics and UDMIS subscriptions, bind UDMIS
+            runtime SA IAM, create the test client SA, bind --signer-role on
+            the client SA resource, and register the principal.
+  deploy    Build and push UDMIS via bin/container, patch the 'config' ConfigMap
+            with UUFI auth settings, apply k8s_udmis.yaml in --k8s-namespace,
+            and wait for udmis-pods rollout.
+  verify    Run live bin/uufi_principal verify against the deployed UDMIS.
+  all       Run setup, deploy, and verify in sequence.
+  teardown  Delete the test principal, UUFI subscriptions, outbound topic,
+            namespaced inbound topic, and test client SA. (Leaves udmi_target
+            and unprefixed udmi_uufi intact.)
+
+options:
+  --udmis-sa <email>     UDMIS runtime service account email
+                         (default: udmi-service@<project_id>.iam.gserviceaccount.com)
+  --client-sa-id <id>    Test client service account ID (default: uufi-test)
+  --existing-client-sa   Require --client-sa-id to already exist during setup
+                         and never delete it during teardown (for projects where
+                         service accounts are managed declaratively, e.g.
+                         Terraform)
+  --signer-role <role>   Existing IAM role granting iam.serviceAccounts.signJwt,
+                         bound only on the client SA resource
+                         (default: ${DEFAULT_SIGNER_ROLE})
+  --skip-sa-iam          Skip binding --signer-role on the client SA (use when
+                         signJwt IAM is managed externally via Terraform or
+                         already granted to the caller, and you lack
+                         iam.serviceAccounts.setIamPolicy)
+  --image-repo <repo>    Container image repository for deploy
+                         (default: us-central1-docker.pkg.dev/<project_id>/udmi/udmis)
+  --k8s-namespace <ns>   Kubernetes namespace for deploy
+                         (default: <namespace> from project_spec, or 'udmis')
+  --pubsub-only          Mount a ConfigMap 'udmis-pod-config' derived from
+                         udmis/etc/prod_pod.json with iot_access set to pubsub
+                         only (omitting zanzara) for namespaces without
+                         Mosquitto/etcd
+  --max-ttl <sec>        UUFI_AUTH_MAX_TTL_SEC in 1..3599 (default: 900)
+  --registry <reg>       Registry ID for verify probe (default: ZZ-TRI-FECTA)
+  --device <dev>         Device ID for verify probe (default: AHU-1)
+  --timeout <sec>        Timeout in seconds for verify probes (default: 30)
+
+Example:
+  $0 //pubsub/bos-platform-dev/peringknife all
+EOF
+    exit 1
+}
+
+[[ $# -ge 2 ]] || print_usage
+PROJECT_SPEC="$1"
+ACTION="$2"
+shift 2
+
+if [[ "$PROJECT_SPEC" =~ ^//pubsub/([^/:]+)(/([^/:]+))?$ ]]; then
+    PROJECT="${BASH_REMATCH[1]}"
+    NS="${BASH_REMATCH[3]:-}"
+else
+    fail "Unsupported project_spec '$PROJECT_SPEC'. Expected //pubsub/<project_id>[/<namespace>]."
+fi
+
+case "$ACTION" in
+    setup|deploy|verify|all|teardown) ;;
+    *)
+        echo "ERROR: Unknown action '$ACTION'." >&2
+        print_usage
+        ;;
+esac
+
+UDMIS_SA_EMAIL="udmi-service@${PROJECT}.iam.gserviceaccount.com"
+CLIENT_SA_ID="uufi-test"
+EXISTING_CLIENT_SA=false
+SIGNER_ROLE="$DEFAULT_SIGNER_ROLE"
+SKIP_SA_IAM=false
+IMAGE_REPO="us-central1-docker.pkg.dev/${PROJECT}/udmi/udmis"
+K8S_NS="${NS:-udmis}"
+PUBSUB_ONLY=false
+MAX_TTL=900
+REGISTRY="ZZ-TRI-FECTA"
+DEVICE="AHU-1"
+TIMEOUT=30
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --udmis-sa)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--udmis-sa requires a non-empty value."
+            UDMIS_SA_EMAIL="$2"; shift 2 ;;
+        --client-sa-id)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--client-sa-id requires a non-empty value."
+            CLIENT_SA_ID="$2"; shift 2 ;;
+        --existing-client-sa)
+            EXISTING_CLIENT_SA=true; shift ;;
+        --signer-role)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--signer-role requires a non-empty value."
+            SIGNER_ROLE="$2"; shift 2 ;;
+        --skip-sa-iam)
+            SKIP_SA_IAM=true; shift ;;
+        --image-repo)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--image-repo requires a non-empty value."
+            IMAGE_REPO="${2%/}"; shift 2 ;;
+        --k8s-namespace)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--k8s-namespace requires a non-empty value."
+            K8S_NS="$2"; shift 2 ;;
+        --pubsub-only)
+            PUBSUB_ONLY=true; shift ;;
+        --max-ttl)
+            [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ && "$2" -lt 3600 ]] \
+                || fail "--max-ttl requires an integer in 1..3599."
+            MAX_TTL="$2"; shift 2 ;;
+        --registry)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--registry requires a non-empty value."
+            REGISTRY="$2"; shift 2 ;;
+        --device)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--device requires a non-empty value."
+            DEVICE="$2"; shift 2 ;;
+        --timeout)
+            [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] \
+                || fail "--timeout requires a positive integer."
+            TIMEOUT="$2"; shift 2 ;;
+        *)
+            fail "Unknown argument '$1'." ;;
+    esac
+done
+
+[[ "$UDMIS_SA_EMAIL" =~ $SA_EMAIL_RE ]] \
+    || fail "Invalid --udmis-sa '$UDMIS_SA_EMAIL': expected canonical *.gserviceaccount.com email."
+[[ "$CLIENT_SA_ID" =~ $SA_ID_RE ]] \
+    || fail "Invalid --client-sa-id '$CLIENT_SA_ID': expected 6..30 lowercase letters, digits, or hyphens."
+
+PREFIX="${NS:+${NS}~}"
+IN_TOPIC="${PREFIX}udmi_uufi"
+OUT_TOPIC="${PREFIX}udmi_uufi_out"
+TARGET_TOPIC="${PREFIX}udmi_target"
+IN_SUB="${PREFIX}udmi_uufi-udmis"
+TARGET_SUB="${PREFIX}udmi_target-uufi"
+CLIENT_SA="${CLIENT_SA_ID}@${PROJECT}.iam.gserviceaccount.com"
+UDMIS_MEMBER="serviceAccount:${UDMIS_SA_EMAIL}"
+AUDIENCE="uufi://${PROJECT}/${IN_TOPIC}"
+
+require_cmd() {
+    local cmd="$1"
+    log_step "Checking that required CLI '${cmd}' is available in PATH"
+    command -v "$cmd" >/dev/null 2>&1 || fail "Required command '${cmd}' not found in PATH."
+}
+
+ensure_topic() {
+    local topic="$1"
+    log_step "Checking whether Pub/Sub topic '${topic}' exists in project '${PROJECT}'"
+    if gcloud --project="$PROJECT" pubsub topics describe "$topic" >/dev/null 2>&1; then
+        log_step "Pub/Sub topic '${topic}' already exists; skipping creation"
+    else
+        log_step "Creating Pub/Sub topic '${topic}' in project '${PROJECT}'"
+        gcloud --project="$PROJECT" pubsub topics create "$topic"
+    fi
+}
+
+ensure_subscription() {
+    local sub="$1"
+    local topic="$2"
+    log_step "Checking whether Pub/Sub subscription '${sub}' exists in project '${PROJECT}'"
+    if gcloud --project="$PROJECT" pubsub subscriptions describe "$sub" >/dev/null 2>&1; then
+        log_step "Pub/Sub subscription '${sub}' already exists; skipping creation"
+    else
+        log_step "Creating Pub/Sub subscription '${sub}' on topic '${topic}' in project '${PROJECT}'"
+        gcloud --project="$PROJECT" pubsub subscriptions create "$sub" --topic="$topic"
+    fi
+}
+
+do_setup() {
+    require_cmd gcloud
+    require_cmd jq
+
+    log_step "Reading active gcloud operator account"
+    local operator_account
+    operator_account=$(gcloud config get-value account 2>/dev/null || true)
+    [[ -n "$operator_account" && "$operator_account" != "(unset)" ]] \
+        || fail "No active gcloud account configured. Run 'gcloud auth login' first."
+    local operator_member="user:${operator_account}"
+
+    log_step "Verifying iamcredentials.googleapis.com API is enabled in project '${PROJECT}'"
+    local enabled_api
+    enabled_api=$(gcloud --project="$PROJECT" services list --enabled \
+        --filter="config.name=iamcredentials.googleapis.com" \
+        --format="value(config.name)")
+    [[ "$enabled_api" == "iamcredentials.googleapis.com" ]] \
+        || fail "iamcredentials.googleapis.com is not enabled in '${PROJECT}'. Enable it with: gcloud --project='${PROJECT}' services enable iamcredentials.googleapis.com"
+
+    log_step "Verifying prerequisite Pub/Sub topic '${TARGET_TOPIC}' exists in project '${PROJECT}'"
+    gcloud --project="$PROJECT" pubsub topics describe "$TARGET_TOPIC" >/dev/null \
+        || fail "Prerequisite topic '${TARGET_TOPIC}' not found in project '${PROJECT}'."
+
+    log_step "Verifying UDMIS runtime service account '${UDMIS_SA_EMAIL}' exists in project '${PROJECT}'"
+    gcloud --project="$PROJECT" iam service-accounts describe "$UDMIS_SA_EMAIL" >/dev/null \
+        || fail "UDMIS runtime service account '${UDMIS_SA_EMAIL}' not found. Pass --udmis-sa <email> with the active runtime SA."
+
+    # 1. Create UUFI topics and UDMIS subscriptions (per udmis/etc/prod_pod.json)
+    ensure_topic "$IN_TOPIC"
+    ensure_topic "$OUT_TOPIC"
+    ensure_subscription "$IN_SUB" "$IN_TOPIC"
+    ensure_subscription "$TARGET_SUB" "$TARGET_TOPIC"
+
+    # Ensure base UDMIS flow subscriptions exist (they expire after 31d idle in dev namespaces)
+    local base_flow
+    for base_flow in target state reflect control; do
+        ensure_subscription "${PREFIX}udmi_${base_flow}-udmis" "${PREFIX}udmi_${base_flow}"
+    done
+
+    # 2. Grant UDMIS runtime SA resource-level Pub/Sub access on UUFI resources
+    log_step "Granting roles/pubsub.subscriber on subscription '${IN_SUB}' to '${UDMIS_MEMBER}'"
+    gcloud --project="$PROJECT" pubsub subscriptions add-iam-policy-binding "$IN_SUB" \
+        --member="$UDMIS_MEMBER" --role=roles/pubsub.subscriber >/dev/null
+
+    log_step "Granting roles/pubsub.subscriber on subscription '${TARGET_SUB}' to '${UDMIS_MEMBER}'"
+    gcloud --project="$PROJECT" pubsub subscriptions add-iam-policy-binding "$TARGET_SUB" \
+        --member="$UDMIS_MEMBER" --role=roles/pubsub.subscriber >/dev/null
+
+    log_step "Granting roles/pubsub.publisher on topic '${OUT_TOPIC}' to '${UDMIS_MEMBER}'"
+    gcloud --project="$PROJECT" pubsub topics add-iam-policy-binding "$OUT_TOPIC" \
+        --member="$UDMIS_MEMBER" --role=roles/pubsub.publisher >/dev/null
+
+    # 3. Verify or create test client SA and bind signer role on the SA resource itself
+    log_step "Checking whether test client service account '${CLIENT_SA}' exists"
+    if gcloud --project="$PROJECT" iam service-accounts describe "$CLIENT_SA" >/dev/null 2>&1; then
+        log_step "Test client service account '${CLIENT_SA}' already exists; skipping creation"
+    elif [[ "$EXISTING_CLIENT_SA" == "true" ]]; then
+        fail "Service account '${CLIENT_SA}' not found in project '${PROJECT}' (--existing-client-sa is set)."
+    else
+        log_step "Creating test client service account '${CLIENT_SA_ID}' in project '${PROJECT}'"
+        gcloud --project="$PROJECT" iam service-accounts create "$CLIENT_SA_ID" \
+            --display-name="UUFI JWT auth test client"
+    fi
+
+    if [[ "$SKIP_SA_IAM" == "true" ]]; then
+        log_step "Skipping SA-level IAM bindings on '${CLIENT_SA}' (--skip-sa-iam set; assuming signJwt access is already granted externally)"
+    else
+        log_step "Binding '${SIGNER_ROLE}' on SA '${CLIENT_SA}' to 'serviceAccount:${CLIENT_SA}' (self-signing)"
+        gcloud --project="$PROJECT" iam service-accounts add-iam-policy-binding "$CLIENT_SA" \
+            --member="serviceAccount:${CLIENT_SA}" --role="$SIGNER_ROLE" >/dev/null
+
+        log_step "Binding '${SIGNER_ROLE}' on SA '${CLIENT_SA}' to operator '${operator_member}' (for verify)"
+        gcloud --project="$PROJECT" iam service-accounts add-iam-policy-binding "$CLIENT_SA" \
+            --member="$operator_member" --role="$SIGNER_ROLE" >/dev/null
+    fi
+
+    # 4. Provision filtered reply subscription and resource-level client IAM
+    log_step "Checking whether UUFI principal '${CLIENT_SA}' is already registered on '${PROJECT_SPEC}'"
+    if "$UDMI_ROOT/bin/uufi_principal" "$PROJECT_SPEC" get "$CLIENT_SA" >/dev/null 2>&1; then
+        log_step "Reconciling existing UUFI principal '${CLIENT_SA}' on '${PROJECT_SPEC}'"
+        "$UDMI_ROOT/bin/uufi_principal" "$PROJECT_SPEC" update "$CLIENT_SA"
+    else
+        log_step "Creating UUFI principal '${CLIENT_SA}' (filtered subscription + IAM) on '${PROJECT_SPEC}'"
+        "$UDMI_ROOT/bin/uufi_principal" "$PROJECT_SPEC" create "$CLIENT_SA"
+    fi
+
+    log_step "Setup complete for '${PROJECT_SPEC}' (audience='${AUDIENCE}', client_sa='${CLIENT_SA}')"
+}
+
+do_deploy() {
+    require_cmd gcloud
+    require_cmd kubectl
+    require_cmd docker
+    require_cmd jq
+
+    log_step "Checking active gcloud project matches '${PROJECT}'"
+    local active_project
+    active_project=$(gcloud config get project 2>/dev/null || true)
+    [[ "$active_project" == "$PROJECT" ]] \
+        || fail "Active gcloud project is '${active_project}', expected '${PROJECT}'. Run: gcloud config set project '${PROJECT}'"
+
+    log_step "Checking active kubectl context belongs to project '${PROJECT}'"
+    local kube_ctx
+    kube_ctx=$(kubectl config current-context)
+    [[ "$kube_ctx" == "gke_${PROJECT}_"* ]] \
+        || fail "Active kubectl context '${kube_ctx}' does not match project '${PROJECT}' (expected gke_${PROJECT}_*)."
+    log_step "Active kubectl context is '${kube_ctx}' (target namespace='${K8S_NS}')"
+
+    log_step "Verifying Kubernetes namespace '${K8S_NS}' exists"
+    kubectl get namespace "$K8S_NS" >/dev/null \
+        || fail "Kubernetes namespace '${K8S_NS}' not found."
+
+    log_step "Verifying ConfigMap 'config' exists in namespace '${K8S_NS}'"
+    kubectl -n "$K8S_NS" get configmap config >/dev/null \
+        || fail "ConfigMap 'config' not found in namespace '${K8S_NS}'."
+
+    log_step "Resolving current git commit SHA for UDMIS image tag"
+    local udmi_commit image_ref
+    udmi_commit=$(git -C "$UDMI_ROOT" rev-parse HEAD | cut -c1-9)
+    image_ref="${IMAGE_REPO}:udmis-g${udmi_commit}"
+
+    log_step "Building and pushing UDMIS image '${image_ref}' and rendering k8s manifests via bin/container"
+    UDMI_NAMESPACE="$NS" "$UDMI_ROOT/bin/container" udmis push --no-check "$image_ref"
+
+    local rendered_udmis="$UDMI_ROOT/udmis/tmp/k8s_udmis.yaml"
+    log_step "Verifying rendered manifest '${rendered_udmis}' contains a resolved sha256 image digest"
+    grep -qE 'image: .*@sha256:[0-9a-f]{64}' "$rendered_udmis" \
+        || fail "Rendered '${rendered_udmis}' is missing a @sha256 digest; check 'docker images --digests ${IMAGE_REPO}'."
+
+    log_step "Building merge patch for ConfigMap 'config' (UDMI_NAMESPACE='${NS}', UDMI_UUFI=true, audience='${AUDIENCE}', principal='${CLIENT_SA}', max_ttl='${MAX_TTL}')"
+    local patch_json
+    patch_json=$(jq -nc \
+        --arg ns "$NS" \
+        --arg aud "$AUDIENCE" \
+        --arg sa "$CLIENT_SA" \
+        --arg ttl "$MAX_TTL" \
+        '{data:{UDMI_NAMESPACE:$ns,UDMI_UUFI:"true",UUFI_AUTH_AUDIENCE:$aud,UUFI_ALLOWED_PRINCIPALS:$sa,UUFI_AUTH_MAX_TTL_SEC:$ttl}}')
+
+    log_step "Patching ConfigMap 'config' in namespace '${K8S_NS}' with UUFI authentication settings"
+    kubectl -n "$K8S_NS" patch configmap config --type merge -p "$patch_json"
+
+    log_step "Applying '${rendered_udmis}' in namespace '${K8S_NS}'"
+    kubectl -n "$K8S_NS" apply -f "$rendered_udmis"
+
+    if [[ "$PUBSUB_ONLY" == "true" ]]; then
+        local pod_cfg_tmp deploy_patch
+        pod_cfg_tmp=$(mktemp)
+        log_step "Generating Pub/Sub-only pod_config.json (omitting zanzara) from udmis/etc/prod_pod.json"
+        jq '.iot_access = {"iot-access": {"provider": "pubsub", "project_id": "${GCP_PROJECT}", "options": "topic=${UDMI_PREFIX}udmi_reply"}}' \
+            "$UDMI_ROOT/udmis/etc/prod_pod.json" > "$pod_cfg_tmp"
+
+        log_step "Applying ConfigMap 'udmis-pod-config' in namespace '${K8S_NS}'"
+        kubectl -n "$K8S_NS" create configmap udmis-pod-config \
+            --from-file=pod_config.json="$pod_cfg_tmp" --dry-run=client -o yaml \
+            | kubectl -n "$K8S_NS" apply -f -
+        rm -f "$pod_cfg_tmp"
+
+        log_step "Patching deployment/udmis-pods in namespace '${K8S_NS}' to mount /etc/udmis/pod_config.json"
+        deploy_patch=$(jq -nc '{
+            spec: {
+                template: {
+                    spec: {
+                        containers: [{
+                            name: "udmis-core",
+                            command: ["/root/bin/run", "/etc/udmis/pod_config.json"],
+                            volumeMounts: [{name: "pod-config", mountPath: "/etc/udmis", readOnly: true}]
+                        }],
+                        volumes: [{name: "pod-config", configMap: {name: "udmis-pod-config"}}]
+                    }
+                }
+            }
+        }')
+        kubectl -n "$K8S_NS" patch deployment udmis-pods --type strategic -p "$deploy_patch"
+    fi
+
+    log_step "Restarting deployment/udmis-pods in namespace '${K8S_NS}' so replicas load updated ConfigMap env vars"
+    kubectl -n "$K8S_NS" rollout restart deployment/udmis-pods
+
+    log_step "Waiting up to 180s for deployment/udmis-pods rollout in namespace '${K8S_NS}'"
+    kubectl -n "$K8S_NS" rollout status deployment/udmis-pods --timeout=180s
+
+    log_step "Listing pods in namespace '${K8S_NS}' after UDMIS rollout"
+    kubectl -n "$K8S_NS" get pods
+
+    log_step "Deploy complete for '${PROJECT_SPEC}' (namespace='${K8S_NS}', image='${image_ref}')"
+}
+
+do_verify() {
+    require_cmd gcloud
+    require_cmd jq
+
+    log_step "Running live UUFI principal verification for '${CLIENT_SA}' on '${PROJECT_SPEC}' (audience='${AUDIENCE}', registry='${REGISTRY}', device='${DEVICE}', timeout=${TIMEOUT}s)"
+    "$UDMI_ROOT/bin/uufi_principal" "$PROJECT_SPEC" verify "$CLIENT_SA" \
+        --audience "$AUDIENCE" \
+        --registry "$REGISTRY" \
+        --device "$DEVICE" \
+        --timeout "$TIMEOUT"
+
+    log_step "Verification succeeded for '${CLIENT_SA}' on '${PROJECT_SPEC}'"
+}
+
+do_teardown() {
+    require_cmd gcloud
+    require_cmd jq
+
+    log_step "Checking whether UUFI principal '${CLIENT_SA}' exists on '${PROJECT_SPEC}'"
+    if "$UDMI_ROOT/bin/uufi_principal" "$PROJECT_SPEC" get "$CLIENT_SA" >/dev/null 2>&1; then
+        log_step "Deleting UUFI principal '${CLIENT_SA}' and its filtered subscription on '${PROJECT_SPEC}'"
+        "$UDMI_ROOT/bin/uufi_principal" "$PROJECT_SPEC" delete "$CLIENT_SA"
+    else
+        log_step "UUFI principal '${CLIENT_SA}' not found; skipping deletion"
+    fi
+
+    local sub
+    for sub in "$IN_SUB" "$TARGET_SUB"; do
+        log_step "Checking whether Pub/Sub subscription '${sub}' exists in project '${PROJECT}'"
+        if gcloud --project="$PROJECT" pubsub subscriptions describe "$sub" >/dev/null 2>&1; then
+            log_step "Deleting Pub/Sub subscription '${sub}' in project '${PROJECT}'"
+            gcloud --project="$PROJECT" pubsub subscriptions delete "$sub" --quiet
+        else
+            log_step "Pub/Sub subscription '${sub}' not found; skipping deletion"
+        fi
+    done
+
+    log_step "Checking whether outbound Pub/Sub topic '${OUT_TOPIC}' exists in project '${PROJECT}'"
+    if gcloud --project="$PROJECT" pubsub topics describe "$OUT_TOPIC" >/dev/null 2>&1; then
+        log_step "Deleting outbound Pub/Sub topic '${OUT_TOPIC}' in project '${PROJECT}'"
+        gcloud --project="$PROJECT" pubsub topics delete "$OUT_TOPIC" --quiet
+    else
+        log_step "Outbound Pub/Sub topic '${OUT_TOPIC}' not found; skipping deletion"
+    fi
+
+    if [[ -n "$NS" ]]; then
+        log_step "Checking whether namespaced inbound Pub/Sub topic '${IN_TOPIC}' exists in project '${PROJECT}'"
+        if gcloud --project="$PROJECT" pubsub topics describe "$IN_TOPIC" >/dev/null 2>&1; then
+            log_step "Deleting namespaced inbound Pub/Sub topic '${IN_TOPIC}' in project '${PROJECT}'"
+            gcloud --project="$PROJECT" pubsub topics delete "$IN_TOPIC" --quiet
+        else
+            log_step "Inbound Pub/Sub topic '${IN_TOPIC}' not found; skipping deletion"
+        fi
+    else
+        log_step "Skipping deletion of shared unprefixed inbound topic '${IN_TOPIC}'"
+    fi
+
+    if [[ "$EXISTING_CLIENT_SA" == "true" ]]; then
+        log_step "Skipping deletion of existing service account '${CLIENT_SA}' (--existing-client-sa set)"
+    else
+        log_step "Checking whether test client service account '${CLIENT_SA}' exists in project '${PROJECT}'"
+        if gcloud --project="$PROJECT" iam service-accounts describe "$CLIENT_SA" >/dev/null 2>&1; then
+            log_step "Deleting test client service account '${CLIENT_SA}' in project '${PROJECT}'"
+            gcloud --project="$PROJECT" iam service-accounts delete "$CLIENT_SA" --quiet
+        else
+            log_step "Test client service account '${CLIENT_SA}' not found; skipping deletion"
+        fi
+    fi
+
+    log_step "Teardown complete for '${PROJECT_SPEC}' (note: '${TARGET_TOPIC}' was left intact)"
+}
+
+log_step "Starting bin/test_uufi_pubsub (spec='${PROJECT_SPEC}', action='${ACTION}', k8s_ns='${K8S_NS}', image_repo='${IMAGE_REPO}', udmis_sa='${UDMIS_SA_EMAIL}', client_sa='${CLIENT_SA}', signer_role='${SIGNER_ROLE}', audience='${AUDIENCE}')"
+
+case "$ACTION" in
+    setup)    do_setup ;;
+    deploy)   do_deploy ;;
+    verify)   do_verify ;;
+    all)      do_setup; do_deploy; do_verify ;;
+    teardown) do_teardown ;;
+esac
