@@ -13,25 +13,36 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.Security;
+import java.security.Signature;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPublicKey;
+import java.security.interfaces.RSAPublicKey;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Consumer;
 import javax.net.SocketFactory;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import org.bouncycastle.asn1.ASN1Encodable;
+import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
+import org.bouncycastle.asn1.x9.X9ECParameters;
 import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
+import org.bouncycastle.cert.X509CertificateHolder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.openssl.PEMDecryptorProvider;
 import org.bouncycastle.openssl.PEMEncryptedKeyPair;
@@ -51,6 +62,8 @@ public class CertManager {
   private static final String BOUNCY_CASTLE_PROVIDER = "BC";
   private static final String X509_FACTORY = "X.509";
   private static final String X509_ALGORITHM = "X509";
+  private static final byte[] KEY_PAIR_PROBE =
+      "udmi-cert-key-pair-check".getBytes(StandardCharsets.UTF_8);
   private static final JcaPEMKeyConverter converter;
   private static final JcaPEMKeyConverter jcaKeyConverter = new JcaPEMKeyConverter();
 
@@ -150,6 +163,73 @@ public class CertManager {
   }
 
   /**
+   * Load a PEM-encoded X.509 certificate chain (leaf first, followed by any intermediates).
+   *
+   * <p>Fails fast if the file contains zero certificates or any non-certificate PEM block.
+   */
+  public static X509Certificate[] loadCertificateChain(File certFile) throws Exception {
+    CertificateFactory certFactory = CertificateFactory.getInstance(X509_FACTORY);
+    List<X509Certificate> chain = new ArrayList<>();
+    try (Reader reader = new FileReader(certFile, StandardCharsets.UTF_8);
+        PEMParser pemParser = new PEMParser(reader)) {
+      Object parsed;
+      while ((parsed = pemParser.readObject()) != null) {
+        if (!(parsed instanceof X509CertificateHolder holder)) {
+          throw new CertificateException(
+              "Expected only X.509 CERTIFICATE PEM blocks in " + certFile.getAbsolutePath()
+                  + " but found " + parsed.getClass().getSimpleName());
+        }
+        try (InputStream der = new ByteArrayInputStream(holder.getEncoded())) {
+          chain.add((X509Certificate) certFactory.generateCertificate(der));
+        }
+      }
+    }
+    if (chain.isEmpty()) {
+      throw new CertificateException(
+          "No X.509 CERTIFICATE block found in " + certFile.getAbsolutePath());
+    }
+    return chain.toArray(new X509Certificate[0]);
+  }
+
+  /**
+   * Verifies that {@code privateKey} cryptographically matches {@code leafCert}'s public key.
+   */
+  public static void validateLeafMatchesPrivateKey(
+      X509Certificate leafCert, PrivateKey privateKey, String certLabel, String keyLabel)
+      throws Exception {
+    PublicKey publicKey = leafCert.getPublicKey();
+    String sigAlg;
+    if (publicKey instanceof RSAPublicKey) {
+      sigAlg = "SHA256withRSA";
+    } else if (publicKey instanceof ECPublicKey) {
+      sigAlg = "SHA256withECDSA";
+    } else {
+      throw new IllegalArgumentException(
+          "Unsupported TLS leaf certificate key algorithm " + publicKey.getAlgorithm()
+              + " in " + certLabel);
+    }
+    try {
+      Signature signer = Signature.getInstance(sigAlg);
+      signer.initSign(privateKey);
+      signer.update(KEY_PAIR_PROBE);
+      byte[] signature = signer.sign();
+
+      Signature verifier = Signature.getInstance(sigAlg);
+      verifier.initVerify(publicKey);
+      verifier.update(KEY_PAIR_PROBE);
+      if (!verifier.verify(signature)) {
+        throw new IllegalArgumentException(
+            "Private key " + keyLabel + " does not match leaf certificate in " + certLabel
+                + " (ensure fullchain.pem puts the leaf certificate first)");
+      }
+    } catch (GeneralSecurityException e) {
+      throw new IllegalArgumentException(
+          "Private key " + keyLabel + " does not match leaf certificate in " + certLabel
+              + ": " + e.getMessage(), e);
+    }
+  }
+
+  /**
    * Load an X.509 certificate from PEM text.
    */
   public static X509Certificate loadCertificate(String pemText) throws Exception {
@@ -191,24 +271,44 @@ public class CertManager {
   private static PrivateKey loadPrivateKey(Reader keyReader, char[] password, String sourceLabel)
       throws Exception {
     try (PEMParser pemParser = new PEMParser(keyReader)) {
-      Object pemObject = pemParser.readObject();
-      if (pemObject == null) {
-        throw new IllegalArgumentException("No PEM key block found in " + sourceLabel);
-      }
-      if (pemObject instanceof PEMEncryptedKeyPair keyPair) {
-        if (password == null) {
-          throw new IllegalArgumentException(
-              "Encrypted private key requires password: " + sourceLabel);
+      ASN1Encodable ecParams = null;
+      Object pemObject;
+      while ((pemObject = pemParser.readObject()) != null) {
+        if (pemObject instanceof ASN1ObjectIdentifier oid) {
+          ecParams = oid;
+          continue;
         }
-        PEMDecryptorProvider decProv = new JcePEMDecryptorProviderBuilder().build(password);
-        return converter.getKeyPair(keyPair.decryptKeyPair(decProv)).getPrivate();
-      } else if (pemObject instanceof PEMKeyPair keyPair) {
-        return converter.getKeyPair(keyPair).getPrivate();
-      } else if (pemObject instanceof PrivateKeyInfo keyPair) {
-        return converter.getPrivateKey(keyPair);
+        if (pemObject instanceof X9ECParameters params) {
+          ecParams = params;
+          continue;
+        }
+        PrivateKeyInfo keyInfo;
+        if (pemObject instanceof PEMEncryptedKeyPair keyPair) {
+          if (password == null) {
+            throw new IllegalArgumentException(
+                "Encrypted private key requires password: " + sourceLabel);
+          }
+          PEMDecryptorProvider decProv = new JcePEMDecryptorProviderBuilder().build(password);
+          keyInfo = keyPair.decryptKeyPair(decProv).getPrivateKeyInfo();
+        } else if (pemObject instanceof PEMKeyPair keyPair) {
+          keyInfo = keyPair.getPrivateKeyInfo();
+        } else if (pemObject instanceof PrivateKeyInfo info) {
+          keyInfo = info;
+        } else {
+          throw new RuntimeException(format("Unknown pem file type %s from %s",
+              pemObject.getClass().getSimpleName(), sourceLabel));
+        }
+        if (ecParams != null
+            && X9ObjectIdentifiers.id_ecPublicKey.equals(
+                keyInfo.getPrivateKeyAlgorithm().getAlgorithm())
+            && keyInfo.getPrivateKeyAlgorithm().getParameters() == null) {
+          keyInfo = new PrivateKeyInfo(
+              new AlgorithmIdentifier(X9ObjectIdentifiers.id_ecPublicKey, ecParams),
+              keyInfo.parsePrivateKey());
+        }
+        return converter.getPrivateKey(keyInfo);
       }
-      throw new RuntimeException(format("Unknown pem file type %s from %s",
-          pemObject.getClass().getSimpleName(), sourceLabel));
+      throw new IllegalArgumentException("No PEM key block found in " + sourceLabel);
     }
   }
 

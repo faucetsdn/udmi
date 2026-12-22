@@ -168,6 +168,7 @@ elif [[ $iot_provider == mqtt ]]; then
 elif [[ $iot_provider == jwt ]]; then
     [[ -n $broker_hostname ]] || fail Missing broker hostname for jwt provider
     if [[ -f ${site_model:-}/reflector/ca.crt \
+          && -z "${UDMI_PUBLIC_CA:-}" \
           && "$broker_hostname" != *.bos.goog \
           && "$broker_hostname" != *.googleapis.com \
           && "$broker_hostname" != *.ltsapis.goog ]]; then

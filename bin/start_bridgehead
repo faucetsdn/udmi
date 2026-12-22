@@ -26,6 +26,10 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "  SITE_MODEL_PATH         Path to site model directory (default: sites/udmi_site_model)."
     echo "  UDMIS_BASE_IMAGE        Base image for udmis (default: ghcr.io/faucetsdn/udmi/udmis:latest)."
     echo "  VALIDATOR_BASE_IMAGE    Base image for validator (default: ghcr.io/faucetsdn/udmi/validator:latest)."
+    echo "  PROXY_HOSTNAME          Optional public DNS hostname for BYO public TLS mode (requires all 4 PROXY_* vars)."
+    echo "  PROXY_TLS_DIR           Host directory containing BYO cert chain and key (mounted :ro at /etc/proxy/certs)."
+    echo "  PROXY_TLS_CERT_FILE     Cert chain path relative to PROXY_TLS_DIR (e.g., live/<host>/fullchain.pem)."
+    echo "  PROXY_TLS_KEY_FILE      Private key path relative to PROXY_TLS_DIR (e.g., live/<host>/privkey.pem)."
     echo ""
     echo "Examples:"
     echo "  $(basename $0)                             # Default: uses ghcr.io latest images"
@@ -131,6 +135,109 @@ CLOUD_REGION=$(jq -r '.cloud_region // empty' "$SITE_CONFIG")
 SITE_PROJECT_ID=$(jq -r '.project_id // empty' "$SITE_CONFIG")
 export CLOUD_REGION
 
+# Resolve optional BYO public TLS configuration (env overrides bridgehead/.env).
+# Fail fast before modifying host state if partially configured, expired, or SAN-mismatched.
+ENV_FILE="$UDMI_ROOT/bridgehead/.env"
+read_env_var() {
+    local key="$1"
+    [[ -f "$ENV_FILE" ]] || return 0
+    grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true
+}
+
+PROXY_HOSTNAME="${PROXY_HOSTNAME:-$(read_env_var PROXY_HOSTNAME)}"
+PROXY_TLS_DIR="${PROXY_TLS_DIR:-$(read_env_var PROXY_TLS_DIR)}"
+PROXY_TLS_CERT_FILE="${PROXY_TLS_CERT_FILE:-$(read_env_var PROXY_TLS_CERT_FILE)}"
+PROXY_TLS_KEY_FILE="${PROXY_TLS_KEY_FILE:-$(read_env_var PROXY_TLS_KEY_FILE)}"
+
+BYO_TLS_MODE=false
+if [[ -n "$PROXY_HOSTNAME" || -n "$PROXY_TLS_DIR" || -n "$PROXY_TLS_CERT_FILE" || -n "$PROXY_TLS_KEY_FILE" ]]; then
+    if [[ -z "$PROXY_HOSTNAME" || -z "$PROXY_TLS_DIR" || -z "$PROXY_TLS_CERT_FILE" || -z "$PROXY_TLS_KEY_FILE" ]]; then
+        fail "Incomplete BYO TLS configuration: PROXY_HOSTNAME, PROXY_TLS_DIR, PROXY_TLS_CERT_FILE, and PROXY_TLS_KEY_FILE must all be set together."
+    fi
+    if [[ ${#PROXY_HOSTNAME} -gt 253 ]] || \
+       ! [[ "$PROXY_HOSTNAME" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+        fail "Invalid PROXY_HOSTNAME '$PROXY_HOSTNAME': expected a valid DNS hostname with at least one dot (no wildcards, ports, or schemes)."
+    fi
+    for rel_path in "$PROXY_TLS_CERT_FILE" "$PROXY_TLS_KEY_FILE"; do
+        if [[ "$rel_path" == /* || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
+            fail "BYO TLS file path '$rel_path' must be relative to PROXY_TLS_DIR without '..' traversal."
+        fi
+    done
+    if [[ "$PROXY_TLS_DIR" != /* ]]; then
+        PROXY_TLS_DIR="$INVOCATION_DIR/$PROXY_TLS_DIR"
+    fi
+    [[ -d "$PROXY_TLS_DIR" ]] || fail "PROXY_TLS_DIR directory '$PROXY_TLS_DIR' does not exist."
+    PROXY_TLS_DIR=$(realpath -e "$PROXY_TLS_DIR") \
+        || fail "PROXY_TLS_DIR directory '$PROXY_TLS_DIR' does not exist."
+
+    validate_byo_tls_file() {
+        local label="$1"
+        local rel_path="$2"
+        local full_path="$PROXY_TLS_DIR/$rel_path"
+        [[ -e "$full_path" || -L "$full_path" ]] || fail "BYO TLS $label '$full_path' does not exist."
+
+        local cur="$PROXY_TLS_DIR"
+        local segment link_target hop_path hops
+        local -a segments
+        IFS='/' read -r -a segments <<< "$rel_path"
+        for segment in "${segments[@]}"; do
+            [[ -n "$segment" && "$segment" != "." ]] || continue
+            cur="$cur/$segment"
+            hop_path="$cur"
+            hops=0
+            while [[ -L "$hop_path" ]]; do
+                link_target=$(readlink "$hop_path")
+                if [[ "$link_target" == /* ]]; then
+                    fail "BYO TLS $label symlink '$hop_path' uses absolute target '$link_target', which will break when PROXY_TLS_DIR is mounted at /etc/proxy/certs. Use a relative symlink inside PROXY_TLS_DIR or copy the files."
+                fi
+                hops=$((hops + 1))
+                [[ $hops -le 20 ]] || fail "BYO TLS $label '$full_path' has too many symlink hops."
+                hop_path="$(dirname "$hop_path")/$link_target"
+            done
+        done
+
+        local resolved_path
+        resolved_path=$(realpath -e "$full_path" 2>/dev/null) \
+            || fail "BYO TLS $label '$full_path' is a dangling symlink or does not exist."
+        if [[ "$resolved_path" != "$PROXY_TLS_DIR"/* ]]; then
+            fail "BYO TLS $label '$full_path' resolves to '$resolved_path' outside PROXY_TLS_DIR '$PROXY_TLS_DIR'. Mount the parent directory or copy the files into PROXY_TLS_DIR."
+        fi
+        [[ -f "$resolved_path" && -r "$resolved_path" ]] \
+            || fail "BYO TLS $label '$full_path' is not a readable regular file."
+    }
+
+    validate_byo_tls_file "certificate" "$PROXY_TLS_CERT_FILE"
+    validate_byo_tls_file "private key" "$PROXY_TLS_KEY_FILE"
+
+    BYO_CERT_FULL="$PROXY_TLS_DIR/$PROXY_TLS_CERT_FILE"
+    BYO_KEY_FULL="$PROXY_TLS_DIR/$PROXY_TLS_KEY_FILE"
+    openssl x509 -in "$BYO_CERT_FULL" -noout >/dev/null 2>&1 || fail "BYO TLS certificate '$BYO_CERT_FULL' is not a valid X.509 PEM certificate."
+    openssl x509 -in "$BYO_CERT_FULL" -checkend 0 -noout >/dev/null 2>&1 || fail "BYO TLS certificate '$BYO_CERT_FULL' is expired."
+
+    BYO_CERT_PUB=$(openssl x509 -in "$BYO_CERT_FULL" -pubkey -noout 2>&1) \
+        || fail "Failed to extract public key from BYO TLS certificate '$BYO_CERT_FULL': $BYO_CERT_PUB"
+    BYO_KEY_PUB=$(openssl pkey -in "$BYO_KEY_FULL" -passin pass: -pubout 2>&1) \
+        || fail "BYO TLS private key '$BYO_KEY_FULL' is invalid or passphrase-encrypted: $BYO_KEY_PUB"
+    [[ -n "$BYO_CERT_PUB" && "$BYO_CERT_PUB" == "$BYO_KEY_PUB" ]] \
+        || fail "BYO TLS private key '$BYO_KEY_FULL' does not match leaf certificate '$BYO_CERT_FULL' (ensure fullchain.pem puts the leaf certificate first)."
+
+    BYO_SAN=$(openssl x509 -in "$BYO_CERT_FULL" -noout -ext subjectAltName 2>/dev/null || true)
+    ESCAPED_HOST="${PROXY_HOSTNAME//./\\.}"
+    SAN_MATCH=false
+    if grep -Eqi "(^|[,[:space:]])DNS:${ESCAPED_HOST}([,[:space:]]|$)" <<< "$BYO_SAN"; then
+        SAN_MATCH=true
+    elif [[ "$PROXY_HOSTNAME" == *.*.* ]]; then
+        WILDCARD_DOMAIN="${PROXY_HOSTNAME#*.}"
+        ESCAPED_WILD="${WILDCARD_DOMAIN//./\\.}"
+        if grep -Eqi "(^|[,[:space:]])DNS:\*\.${ESCAPED_WILD}([,[:space:]]|$)" <<< "$BYO_SAN"; then
+            SAN_MATCH=true
+        fi
+    fi
+    [[ "$SAN_MATCH" == "true" ]] || fail "BYO TLS leaf certificate '$BYO_CERT_FULL' does not match DNS:${PROXY_HOSTNAME} in subjectAltName."
+
+    BYO_TLS_MODE=true
+    export PROXY_HOSTNAME PROXY_TLS_DIR PROXY_TLS_CERT_FILE PROXY_TLS_KEY_FILE
+fi
 if [[ "$LOCAL_BUILD" == "true" ]]; then
     echo "Building base container images from local workspace source..."
     "$UDMI_ROOT/bin/container" validator build --no-check
@@ -157,13 +264,17 @@ else
 
     # Fail fast before creating bridgehead/var if the selected or cached UDMIS image predates
     # MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca.
-    if ! docker run --rm --entrypoint sh "$ACTIVE_UDMIS_IMAGE" -c \
-        'test -f /root/udmi/bin/mosquctl_site && grep -q -- "--reflector-only" /root/udmi/bin/mosquctl_site && test -f /root/udmi/bin/setup_ca && grep -q -- "--force-ca" /root/udmi/bin/setup_ca && test -f /root/build/libs/udmis-1.0-SNAPSHOT-all.jar && (unzip -l /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null || jar tf /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null) | grep -q "com/google/bos/udmi/service/proxy/MqttJwtProxy.class"' \
-        >/dev/null 2>&1; then
+    UDMIS_PROBE_CMD='test -f /root/udmi/bin/mosquctl_site && grep -q -- "--reflector-only" /root/udmi/bin/mosquctl_site && test -f /root/udmi/bin/setup_ca && grep -q -- "--force-ca" /root/udmi/bin/setup_ca && test -f /root/build/libs/udmis-1.0-SNAPSHOT-all.jar && (unzip -l /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null || jar tf /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null) | grep -q "com/google/bos/udmi/service/proxy/MqttJwtProxy.class"'
+    UDMIS_PROBE_DESC="MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca"
+    if [[ "$BYO_TLS_MODE" == "true" ]]; then
+        UDMIS_PROBE_CMD="${UDMIS_PROBE_CMD}"' && (unzip -l /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null || jar tf /root/build/libs/udmis-1.0-SNAPSHOT-all.jar 2>/dev/null) | grep -Fq "com/google/bos/udmi/service/proxy/MqttJwtProxy\$TlsSnapshot.class"'
+        UDMIS_PROBE_DESC="${UDMIS_PROBE_DESC}, or BYO TLS full-chain proxy support"
+    fi
+    if ! docker run --rm --entrypoint sh "$ACTIVE_UDMIS_IMAGE" -c "$UDMIS_PROBE_CMD" >/dev/null 2>&1; then
         if [[ -n "$UDMI_VERSION" ]]; then
-            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' (from --version $UDMI_VERSION) is incompatible with this Bridgehead checkout (missing MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca). Use a newer release tag or run with '--local'."
+            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' (from --version $UDMI_VERSION) is incompatible with this Bridgehead checkout (missing ${UDMIS_PROBE_DESC}). Use a newer release tag or run with '--local'."
         else
-            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' is incompatible with this Bridgehead checkout (missing MqttJwtProxy, bin/mosquctl_site --reflector-only, or CA-preserving bin/setup_ca --force-ca). Run 'docker pull $ACTIVE_UDMIS_IMAGE' to refresh your local cache, or start with '--local'."
+            fail "UDMIS image '$ACTIVE_UDMIS_IMAGE' is incompatible with this Bridgehead checkout (missing ${UDMIS_PROBE_DESC}). Run 'docker pull $ACTIVE_UDMIS_IMAGE' to refresh your local cache, or start with '--local'."
         fi
     fi
 fi
@@ -226,6 +337,12 @@ upsert_env_var CLOUD_REGION "$CLOUD_REGION"
 if [[ -n "${HOST_IP:-}" ]]; then
     upsert_env_var HOST_IP "$HOST_IP"
 fi
+if [[ "$BYO_TLS_MODE" == "true" ]]; then
+    upsert_env_var PROXY_HOSTNAME "$PROXY_HOSTNAME"
+    upsert_env_var PROXY_TLS_DIR "$PROXY_TLS_DIR"
+    upsert_env_var PROXY_TLS_CERT_FILE "$PROXY_TLS_CERT_FILE"
+    upsert_env_var PROXY_TLS_KEY_FILE "$PROXY_TLS_KEY_FILE"
+fi
 
 # 3. Prepare images and bring up Docker compose
 echo "Preparing bridgehead container images..."
@@ -235,7 +352,11 @@ else
     retry_cmd docker compose pull --ignore-buildable --policy missing
 fi
 retry_cmd docker compose build
-echo "Starting bridgehead services via docker compose (Site model: $SITE_MODEL_PATH, Project: $PROJECT_ID, Region: $CLOUD_REGION, UDMIS: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}, Validator: ${VALIDATOR_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/validator:latest})..."
+TLS_MODE_DESC="private-ca"
+if [[ "$BYO_TLS_MODE" == "true" ]]; then
+    TLS_MODE_DESC="byo-public ($PROXY_HOSTNAME)"
+fi
+echo "Starting bridgehead services via docker compose (Site model: $SITE_MODEL_PATH, Project: $PROJECT_ID, Region: $CLOUD_REGION, Proxy TLS: $TLS_MODE_DESC, UDMIS: ${UDMIS_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/udmis:latest}, Validator: ${VALIDATOR_BASE_IMAGE:-ghcr.io/faucetsdn/udmi/validator:latest})..."
 rm -f var/tmp/udmis.log var/tmp/pod_ready.txt 2>/dev/null || true
 if [[ "$(docker inspect -f '{{.State.Running}}' mosquitto 2>/dev/null || true)" != "true" ]]; then
     rm -f var/mosquitto/mosquitto.ready 2>/dev/null || true

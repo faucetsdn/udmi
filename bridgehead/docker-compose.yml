@@ -30,8 +30,11 @@ services:
     container_name: proxy
     volumes:
       - ./var/mosquitto:/etc/mosquitto:ro
+      - ${PROXY_TLS_DIR:-./var/mosquitto/certs}:/etc/proxy/certs:ro
     ports:
       - "8883:8883"
+    environment:
+      - PROXY_HOSTNAME=${PROXY_HOSTNAME:-}
     depends_on:
       etcd:
         condition: service_started
@@ -53,8 +56,8 @@ services:
     command:
       - "--listen_host=0.0.0.0"
       - "--tls_port=8883"
-      - "--tls_cert_path=/etc/mosquitto/certs/rsa_private.crt"
-      - "--tls_key_path=/etc/mosquitto/certs/rsa_private.pem"
+      - "--tls_cert_path=/etc/proxy/certs/${PROXY_TLS_CERT_FILE:-rsa_private.crt}"
+      - "--tls_key_path=/etc/proxy/certs/${PROXY_TLS_KEY_FILE:-rsa_private.pem}"
       - "--broker_host=mosquitto"
       - "--broker_port=8883"
       - "--broker_tls=true"
