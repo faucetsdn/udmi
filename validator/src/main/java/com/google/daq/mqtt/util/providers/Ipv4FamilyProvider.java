@@ -16,17 +16,27 @@ public class Ipv4FamilyProvider implements FamilyProvider {
   private static final int MAX_PREFIX_LENGTH = 32;
   public static final String CIDR_SEPARATOR = "/";
 
+  static boolean isValidIpv4(String addr) {
+    return addr != null
+        && InetAddresses.isInetAddress(addr)
+        && InetAddresses.forString(addr) instanceof Inet4Address;
+  }
+
   @Override
   public String familyKey() {
     return IPV_4;
   }
 
   @Override
+  public boolean requiresNetworkMatch(String addrWithoutPort) {
+    return false;
+  }
+
+  @Override
   public void validateAddr(String fullAddr) {
     requireNonNull(fullAddr, "missing required ipv4 scan_addr");
 
-    checkState(InetAddresses.isInetAddress(fullAddr)
-            && InetAddresses.forString(fullAddr) instanceof Inet4Address,
+    checkState(isValidIpv4(fullAddr),
         format("ipv4 scan_addr %s is not a valid IPv4 address", fullAddr));
   }
 

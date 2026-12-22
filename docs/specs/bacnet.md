@@ -40,6 +40,14 @@ Under the `localnet` configuration, BACnet parameters define the communication s
 
 *   **`addr`**: The BACnet Device Object Instance Number. Must be a positive integer in the range `1` to `4194303` with no leading zeroes.
 *   **`network`**: (Optional) The 16-bit BACnet Network Number. Must be a positive integer in the range `1` to `65534` with no leading zeroes.
+*   **`adjunct`**: (Optional, on `localnet.networks` entries only) String-valued map specifying the BACnet data-link transport. When present and non-empty, `protocol` is required. Serial keys share the same vocabulary as [Modbus](modbus.md) (standard BACnet MS/TP uses 8N1: `data_bits: "8"`, `parity: "none"`, `stop_bits: "1"`):
+    *   **`protocol`**: (Required when `adjunct` is non-empty) `"IP"` or `"MSTP"`.
+    *   **`device`**: Non-empty serial port device identifier, e.g. `"/dev/ttyUSB1"` or `"COM2"` (required for `MSTP`, disallowed for `IP`).
+    *   **`baud`**: Positive integer string for the baud rate, e.g. `"38400"` (required for `MSTP`, disallowed for `IP`).
+    *   **`parity`**: `"none"`, `"odd"`, `"even"`, `"mark"`, or `"space"` (required for `MSTP`, disallowed for `IP`).
+    *   **`data_bits`**: `"5"`, `"6"`, `"7"`, or `"8"` (required for `MSTP`, disallowed for `IP`).
+    *   **`stop_bits`**: `"1"`, `"1.5"`, or `"2"` (required for `MSTP`, disallowed for `IP`).
+    *   **`mac`**: (Optional for `MSTP`, disallowed for `IP`) MS/TP master node MAC address as a decimal integer string from `"0"` to `"127"` with no leading zeroes.
 
 ## Examples
 
@@ -77,6 +85,20 @@ Or defined under `localnet.networks` as a named BACnet network:
         "family": "bacnet",
         "addr": "19233",
         "network": "9288"
+      },
+      "bacnet_mstp_1": {
+        "family": "bacnet",
+        "addr": "19234",
+        "network": "9289",
+        "adjunct": {
+          "protocol": "MSTP",
+          "device": "/dev/ttyUSB1",
+          "baud": "38400",
+          "parity": "none",
+          "data_bits": "8",
+          "stop_bits": "1",
+          "mac": "1"
+        }
       }
     }
   }

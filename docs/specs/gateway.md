@@ -76,8 +76,8 @@ communications, it would be indicated here.
 Additionally, a gateway's [🧬`localnet.networks`](../../gencode/docs/metadata.html#localnet) map
 declares the named local networks and leading-dot domain suffixes available to its proxied child
 devices:
-* **Single-label keys** (e.g., `modbus_rtu_1` or `localhost`) match single-label `<addr>` authorities by exact string equality (`addr.equals(key)`). Single-label entries must declare a `family` (and for `modbus`, `adjunct.protocol` such as `RTU`, `ASCII`, or `TCP`); empty single-label entries are rejected.
-* **Leading-dot domain suffix keys** (e.g., `.google.com` or `.local`) match canonical lowercase multi-label FQDN `<addr>` authorities by strict suffix match (`addr.endsWith(key)`).
+* **Single-label keys** (e.g., `modbus_rtu_1` or an exact-host alias such as `localhost`) match lowercase single-label `<addr>` authorities by exact string equality (`addr.equals(key)`). Bare single-label hostnames are not allowed. Each single-label entry is protocol-scoped (owned by one protocol `family`), must declare a known `family`, and must satisfy its network rules (for `modbus`, `adjunct.protocol` is required, and `TCP` entries must specify an explicit `addr`). Empty entries and unknown `family` values are rejected.
+* **Leading-dot domain suffix keys** (e.g., `.google.com` or `.local`) match canonical lowercase multi-label FQDN `<addr>` authorities by longest strict suffix match (`addr.endsWith(key)`). If `family` is specified on a leading-dot entry, it must be `fqdn`.
 * Each `metadata.localnet.networks` entry (including `family`, `addr`, `network`, and `adjunct`) is delivered to the gateway in `config.localnet.networks`.
 * See [Family Providers](family_providers.md) for the complete `<addr>` classification and network-matching rules.
 

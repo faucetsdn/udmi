@@ -318,10 +318,13 @@ public class ConfigManager {
 
             getFamilyProvider(targetFamily).validateUrl(fullRef);
             String gatewayId = getGatewayId();
-            if (siteModel != null && gatewayId != null) {
-              FamilyProvider.validateUrlNetwork(
-                  fullRef, catchToNull(() ->
-                      siteModel.loadDeviceMetadata(gatewayId).localnet.networks));
+            if (siteModel != null && gatewayId != null
+                && FamilyProvider.urlRequiresNetworkMatch(fullRef)) {
+              Metadata gatewayMetadata = siteModel.loadDeviceMetadata(gatewayId);
+              Map<String, FamilyLocalnetModel> gatewayNetworks =
+                  gatewayMetadata != null && gatewayMetadata.localnet != null
+                      ? gatewayMetadata.localnet.networks : null;
+              FamilyProvider.validateUrlNetwork(fullRef, gatewayNetworks);
             }
           });
     }

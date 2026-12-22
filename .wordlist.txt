@@ -132,6 +132,7 @@ SystemModel
 TLD
 TLS
 TODO
+TP
 Tagabase
 Teardown
 Tekton
@@ -235,6 +236,7 @@ googlegroups
 hardcoded
 hoc
 hostname
+hostnames
 http
 https
 idToken
@@ -263,6 +265,7 @@ loglevel
 lookups
 loopback
 lsb
+mDNS
 mTLS
 macos
 mcp

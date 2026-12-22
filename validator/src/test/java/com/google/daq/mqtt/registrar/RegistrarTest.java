@@ -511,6 +511,24 @@ public class RegistrarTest {
   }
 
   @Test
+  public void missingGatewayLoadErrorNotMaskedTest() {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Map<String, LocalDevice> localDevices = registrar.getWorkingDevices();
+      localDevices.get("SNS-4").getMetadata().gateway.gateway_id = "GAT-100";
+    });
+
+    LocalDevice device = registrar.getWorkingDevices().get("SNS-4");
+    String errors = device.getTreeChildren().stream()
+        .map(entry -> entry.getKey() + ": " + entry.getValue().asString())
+        .collect(Collectors.joining("\n"));
+    assertTrue("Expected gateway load error to surface instead of being masked, got: " + errors,
+        errors.contains("While loading device metadata for GAT-100"));
+    assertFalse("Should not mask gateway load error as missing localnet.networks, got: " + errors,
+        errors.contains("No localnet.networks defined on gateway"));
+  }
+
+  @Test
   public void localnetWithoutFamiliesTest() {
     Registrar registrar = getRegistrar(ImmutableList.of());
     registrar.execute(() -> {

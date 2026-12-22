@@ -24,7 +24,8 @@ public class FqdnFamilyProviderTest {
       "zz-tri-fecta-bms-7.lon.bosiot.in.goog",
       "sensor-1.local",
       "plc-01.bms.lan",
-      "xn--fsqu00a.com" // Punycode for internationalized domain
+      "xn--fsqu00a.com", // Punycode for internationalized domain
+      "example.xn--fiqs8s" // Punycode TLD
   );
   public static final Set<String> BAD_ADDRS = ImmutableSet.of(
       "",
@@ -33,6 +34,7 @@ public class FqdnFamilyProviderTest {
       "example-.com",        // Ends with hyphen
       "example.-sub.com",    // Label starts with hyphen
       "example.com-",        // TLD ends with hyphen
+      "example.xn--ab-",     // Punycode TLD ends with hyphen
       "example..com",        // Double dot
       "example.c",           // TLD too short
       "example.com.",        // Trailing dot not allowed
@@ -48,7 +50,8 @@ public class FqdnFamilyProviderTest {
       ".local",
       ".bms.lan",
       ".sub.domain.co.uk",
-      ".xn--fsqu00a.com"
+      ".xn--fsqu00a.com",
+      ".xn--fiqs8s"
   );
   public static final Set<String> BAD_NETWORKS = ImmutableSet.of(
       "",
@@ -59,7 +62,8 @@ public class FqdnFamilyProviderTest {
       ".Example.com",        // Uppercase
       ".-example.com",       // Label starts with hyphen
       ".c",                  // TLD too short
-      ".123"                 // Numeric TLD
+      ".123",                // Numeric TLD
+      ".xn--ab-"             // Punycode TLD ends with hyphen
   );
 
   public static final Set<String> GOOD_REFERENCES = ImmutableSet.of(

@@ -93,8 +93,8 @@
             "mbus": {
                 "addr": "10",
                 "adjunct": {
-                    "serial_port": "/dev/USB0|COM1:",
-                    "baud_rate": "2400",
+                    "device": "/dev/ttyUSB0|COM1",
+                    "baud": "2400",
                     "secondary_addr": "181129145F1D0102"
                 }
             },

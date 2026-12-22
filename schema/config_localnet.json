@@ -30,8 +30,11 @@
       "description": "Named local network configurations.",
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetConfig>",
       "additionalProperties": false,
+      "propertyNames": {
+        "maxLength": 253
+      },
       "patternProperties": {
-        "^([a-z][a-z0-9]*([_-][a-z0-9]+)*|(\\.[a-z0-9]+(-[a-z0-9]+)*)+)$": {
+        "^([a-z][a-z0-9]*([_-][a-z0-9]+)*|\\.(([a-z0-9]|[a-z0-9][a-z0-9-]{0,61}[a-z0-9])\\.)*([a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9]))$": {
           "$ref": "file:config_localnet_family.json"
         }
       }

@@ -14,7 +14,7 @@ public class FqdnFamilyProvider implements FamilyProvider {
 
   private static final int MAX_DOMAIN_LENGTH = 253;
   private static final String LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
-  private static final String TLD = "(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})";
+  private static final String TLD = "(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])";
   private static final Pattern FQDN_PATTERN =
       Pattern.compile("^(?:" + LABEL + "\\.)+" + TLD + "$");
   private static final Pattern DOMAIN_SUFFIX_PATTERN =

@@ -1,0 +1,18 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2026-11-24T19:00:01Z",
+  "networks": {
+    "Panel-A": {
+      "family": "modbus"
+    },
+    ".c": {
+      "family": "fqdn"
+    },
+    ".123": {
+      "family": "fqdn"
+    },
+    ".xn--ab-": {
+      "family": "fqdn"
+    }
+  }
+}

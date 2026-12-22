@@ -284,8 +284,8 @@ class LocalDevice implements SiteDevice {
         && Boolean.TRUE.equals(metadata.gateway.target.vendor_ref);
 
     String gatewayId = catchToNull(() -> metadata.gateway.gateway_id);
-    Map<String, FamilyLocalnetModel> gatewayNetworks = catchToNull(() ->
-        siteModel.loadDeviceMetadata(gatewayId).localnet.networks);
+    Map<String, FamilyLocalnetModel> gatewayNetworks = null;
+    boolean gatewayNetworksLoaded = false;
 
     for (Map.Entry<String, PointPointsetModel> entry : metadata.pointset.points.entrySet()) {
       PointPointsetModel pointModel = entry.getValue();
@@ -318,7 +318,14 @@ class LocalDevice implements SiteDevice {
           } else {
             throw new RuntimeException("Unknown protocol family in URL: " + targetFamily);
           }
-          if (siteModel != null && gatewayId != null) {
+          if (siteModel != null && gatewayId != null
+              && FamilyProvider.urlRequiresNetworkMatch(fullUrl)) {
+            if (!gatewayNetworksLoaded) {
+              Metadata gatewayMetadata = siteModel.loadDeviceMetadata(gatewayId);
+              gatewayNetworks = gatewayMetadata != null && gatewayMetadata.localnet != null
+                  ? gatewayMetadata.localnet.networks : null;
+              gatewayNetworksLoaded = true;
+            }
             FamilyProvider.validateUrlNetwork(fullUrl, gatewayNetworks);
           }
         } catch (Exception e) {

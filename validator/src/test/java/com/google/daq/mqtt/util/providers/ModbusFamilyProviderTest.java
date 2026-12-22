@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 import com.google.common.collect.ImmutableSet;
 import com.google.udmi.util.GeneralUtils;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,6 +84,8 @@ public class ModbusFamilyProviderTest {
       "modbus://localhost/256/3/40001", // unitid exceeded maximum 255
       "modbus://localhost/01/3/40001", // unitid has leading zero
       "modbus://2001:db8::1/1/3/40001", // Unbracketed IPv6
+      "modbus://2001:db8::1:502/1/3/40001", // Unbracketed IPv6 with port
+      "modbus://Panel-A/1/3/40001", // Uppercase single-label key
       "modbus://[2001:0db8::1]/1/3/40001", // Non-canonical IPv6 leading zero
       "modbus://[2001:DB8::1]/1/3/40001", // Uppercase IPv6
       "modbus://[192.168.1.1]/1/3/40001", // IPv4 inside brackets
@@ -107,6 +110,38 @@ public class ModbusFamilyProviderTest {
     assertEquals("Not enough validation errors", BAD_REFERENCES.size(), badErrors.size());
   }
 
+  @Test
+  public void modbus_standalone_addr_validation() {
+    Set<String> goodAddrs = ImmutableSet.of(
+        "192.168.1.1",
+        "2001:db8::1",
+        "::1",
+        "modbus_rtu_1",
+        "localhost",
+        "panel-a.bms.local"
+    );
+    List<String> goodErrors = goodAddrs.stream()
+        .map(addr -> catchToMessage(() -> provider.validateAddr(addr)))
+        .filter(GeneralUtils::isNotEmpty).toList();
+    assertTrue("Unexpected addr errors: " + CSV_JOINER.join(goodErrors), goodErrors.isEmpty());
+
+    Set<String> badAddrs = ImmutableSet.of(
+        "",
+        "192.168.1.1:502",
+        "[2001:db8::1]",
+        "[2001:db8::1]:502",
+        "2001:DB8::1",
+        "panel-a.bms.local:502",
+        "Panel-A",
+        "Modbus_Rtu_1"
+    );
+    List<String> badErrors = badAddrs.stream()
+        .map(addr -> catchToMessage(() -> provider.validateAddr(addr)))
+        .filter(GeneralUtils::isNotEmpty).toList();
+    assertEquals("Expected all invalid standalone addrs to fail",
+        badAddrs.size(), badErrors.size());
+  }
+
   private static FamilyLocalnetModel serialNetwork(String protocol) {
     FamilyLocalnetModel model = new FamilyLocalnetModel();
     model.family = "modbus";
@@ -122,8 +157,13 @@ public class ModbusFamilyProviderTest {
   }
 
   private static FamilyLocalnetModel tcpNetwork() {
+    return tcpNetwork("127.0.0.1");
+  }
+
+  private static FamilyLocalnetModel tcpNetwork(String addr) {
     FamilyLocalnetModel model = new FamilyLocalnetModel();
     model.family = "modbus";
+    model.addr = addr;
     model.adjunct = new HashMap<>(Map.of("protocol", "TCP"));
     return model;
   }
@@ -147,7 +187,7 @@ public class ModbusFamilyProviderTest {
     try {
       provider.validateModel(badModel);
       Assert.fail("Expected validation to fail for invalid adjunct key");
-    } catch (Exception e) {
+    } catch (IllegalArgumentException e) {
       assertTrue(e.getMessage().contains(
           "invalid modbus adjunct key 'invalid_key'; allowed keys are "));
     }
@@ -177,7 +217,35 @@ public class ModbusFamilyProviderTest {
   public void modbus_network_model_validation() {
     FamilyProvider.validateGatewayNetwork("modbus_rtu_1", serialNetwork("RTU"));
     FamilyProvider.validateGatewayNetwork("modbus_ascii_1", serialNetwork("ASCII"));
-    FamilyProvider.validateGatewayNetwork("panel-a", tcpNetwork());
+    FamilyProvider.validateGatewayNetwork("localhost", tcpNetwork("127.0.0.1"));
+    FamilyProvider.validateGatewayNetwork("localhost6", tcpNetwork("::1"));
+    FamilyProvider.validateGatewayNetwork("panel_alias", tcpNetwork("panel-a.bms.local"));
+
+    // Bare TCP entry without addr or with invalid/single-label addr must be rejected
+    for (String badAddr : new String[] {null, "", "   ", "panel-a", "2001:DB8::1", "Foo.local"}) {
+      String err = catchToMessage(() ->
+          FamilyProvider.validateGatewayNetwork("panel-a", tcpNetwork(badAddr)));
+      assertTrue("Expected TCP network with addr=" + badAddr + " to fail",
+          GeneralUtils.isNotEmpty(err));
+    }
+
+    // Unknown family must be rejected on both single-label and leading-dot keys
+    FamilyLocalnetModel typoFamily = new FamilyLocalnetModel();
+    typoFamily.family = "modbsu";
+    String typoErr = catchToMessage(() ->
+        FamilyProvider.validateGatewayNetwork("modbus_rtu_1", typoFamily));
+    assertTrue("Expected unknown family on single-label key to fail",
+        typoErr != null && typoErr.contains("modbsu"));
+    String suffixTypoErr = catchToMessage(() ->
+        FamilyProvider.validateGatewayNetwork(".bms.local", typoFamily));
+    assertTrue("Expected unknown family on suffix key to fail",
+        suffixTypoErr != null && suffixTypoErr.contains("modbsu"));
+
+    // Leading-dot key must reject non-fqdn families
+    String suffixModbusErr = catchToMessage(() ->
+        FamilyProvider.validateGatewayNetwork(".bms.local", serialNetwork("RTU")));
+    assertTrue("Expected non-fqdn family on suffix key to fail",
+        suffixModbusErr != null && suffixModbusErr.contains("fqdn"));
 
     // Empty single-label entry must be rejected
     String emptyErr = catchToMessage(() ->
@@ -225,11 +293,19 @@ public class ModbusFamilyProviderTest {
     FamilyProvider.validateUrlNetwork("modbus://a.b.google.com:502/1/3/40001", networks);
     FamilyProvider.validateUrlNetwork("modbus://sensor-1.local:502/1/3/40001", networks);
 
-    // Numeric / IPv4 / bracketed IPv6 addresses do not require a localnet.networks entry
+    // Numeric / IPv4 / bracketed IPv6 addresses and vendor/iot do not require localnet.networks
     FamilyProvider.validateUrlNetwork("modbus://192.168.1.1:502/1/3/40001", null);
     FamilyProvider.validateUrlNetwork("modbus://[fe80::1]/1/3/40001", null);
     FamilyProvider.validateUrlNetwork("modbus://[2001:db8::1]:502/1/3/40001", null);
     FamilyProvider.validateUrlNetwork("bacnet://582312/BV/11#present_value", null);
+    FamilyProvider.validateUrlNetwork("vendor://foo:bar", null);
+    FamilyProvider.validateUrlNetwork("iot://DEV-1", null);
+
+    // Invalid bracketed authority is not treated as a self-routed IPv6 literal
+    String badBracketErr = catchToMessage(() ->
+        FamilyProvider.validateUrlNetwork("modbus://[not-ipv6]/1/3/40001", null));
+    assertTrue("Expected [not-ipv6] to require network match",
+        GeneralUtils.isNotEmpty(badBracketErr));
 
     // Negative cases: unmatched domain, label-boundary violation, apex domain, unknown key,
     // empty/incomplete single-label entries, and TCP port on serial network
@@ -247,5 +323,32 @@ public class ModbusFamilyProviderTest {
         .filter(GeneralUtils::isNotEmpty).toList();
     assertEquals("Expected all invalid/unmatched URLs to fail",
         unmatchedUrls.size(), unmatchedErrors.size());
+  }
+
+  @Test
+  public void longest_suffix_match_is_deterministic() {
+    FamilyLocalnetModel validFqdn = new FamilyLocalnetModel();
+    validFqdn.family = "fqdn";
+    FamilyLocalnetModel invalidSuffix = serialNetwork("RTU");
+
+    Map<String, FamilyLocalnetModel> shortFirst = new LinkedHashMap<>();
+    shortFirst.put(".local", validFqdn);
+    shortFirst.put(".bms.local", invalidSuffix);
+
+    Map<String, FamilyLocalnetModel> longFirst = new LinkedHashMap<>();
+    longFirst.put(".bms.local", invalidSuffix);
+    longFirst.put(".local", validFqdn);
+
+    for (Map<String, FamilyLocalnetModel> map : List.of(shortFirst, longFirst)) {
+      assertEquals(".bms.local",
+          FamilyProvider.findMatchingNetworkKey("plc.bms.local", map.keySet()));
+      assertEquals(".local",
+          FamilyProvider.findMatchingNetworkKey("plc.local", map.keySet()));
+      FamilyProvider.validateUrlNetwork("modbus://plc.local/1/3/40001", map);
+      String err = catchToMessage(() ->
+          FamilyProvider.validateUrlNetwork("modbus://plc.bms.local/1/3/40001", map));
+      assertTrue("Expected plc.bms.local to match invalid .bms.local entry",
+          err != null && err.contains(".bms.local"));
+    }
   }
 }

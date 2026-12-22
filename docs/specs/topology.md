@@ -5,8 +5,8 @@
 ## Terminology
 
 * **local networks**: grouped communication patterns for on-prem systems defined under `localnet.networks`
-  * _key_: either a single-label identifier (e.g. `modbus_rtu_1` or `localhost`, matched by exact equality) or a leading-dot domain suffix (e.g. `.google.com` or `.local`, matched by strict suffix against canonical lowercase FQDNs with no trailing dot)
-  * _family_: optional network property that defines protocol-specific validation rules for the network entry
+  * _key_: either a single-label named network or exact-host alias (e.g. `modbus_rtu_1` or `localhost`, matched by exact equality; bare single-label hostnames are not allowed) or a leading-dot domain suffix (e.g. `.google.com` or `.local`, matched by longest strict suffix against canonical lowercase FQDNs with no trailing dot)
+  * _family_: network property that defines protocol-specific validation rules for the entry; required on single-label entries, optional on leading-dot entries (must be `fqdn` when specified), and unknown values are rejected
   * _properties_: parameterization of the network (such as `adjunct` serial settings), meanings defined by the network _family_
 * **iot devices**: devices that have a representation in the cloud model
   * _networks_: optional list of _local networks_ the device connects to

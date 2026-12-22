@@ -14,6 +14,11 @@ public class VendorFamilyProvider implements FamilyProvider {
   }
 
   @Override
+  public boolean usesGatewayNetworks() {
+    return false;
+  }
+
+  @Override
   public void validatePoint(String pointRef) {
     // Always passes, no restrictions!
   }

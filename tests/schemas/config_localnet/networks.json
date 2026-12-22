@@ -16,8 +16,9 @@
         "stop_bits": "1"
       }
     },
-    "panel-a": {
+    "localhost": {
       "family": "modbus",
+      "addr": "127.0.0.1",
       "adjunct": {
         "protocol": "TCP"
       }
@@ -27,7 +28,24 @@
       "addr": "19233",
       "network": "9288"
     },
+    "bacnet_mstp_1": {
+      "family": "bacnet",
+      "addr": "19234",
+      "network": "9289",
+      "adjunct": {
+        "protocol": "MSTP",
+        "device": "/dev/ttyUSB1",
+        "baud": "38400",
+        "parity": "none",
+        "data_bits": "8",
+        "stop_bits": "1",
+        "mac": "1"
+      }
+    },
     ".bms.site.local": {
+      "family": "fqdn"
+    },
+    ".xn--fsqu00a.com": {
       "family": "fqdn"
     }
   }

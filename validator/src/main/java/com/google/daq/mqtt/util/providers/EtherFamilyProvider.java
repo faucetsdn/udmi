@@ -27,6 +27,12 @@ public class EtherFamilyProvider implements FamilyProvider {
     return ETHER;
   }
 
+  @Override
+  public boolean requiresNetworkMatch(String addrWithoutPort) {
+    return false;
+  }
+
+  @Override
   public String validatePort(String urlAddr) {
     // Ethernet addresses don't support ports, so always assume it's just a raw address.
     return urlAddr;

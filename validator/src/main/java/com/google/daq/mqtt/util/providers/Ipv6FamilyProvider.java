@@ -18,9 +18,40 @@ public class Ipv6FamilyProvider implements FamilyProvider {
   private static final String STARTING_BRACKET = "[";
   private static final String ENDING_BRACKET = "]";
 
+  static boolean isValidCanonicalIpv6(String address) {
+    if (address == null || !InetAddresses.isInetAddress(address)) {
+      return false;
+    }
+    InetAddress addr = InetAddresses.forString(address);
+    return addr instanceof Inet6Address && address.equals(InetAddresses.toAddrString(addr));
+  }
+
+  static boolean isValidBracketedIpv6(String address) {
+    if (address == null || address.length() <= 2
+        || !address.startsWith(STARTING_BRACKET) || !address.endsWith(ENDING_BRACKET)) {
+      return false;
+    }
+    return isValidCanonicalIpv6(address.substring(1, address.length() - 1));
+  }
+
   @Override
   public String familyKey() {
     return IPV_6;
+  }
+
+  @Override
+  public boolean requiresNetworkMatch(String addrWithoutPort) {
+    return false;
+  }
+
+  @Override
+  public String validatePort(String urlAddr) {
+    int lastBracket = urlAddr.lastIndexOf(ENDING_BRACKET);
+    int lastColon = urlAddr.lastIndexOf(PORT_SEPARATOR);
+    if (lastBracket >= 0 && lastColon == lastBracket + 1) {
+      return FamilyProvider.super.validatePort(urlAddr);
+    }
+    return urlAddr;
   }
 
   @Override
@@ -42,11 +73,7 @@ public class Ipv6FamilyProvider implements FamilyProvider {
   public void validateAddrUrl(String urlAddr) {
     requireNonNull(urlAddr, "missing required ipv6 scan_addr");
 
-    int lastBracket = urlAddr.lastIndexOf(ENDING_BRACKET);
-    int lastColon = urlAddr.lastIndexOf(PORT_SEPARATOR);
-
-    // Don't rely on the default port detection logic, because it gets confused with IPv6 colons.
-    String fullAddr = lastColon == lastBracket + 1 ? validatePort(urlAddr) : urlAddr;
+    String fullAddr = validatePort(urlAddr);
 
     checkState(fullAddr.startsWith(STARTING_BRACKET), "URL missing starting " + STARTING_BRACKET);
     checkState(fullAddr.endsWith(ENDING_BRACKET), "URL missing ending " + ENDING_BRACKET);

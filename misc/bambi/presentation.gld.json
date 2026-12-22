@@ -1314,13 +1314,13 @@
         "41489"
       ]
     },
-    "localnet.families.mbus.adjunct.serial_port": {
+    "localnet.families.mbus.adjunct.device": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
       "type": "string"
     },
-    "localnet.families.mbus.adjunct.baud_rate": {
+    "localnet.families.mbus.adjunct.baud": {
       "style": "bold",
       "display": "show",
       "section": "localnet",
