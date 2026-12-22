@@ -7,8 +7,6 @@
 UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$UDMI_ROOT/etc/shell_common.sh"
 
-SNAKE_RE='^[a-z][a-z0-9]*(_[a-z0-9]+)*$'
-SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gserviceaccount\.com$'
 MAX_PRINCIPAL_LEN=128
 UDMI_WIRE_VERSION="1.5.7"
 VERIFY_TOKEN_TTL_SEC=300
@@ -48,7 +46,7 @@ EOF
 }
 
 is_sa_principal() {
-    [[ "$1" =~ $SA_EMAIL_RE ]]
+    [[ "$1" =~ $UUFI_SA_EMAIL_RE ]]
 }
 
 validate_principal() {
@@ -56,7 +54,7 @@ validate_principal() {
     if [[ -z "$p" || ${#p} -gt $MAX_PRINCIPAL_LEN ]]; then
         fail "Invalid UUFI principal '$p': must be 1..${MAX_PRINCIPAL_LEN} characters."
     fi
-    if [[ ! "$p" =~ $SNAKE_RE && ! "$p" =~ $SA_EMAIL_RE ]]; then
+    if [[ ! "$p" =~ $UUFI_SNAKE_RE && ! "$p" =~ $UUFI_SA_EMAIL_RE ]]; then
         fail "Invalid UUFI principal '$p': must be lowercase *.gserviceaccount.com email or lowercase snake_case."
     fi
 }
@@ -70,43 +68,6 @@ principal_to_slug() {
 slug_to_principal() {
     local s="$1"
     printf '%s\n' "${s//\~/@}"
-}
-
-uufi_auth_py() {
-    local py="python3"
-    if [[ -x "$UDMI_ROOT/venv/bin/python3" ]]; then
-        py="$UDMI_ROOT/venv/bin/python3"
-    fi
-    PYTHONPATH="$UDMI_ROOT/common/src/main/python${PYTHONPATH:+:$PYTHONPATH}" \
-        "$py" -m udmi.common.uufi_auth "$@"
-}
-
-jwks_write_jwk() {
-    local jwks_file="$1"
-    local jwk="$2"
-    local existing='{"keys":[]}' tmp
-    mkdir -p "$(dirname "$jwks_file")"
-    if [[ -f "$jwks_file" ]]; then
-        existing=$(cat "$jwks_file")
-    fi
-    tmp=$(mktemp "${jwks_file}.tmp.XXXXXX")
-    jq --argjson k "$jwk" '.keys = ([.keys[]? | select(.kid != $k.kid)] + [$k])' \
-        <<<"$existing" > "$tmp"
-    chmod 644 "$tmp"
-    mv "$tmp" "$jwks_file"
-}
-
-jwks_remove_kid() {
-    local jwks_file="$1"
-    local kid="$2"
-    local tmp
-    [[ -f "$jwks_file" ]] || fail "JWKS file not found: $jwks_file"
-    jq -e --arg kid "$kid" '.keys[]? | select(.kid == $kid)' "$jwks_file" >/dev/null \
-        || fail "Key id '$kid' not found in $jwks_file."
-    tmp=$(mktemp "${jwks_file}.tmp.XXXXXX")
-    jq --arg kid "$kid" '.keys = [.keys[]? | select(.kid != $kid)]' "$jwks_file" > "$tmp"
-    chmod 644 "$tmp"
-    mv "$tmp" "$jwks_file"
 }
 
 sign_jwt_for_verify() {
@@ -127,7 +88,7 @@ sign_jwt_for_verify() {
             --iam-account="$principal" "$claims_file" "$out_file" >/dev/null
         tr -d '\r\n' < "$out_file"
     else
-        uufi_auth_py sign \
+        uufi_auth sign \
             --principal "$principal" \
             --audience "$audience" \
             --signing-key "$OPT_SIGNING_KEY" \
@@ -254,7 +215,7 @@ fi
 
 mqtt_init() {
     source "$UDMI_ROOT/etc/mosquitto_ctrl.sh"
-    MQTT_JWKS_DIR="${OPT_JWKS_DIR:-${UUFI_JWKS_DIR:-${UDMI_RUN_DIR:-$UDMI_ROOT}/var/uufi_jwks}}"
+    MQTT_JWKS_DIR="${OPT_JWKS_DIR:-$(uufi_jwks_dir)}"
     MQTT_AUDIENCE="${OPT_AUDIENCE:-${UUFI_AUTH_AUDIENCE:-uufi://local}}"
     if [[ -n "$MQTT_PREFIX" ]]; then
         MQTT_TOPIC_ROOT="/${MQTT_PREFIX}/uufi"
@@ -333,7 +294,7 @@ mqtt_create() {
     else
         [[ -n "$OPT_PUBLIC_KEY" ]] \
             || fail "MQTT create for snake_case principal '$PRINCIPAL' requires --public-key <pub_pem>."
-        jwk=$(uufi_auth_py pem-to-jwk "$OPT_PUBLIC_KEY") \
+        jwk=$(uufi_auth pem-to-jwk "$OPT_PUBLIC_KEY") \
             || fail "Invalid RSA public key '$OPT_PUBLIC_KEY'."
     fi
     slug=$(principal_to_slug "$PRINCIPAL")
@@ -349,9 +310,7 @@ mqtt_create() {
     mosq_ctrl createClient "$slug" -p "$OPT_PASSWORD"
     mosq_ctrl addClientRole "$slug" "$role"
     if [[ -n "$jwk" ]]; then
-        local jwks_file="${MQTT_JWKS_DIR}/${slug}.jwks.json"
-        rm -f "$jwks_file"
-        jwks_write_jwk "$jwks_file" "$jwk"
+        uufi_auth jwks-add "${MQTT_JWKS_DIR}/${slug}.jwks.json" "$OPT_PUBLIC_KEY" --replace >/dev/null
         echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}', kid='$(jq -r '.kid' <<<"$jwk")')."
     else
         echo "Created MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role', root='${MQTT_TOPIC_ROOT}/p/${slug}')."
@@ -408,7 +367,7 @@ mqtt_update() {
         [[ -z "$OPT_PUBLIC_KEY" && -z "$OPT_REMOVE_KID" ]] \
             || fail "--public-key/--remove-kid are not allowed for GCP service account principal '$PRINCIPAL'."
     elif [[ -n "$OPT_PUBLIC_KEY" ]]; then
-        jwk=$(uufi_auth_py pem-to-jwk "$OPT_PUBLIC_KEY") \
+        jwk=$(uufi_auth pem-to-jwk "$OPT_PUBLIC_KEY") \
             || fail "Invalid RSA public key '$OPT_PUBLIC_KEY'."
     fi
     slug=$(principal_to_slug "$PRINCIPAL")
@@ -429,10 +388,10 @@ mqtt_update() {
     fi
     local jwks_file="${MQTT_JWKS_DIR}/${slug}.jwks.json"
     if [[ -n "$jwk" ]]; then
-        jwks_write_jwk "$jwks_file" "$jwk"
+        uufi_auth jwks-add "$jwks_file" "$OPT_PUBLIC_KEY" >/dev/null
     fi
     if [[ -n "$OPT_REMOVE_KID" ]]; then
-        jwks_remove_kid "$jwks_file" "$OPT_REMOVE_KID"
+        uufi_auth jwks-remove "$jwks_file" "$OPT_REMOVE_KID"
     fi
     echo "Updated MQTT UUFI principal '$PRINCIPAL' (client='$slug', role='$role')."
 }

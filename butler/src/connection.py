@@ -22,6 +22,7 @@ from udmi.common.uufi_auth import (  # pylint: disable=wrong-import-position
     DEFAULT_MQTT_AUDIENCE,
     SIGNING_KEY_ENV,
     parse_ttl_env,
+    principal_to_slug,
 )
 
 DEFAULT_REGION = "us-central1"
@@ -228,7 +229,7 @@ class ButlerConnection:
 
     def get_discovery_topics(self, device_id, principal="butler"):
         """Returns list of topics to publish discovery config for target device."""
-        slug = principal.replace("@", "~")
+        slug = principal_to_slug(principal)
         if self.provider == "jwt":
             return [
                 f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
@@ -241,7 +242,7 @@ class ButlerConnection:
 
     def get_model_topics(self, device_id, principal="butler"):
         """Returns list of topics to publish model update for target device."""
-        slug = principal.replace("@", "~")
+        slug = principal_to_slug(principal)
         if self.provider == "jwt":
             return [
                 f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/model/system",
@@ -254,7 +255,7 @@ class ButlerConnection:
 
     def get_propose_topics(self, device_id, sub_folder="system", principal="butler"):
         """Returns list of topics to publish propose update for target device."""
-        slug = principal.replace("@", "~")
+        slug = principal_to_slug(principal)
         if self.provider == "jwt":
             return [
                 f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",

@@ -8,6 +8,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Union
@@ -83,6 +84,13 @@ def principal_to_slug(principal: str) -> str:
     return validate_principal(principal).replace("@", "~")
 
 
+def slug_to_principal(slug: str) -> str:
+    """Maps a transport slug back to its canonical UUFI principal ('~' -> '@')."""
+    if not isinstance(slug, str) or not slug or "@" in slug:
+        raise ValueError(f"Invalid UUFI principal slug {slug!r}")
+    return validate_principal(slug.replace("~", "@"))
+
+
 def validate_ttl_sec(ttl_sec: int) -> int:
     """Validates that a UUFI JWT lifetime is an integer strictly within [1, 3600)."""
     if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, int):
@@ -143,6 +151,20 @@ def compute_rsa_kid(public_key: rsa.RSAPublicKey) -> str:
     return hashlib.sha256(canonical).hexdigest()[:40]
 
 
+def public_key_to_jwk(public_key: rsa.RSAPublicKey) -> Dict[str, str]:
+    """Converts an RSA public key (>= 2048 bits) to a public JWK dict."""
+    pub = _require_rsa_public_key(public_key)
+    numbers = pub.public_numbers()
+    return {
+        "kty": "RSA",
+        "use": "sig",
+        "alg": "RS256",
+        "kid": compute_rsa_kid(pub),
+        "n": _int_to_b64url(numbers.n),
+        "e": _int_to_b64url(numbers.e),
+    }
+
+
 def public_key_pem_to_jwk(pem_data: bytes) -> Dict[str, str]:
     """Converts a PEM-encoded RSA public key (>= 2048 bits) to a public JWK dict.
 
@@ -156,16 +178,94 @@ def public_key_pem_to_jwk(pem_data: bytes) -> Dict[str, str]:
         loaded = serialization.load_pem_public_key(bytes(pem_data))
     except Exception as exc:
         raise ValueError(f"Invalid PEM public key: {exc}") from exc
-    pub = _require_rsa_public_key(loaded)
-    numbers = pub.public_numbers()
-    return {
-        "kty": "RSA",
-        "use": "sig",
-        "alg": "RS256",
-        "kid": compute_rsa_kid(pub),
-        "n": _int_to_b64url(numbers.n),
-        "e": _int_to_b64url(numbers.e),
-    }
+    return public_key_to_jwk(loaded)
+
+
+def _write_atomic(path: str, data: bytes, mode: int) -> None:
+    """Atomically writes bytes to path with explicit file mode."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(path)}.")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _load_jwks_keys(jwks_path: str) -> list:
+    with open(jwks_path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    if not isinstance(doc, dict) or not isinstance(doc.get("keys"), list):
+        raise ValueError(f"Invalid JWKS file {jwks_path}: expected object with 'keys' list")
+    return doc["keys"]
+
+
+def write_jwks_key(jwks_path: str, jwk: Dict[str, str], *, replace: bool = False) -> None:
+    """Atomically upserts (or replaces) a public JWK entry in a JWKS JSON file (mode 0644)."""
+    kid = jwk.get("kid") if isinstance(jwk, dict) else None
+    if not isinstance(kid, str) or not kid:
+        raise ValueError("JWK must be a dict containing a non-empty 'kid'")
+    keys = []
+    if not replace and os.path.isfile(jwks_path):
+        keys = [entry for entry in _load_jwks_keys(jwks_path) if entry.get("kid") != kid]
+    keys.append(jwk)
+    payload = (json.dumps({"keys": keys}, indent=2) + "\n").encode("utf-8")
+    _write_atomic(jwks_path, payload, 0o644)
+
+
+def remove_jwks_kid(jwks_path: str, kid: str) -> None:
+    """Atomically removes a key by kid from a JWKS JSON file, failing if absent."""
+    if not os.path.isfile(jwks_path):
+        raise FileNotFoundError(f"JWKS file not found: {jwks_path}")
+    keys = _load_jwks_keys(jwks_path)
+    remaining = [entry for entry in keys if entry.get("kid") != kid]
+    if len(remaining) == len(keys):
+        raise ValueError(f"Key id {kid!r} not found in {jwks_path}")
+    payload = (json.dumps({"keys": remaining}, indent=2) + "\n").encode("utf-8")
+    _write_atomic(jwks_path, payload, 0o644)
+
+
+def generate_rsa_keypair(
+    key_dir: str,
+    name: str,
+    *,
+    reuse_existing: bool = False,
+) -> Dict[str, str]:
+    """Generates an RSA-2048 PEM keypair (<name>.key 0600, <name>.pub 0644) and returns its JWK.
+
+    When reuse_existing is True and a non-empty <name>.key already exists, loads and validates
+    it instead of generating a new key, and refreshes <name>.pub.
+    """
+    if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+        raise ValueError(f"Invalid key name {name!r}")
+    os.makedirs(key_dir, mode=0o700, exist_ok=True)
+    priv_path = os.path.join(key_dir, f"{name}.key")
+    pub_path = os.path.join(key_dir, f"{name}.pub")
+
+    if reuse_existing and os.path.isfile(priv_path) and os.path.getsize(priv_path) > 0:
+        key = load_rsa_private_key(priv_path)
+    else:
+        if os.path.exists(priv_path) and not reuse_existing:
+            raise FileExistsError(f"Refusing to overwrite existing private key: {priv_path}")
+        key = rsa.generate_private_key(public_exponent=65537, key_size=MIN_RSA_KEY_BITS)
+        priv_pem = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        _write_atomic(priv_path, priv_pem, 0o600)
+
+    pub_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    _write_atomic(pub_path, pub_pem, 0o644)
+    return public_key_to_jwk(key.public_key())
 
 
 def load_rsa_private_key(key_path: str) -> rsa.RSAPrivateKey:
@@ -379,6 +479,32 @@ def main(argv: Optional[list] = None) -> int:
     p_jwk = sub.add_parser("pem-to-jwk", help="Convert an RSA public key PEM to a JWK JSON object")
     p_jwk.add_argument("public_key_pem", help="Path to PEM-encoded RSA public key")
 
+    p_keygen = sub.add_parser(
+        "keygen", help="Generate an RSA-2048 keypair (<name>.key/.pub) and print its public JWK"
+    )
+    p_keygen.add_argument("key_dir", help="Directory for <name>.key (0600) and <name>.pub (0644)")
+    p_keygen.add_argument("name", help="Key base name (must be snake_case when --jwks-dir is set)")
+    p_keygen.add_argument(
+        "--reuse-existing",
+        action="store_true",
+        help="Reuse and validate an existing non-empty <name>.key instead of failing",
+    )
+    p_keygen.add_argument(
+        "--jwks-dir",
+        help="Also atomically write <jwks-dir>/<name>.jwks.json (replaces existing file)",
+    )
+
+    p_add = sub.add_parser("jwks-add", help="Atomically upsert an RSA public key PEM into a JWKS")
+    p_add.add_argument("jwks_file", help="Target JWKS JSON file path")
+    p_add.add_argument("public_key_pem", help="Path to PEM-encoded RSA public key")
+    p_add.add_argument(
+        "--replace", action="store_true", help="Replace existing keys instead of upserting"
+    )
+
+    p_rm = sub.add_parser("jwks-remove", help="Atomically remove a key id from a JWKS file")
+    p_rm.add_argument("jwks_file", help="Target JWKS JSON file path")
+    p_rm.add_argument("kid", help="Key id to remove")
+
     p_sign = sub.add_parser("sign", help="Sign a compact RS256 UUFI JWT with a local RSA key")
     p_sign.add_argument("--principal", required=True, help="Canonical UUFI principal")
     p_sign.add_argument("--audience", required=True, help="Deployment-scoped UUFI audience")
@@ -396,6 +522,27 @@ def main(argv: Optional[list] = None) -> int:
             with open(args.public_key_pem, "rb") as fh:
                 jwk = public_key_pem_to_jwk(fh.read())
             print(json.dumps(jwk, separators=(",", ":")))
+            return 0
+        if args.command == "keygen":
+            if args.jwks_dir and not is_snake_case_principal(args.name):
+                raise ValueError(
+                    f"--jwks-dir requires a canonical snake_case principal name, got {args.name!r}"
+                )
+            jwk = generate_rsa_keypair(args.key_dir, args.name, reuse_existing=args.reuse_existing)
+            if args.jwks_dir:
+                write_jwks_key(
+                    os.path.join(args.jwks_dir, f"{args.name}.jwks.json"), jwk, replace=True
+                )
+            print(json.dumps(jwk, separators=(",", ":")))
+            return 0
+        if args.command == "jwks-add":
+            with open(args.public_key_pem, "rb") as fh:
+                jwk = public_key_pem_to_jwk(fh.read())
+            write_jwks_key(args.jwks_file, jwk, replace=args.replace)
+            print(json.dumps(jwk, separators=(",", ":")))
+            return 0
+        if args.command == "jwks-remove":
+            remove_jwks_kid(args.jwks_file, args.kid)
             return 0
         if args.command == "sign":
             token = sign_jwt_local(

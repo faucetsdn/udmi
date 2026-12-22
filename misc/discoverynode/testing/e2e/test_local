@@ -22,20 +22,14 @@ docker network create --subnet=192.168.11.0/24 --ip-range=192.168.11.0/24 --gate
 
 UDMI_ROOT=$(realpath "$ROOT_DIR/../../../..")
 source "$UDMI_ROOT/venv/bin/activate"
+source "$UDMI_ROOT/etc/shell_common.sh"
 
 BUTLER_KEY_DIR=$(mktemp -d)
-BUTLER_JWKS_DIR="${UUFI_JWKS_DIR:-$UDMI_ROOT/var/uufi_jwks}"
+BUTLER_JWKS_DIR=$(uufi_jwks_dir)
 BUTLER_JWKS_FILE="$BUTLER_JWKS_DIR/butler.jwks.json"
-mkdir -p "$BUTLER_JWKS_DIR"
 trap 'rm -rf "$BUTLER_KEY_DIR" "$BUTLER_JWKS_FILE"' EXIT
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$BUTLER_KEY_DIR/butler.key" 2>/dev/null
-openssl pkey -in "$BUTLER_KEY_DIR/butler.key" -pubout -out "$BUTLER_KEY_DIR/butler.pub" 2>/dev/null
-BUTLER_JWK=$(PYTHONPATH="$UDMI_ROOT/common/src/main/python" python3 -m udmi.common.uufi_auth pem-to-jwk "$BUTLER_KEY_DIR/butler.pub")
-BUTLER_JWKS_TMP=$(mktemp "${BUTLER_JWKS_FILE}.tmp.XXXXXX")
-jq -nc --argjson k "$BUTLER_JWK" '{keys:[$k]}' > "$BUTLER_JWKS_TMP"
-chmod 644 "$BUTLER_JWKS_TMP"
-mv "$BUTLER_JWKS_TMP" "$BUTLER_JWKS_FILE"
+uufi_auth keygen "$BUTLER_KEY_DIR" butler --jwks-dir "$BUTLER_JWKS_DIR" >/dev/null
 export UUFI_SIGNING_KEY="$BUTLER_KEY_DIR/butler.key"
 export UUFI_AUTH_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
 
-python3 -m pytest --log-cli-level=INFO $PYTEST_TARGET $ROOT_DIR/test_local.py
+python3 -m pytest --log-cli-level=INFO ${PYTEST_TARGET:-} $ROOT_DIR/test_local.py

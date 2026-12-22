@@ -25,10 +25,7 @@ UUFI_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
     || fail "UUFI_SIGNING_KEY must point to an existing RSA private key PEM for '$CLIENT_ID'."
 
 uufi_mint_token() {
-    local py="python3"
-    [[ ! -x "$UDMI_ROOT/venv/bin/python3" ]] || py="$UDMI_ROOT/venv/bin/python3"
-    PYTHONPATH="$UDMI_ROOT/common/src/main/python${PYTHONPATH:+:$PYTHONPATH}" \
-        "$py" -m udmi.common.uufi_auth sign \
+    uufi_auth sign \
         --principal "$CLIENT_ID" \
         --audience "$UUFI_AUDIENCE" \
         --signing-key "$UUFI_SIGNING_KEY" \

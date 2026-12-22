@@ -24,16 +24,6 @@ TEST_PRINCIPALS=(
 )
 
 KEY_DIR=$(mktemp -d)
-UUFI_PY="python3"
-[[ ! -x "$UDMI_ROOT/venv/bin/python3" ]] || UUFI_PY="$UDMI_ROOT/venv/bin/python3"
-
-gen_rsa_pair() {
-    local name="$1"
-    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
-        -out "$KEY_DIR/${name}.key" 2>/dev/null
-    openssl pkey -in "$KEY_DIR/${name}.key" -pubout \
-        -out "$KEY_DIR/${name}.pub" 2>/dev/null
-}
 
 cleanup_uufi_test() {
     pkill -f pubber || true
@@ -44,8 +34,9 @@ cleanup_uufi_test() {
 }
 trap cleanup_uufi_test EXIT
 
-for key_name in crud1 crud2 uufi_test_client uufi_test_config site_trigger; do
-    gen_rsa_pair "$key_name"
+CRUD1_KID=$(uufi_auth keygen "$KEY_DIR" crud1 | jq -r '.kid')
+for key_name in crud2 uufi_test_client uufi_test_config site_trigger; do
+    uufi_auth keygen "$KEY_DIR" "$key_name" >/dev/null
 done
 
 # 2. Exercise bin/uufi_principal CRUD, key rotation, and live RS256 JWT verification
@@ -71,8 +62,6 @@ if grep -qx "$CRUD_SA" <<<"$crud_list"; then
 fi
 
 CRUD_SVC="uufi_crud_svc"
-CRUD1_KID=$(PYTHONPATH="$UDMI_ROOT/common/src/main/python" "$UUFI_PY" -m udmi.common.uufi_auth \
-    pem-to-jwk "$KEY_DIR/crud1.pub" | jq -r '.kid')
 "$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" create "$CRUD_SVC" \
     --password "crud-pass-1" --public-key "$KEY_DIR/crud1.pub"
 crud_out=$("$UDMI_ROOT/bin/uufi_principal" "$MQTT_SPEC" get "$CRUD_SVC")

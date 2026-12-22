@@ -57,15 +57,20 @@ public class UufiAuthenticatorTest {
   private static KeyPair key1024;
 
   @BeforeAll
-  static void generateKeys() throws Exception {
-    KeyPairGenerator gen2048 = KeyPairGenerator.getInstance("RSA");
-    gen2048.initialize(2048);
-    keyA = gen2048.generateKeyPair();
-    keyB = gen2048.generateKeyPair();
+  static void generateKeys() {
+    keyA = generateRsaKeyPair(2048);
+    keyB = generateRsaKeyPair(2048);
+    key1024 = generateRsaKeyPair(1024);
+  }
 
-    KeyPairGenerator gen1024 = KeyPairGenerator.getInstance("RSA");
-    gen1024.initialize(1024);
-    key1024 = gen1024.generateKeyPair();
+  static KeyPair generateRsaKeyPair(int bits) {
+    try {
+      KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+      gen.initialize(bits);
+      return gen.generateKeyPair();
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   static String toJwksJson(List<Map<String, Object>> keys) {

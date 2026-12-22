@@ -304,3 +304,17 @@ function ensure_pubsub_subscription_exists {
         echo "Subscription '$subscription_name' already exists."
     fi
 }
+
+UUFI_SNAKE_RE='^[a-z][a-z0-9]*(_[a-z0-9]+)*$'
+UUFI_SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gserviceaccount\.com$'
+
+function uufi_jwks_dir {
+    printf '%s\n' "${UUFI_JWKS_DIR:-${UDMI_RUN_DIR:-$UDMI_ROOT}/var/uufi_jwks}"
+}
+
+function uufi_auth {
+    local py="python3"
+    [[ ! -x "$UDMI_ROOT/venv/bin/python3" ]] || py="$UDMI_ROOT/venv/bin/python3"
+    PYTHONPATH="$UDMI_ROOT/common/src/main/python${PYTHONPATH:+:$PYTHONPATH}" \
+        "$py" -m udmi.common.uufi_auth "$@"
+}

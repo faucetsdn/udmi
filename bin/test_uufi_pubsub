@@ -1,13 +1,12 @@
 #!/bin/bash -eu
 #
 # Provision, deploy, verify, and tear down a live GCP Pub/Sub UUFI RS256 JWT
-# authentication test deployment (for example, in bos-platform-dev).
+# authentication test deployment in a GCP project.
 #
 
 UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$UDMI_ROOT/etc/shell_common.sh"
 
-SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gserviceaccount\.com$'
 SA_ID_RE='^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
 DEFAULT_SIGNER_ROLE="roles/iam.serviceAccountTokenCreator"
 
@@ -64,7 +63,7 @@ options:
   --timeout <sec>        Timeout in seconds for verify probes (default: 30)
 
 Example:
-  $0 //pubsub/bos-platform-dev/peringknife all
+  $0 //pubsub/my-gcp-project/my-namespace all
 EOF
     exit 1
 }
@@ -144,7 +143,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ "$UDMIS_SA_EMAIL" =~ $SA_EMAIL_RE ]] \
+[[ "$UDMIS_SA_EMAIL" =~ $UUFI_SA_EMAIL_RE ]] \
     || fail "Invalid --udmis-sa '$UDMIS_SA_EMAIL': expected canonical *.gserviceaccount.com email."
 [[ "$CLIENT_SA_ID" =~ $SA_ID_RE ]] \
     || fail "Invalid --client-sa-id '$CLIENT_SA_ID': expected 6..30 lowercase letters, digits, or hyphens."

@@ -3,6 +3,7 @@
 
 UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$UDMI_ROOT"
+source "$UDMI_ROOT/etc/shell_common.sh"
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -165,10 +166,14 @@ KEY_DIR="$TMP_DIR/keys"
 mkdir -p "$JWKS_DIR" "$KEY_DIR"
 export UUFI_JWKS_DIR="$JWKS_DIR"
 
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEY_DIR/k1.key" 2>/dev/null
-openssl pkey -in "$KEY_DIR/k1.key" -pubout -out "$KEY_DIR/k1.pub" 2>/dev/null
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEY_DIR/k2.key" 2>/dev/null
-openssl pkey -in "$KEY_DIR/k2.key" -pubout -out "$KEY_DIR/k2.pub" 2>/dev/null
+uufi_auth keygen "$KEY_DIR" k1 >/dev/null
+uufi_auth keygen "$KEY_DIR" k2 >/dev/null
+[[ "$(stat -c '%a' "$KEY_DIR/k1.key")" == "600" ]]
+[[ "$(stat -c '%a' "$KEY_DIR/k1.pub")" == "644" ]]
+if uufi_auth keygen "$KEY_DIR" "Bad-Name" --jwks-dir "$JWKS_DIR" >/dev/null 2>&1; then
+    echo "FAIL: expected keygen --jwks-dir to reject non-snake_case name" >&2
+    exit 1
+fi
 
 # 1. Fail-fast validation checks
 for bad in "Bad_Case" "kebab-case" "user@" "user@example.com" "/org/client" "app+tag@proj.iam.gserviceaccount.com" "1abc"; do

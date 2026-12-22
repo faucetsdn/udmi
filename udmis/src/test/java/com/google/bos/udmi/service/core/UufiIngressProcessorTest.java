@@ -28,7 +28,6 @@ import com.google.udmi.util.JsonUtil;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Instant;
@@ -68,18 +67,8 @@ public class UufiIngressProcessorTest extends ProcessorTestBase {
   private static final String TEST_AUDIENCE = "uufi://test";
   private static final String TEST_KID = "test-kid-1";
   private static final Instant TEST_NOW = Instant.parse("2026-12-05T10:00:00Z");
-  private static final KeyPair TEST_KEY_PAIR = generateTestKeyPair();
+  private static final KeyPair TEST_KEY_PAIR = UufiAuthenticatorTest.generateRsaKeyPair(2048);
   private static final UufiAuthenticator TEST_AUTH = createTestAuthenticator();
-
-  private static KeyPair generateTestKeyPair() {
-    try {
-      KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
-      gen.initialize(2048);
-      return gen.generateKeyPair();
-    } catch (Exception e) {
-      throw new IllegalStateException(e);
-    }
-  }
 
   private static UufiAuthenticator createTestAuthenticator() {
     try {

@@ -298,11 +298,45 @@ class TestUUFIProvider(unittest.TestCase):
         from udmi.common.uufi_auth import (
             CachedUufiJwtProvider,
             MAX_TOKEN_LENGTH,
+            generate_rsa_keypair,
             public_key_pem_to_jwk,
+            remove_jwks_kid,
             sign_jwt_gcp_iam,
             sign_jwt_local,
+            slug_to_principal,
             validate_principal,
+            write_jwks_key,
         )
+
+        self.assertEqual(
+            slug_to_principal("app~proj.iam.gserviceaccount.com"),
+            "app@proj.iam.gserviceaccount.com",
+        )
+        for bad_slug in ("", "app@proj.iam.gserviceaccount.com", "Bad-Slug"):
+            with self.assertRaises(ValueError):
+                slug_to_principal(bad_slug)
+
+        with tempfile.TemporaryDirectory() as td:
+            jwk1 = generate_rsa_keypair(td, "svc")
+            priv_path = os.path.join(td, "svc.key")
+            self.assertEqual(os.stat(priv_path).st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                generate_rsa_keypair(td, "svc")
+            self.assertEqual(generate_rsa_keypair(td, "svc", reuse_existing=True)["kid"], jwk1["kid"])
+            jwk2 = generate_rsa_keypair(td, "svc2")
+            jwks_path = os.path.join(td, "jwks", "svc.jwks.json")
+            write_jwks_key(jwks_path, jwk1)
+            write_jwks_key(jwks_path, jwk2)
+            write_jwks_key(jwks_path, jwk1)
+            self.assertEqual(os.stat(jwks_path).st_mode & 0o777, 0o644)
+            with open(jwks_path, "r", encoding="utf-8") as fh:
+                self.assertEqual([k["kid"] for k in json.load(fh)["keys"]], [jwk2["kid"], jwk1["kid"]])
+            remove_jwks_kid(jwks_path, jwk2["kid"])
+            with self.assertRaises(ValueError):
+                remove_jwks_kid(jwks_path, jwk2["kid"])
+            write_jwks_key(jwks_path, jwk2, replace=True)
+            with open(jwks_path, "r", encoding="utf-8") as fh:
+                self.assertEqual([k["kid"] for k in json.load(fh)["keys"]], [jwk2["kid"]])
 
         with self.assertRaises(ValueError):
             validate_principal("test_client\n")

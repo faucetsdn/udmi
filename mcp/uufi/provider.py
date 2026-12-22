@@ -34,9 +34,9 @@ from udmi.common.uufi_auth import (
     DEFAULT_MQTT_AUDIENCE,
     SIGNING_KEY_ENV,
     TokenSigner,
-    is_service_account_principal,
     parse_ttl_env,
     principal_to_slug,
+    slug_to_principal,
     validate_principal,
     validate_ttl_sec,
 )
@@ -231,7 +231,7 @@ class UUFIProvider:
         if client_id:
             raw_principal = client_id
         elif parsed.username:
-            raw_principal = urllib.parse.unquote(parsed.username).replace("~", "@")
+            raw_principal = slug_to_principal(urllib.parse.unquote(parsed.username))
         else:
             raw_principal = f"uufi_mcp_{nonce}"
         self.principal = validate_principal(raw_principal)
@@ -454,15 +454,6 @@ class UUFIProvider:
     def _ensure_jwt_provider(self) -> CachedUufiJwtProvider:
         """Lazily initializes and returns the cached RS256 JWT provider."""
         if self._jwt_provider is None:
-            if (
-                self._token_signer is None
-                and not is_service_account_principal(self.principal)
-                and not self._signing_key
-            ):
-                raise ValueError(
-                    f"UUFI signing key is required for snake_case principal {self.principal!r} "
-                    f"(pass signing_key or set {SIGNING_KEY_ENV})"
-                )
             self._jwt_provider = CachedUufiJwtProvider(
                 self.principal,
                 self.audience,
