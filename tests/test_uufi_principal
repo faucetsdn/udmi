@@ -1,0 +1,523 @@
+#!/bin/bash -eu
+# Unit tests for bin/uufi_principal using stubbed mosquitto_ctrl and gcloud binaries.
+
+UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$UDMI_ROOT"
+source "$UDMI_ROOT/etc/shell_common.sh"
+
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+TMP_BIN="$TMP_DIR/bin"
+STATE_DIR="$TMP_DIR/state"
+mkdir -p "$TMP_BIN" "$STATE_DIR/mqtt_clients" "$STATE_DIR/mqtt_roles" "$STATE_DIR/ps_subs" "$STATE_DIR/ps_iam" "$STATE_DIR/ps_topic_iam"
+: > "$STATE_DIR/mqtt_bus.jsonl"
+echo "[]" > "$STATE_DIR/ps_queue.json"
+export STATE_DIR
+export PATH="$TMP_BIN:$PATH"
+
+# Stub mosquitto_ctrl (matches real dynsec behavior: exits 0 on broker-side errors)
+cat > "$TMP_BIN/mosquitto_ctrl" <<'EOF'
+#!/bin/bash -eu
+while [[ $# -gt 0 && "$1" != "dynsec" ]]; do
+    shift
+done
+shift # dynsec
+cmd="$1"; shift
+echo "mosquitto_ctrl $cmd $*" >> "$STATE_DIR/mqtt_calls.log"
+case "$cmd" in
+    createRole)
+        if [[ -f "$STATE_DIR/mqtt_roles/$1" ]]; then
+            echo "createRole: Error: Role already exists."
+            exit 0
+        fi
+        : > "$STATE_DIR/mqtt_roles/$1" ;;
+    deleteRole)
+        if [[ ! -f "$STATE_DIR/mqtt_roles/$1" ]]; then
+            echo "deleteRole: Error: Role not found."
+            exit 0
+        fi
+        rm -f "$STATE_DIR/mqtt_roles/$1" ;;
+    getRole)
+        if [[ ! -f "$STATE_DIR/mqtt_roles/$1" ]]; then
+            echo "getRole: Error: Role not found."
+            exit 0
+        fi
+        echo "Rolename: $1"
+        cat "$STATE_DIR/mqtt_roles/$1" ;;
+    listRoles)
+        ls -1 "$STATE_DIR/mqtt_roles" 2>/dev/null || true ;;
+    addRoleACL)
+        echo "ACLs:     $2 : $4 : $3 (priority: 0)" >> "$STATE_DIR/mqtt_roles/$1" ;;
+    createClient)
+        if [[ -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "createClient: Error: Client already exists."
+            exit 0
+        fi
+        echo "Username:    $1" > "$STATE_DIR/mqtt_clients/$1" ;;
+    deleteClient)
+        if [[ ! -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "deleteClient: Error: Client not found."
+            exit 0
+        fi
+        rm -f "$STATE_DIR/mqtt_clients/$1" ;;
+    getClient)
+        if [[ ! -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "getClient: Error: Client not found."
+            exit 0
+        fi
+        cat "$STATE_DIR/mqtt_clients/$1" ;;
+    setClientPassword)
+        if [[ ! -f "$STATE_DIR/mqtt_clients/$1" ]]; then
+            echo "setClientPassword: Error: Client not found."
+            exit 0
+        fi
+        echo "  pw_updated: yes" >> "$STATE_DIR/mqtt_clients/$1" ;;
+    addClientRole)
+        echo "Roles:       $2 (priority: -1)" >> "$STATE_DIR/mqtt_clients/$1" ;;
+    *)
+        echo "Unexpected mosquitto_ctrl cmd: $cmd" >&2
+        exit 1 ;;
+esac
+EOF
+chmod +x "$TMP_BIN/mosquitto_ctrl"
+
+# Stub mosquitto_sub / mosquitto_pub for verify tests
+cat > "$TMP_BIN/mosquitto_sub" <<'EOF'
+#!/bin/bash -eu
+exec tail -n +1 -f "$STATE_DIR/mqtt_bus.jsonl"
+EOF
+chmod +x "$TMP_BIN/mosquitto_sub"
+
+cat > "$TMP_BIN/mosquitto_pub" <<'EOF'
+#!/bin/bash -eu
+msg=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -m) msg="$2"; shift 2 ;;
+        -h|-p|-u|-P|-i|-t|--cafile|--cert|--key) shift 2 ;;
+        *) shift ;;
+    esac
+done
+txn=$(jq -r '.transactionId // empty' <<<"$msg")
+prin=$(jq -r '.principal // empty' <<<"$msg")
+sf=$(jq -r '.subFolder // empty' <<<"$msg")
+tok=$(jq -r '.authToken // empty' <<<"$msg")
+
+valid=false
+if [[ "$tok" == *.*.* ]]; then
+    payload_b64="${tok#*.}"
+    payload_b64="${payload_b64%.*}"
+    claims=$(python3 -c 'import base64,sys; s=sys.argv[1]; print(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode())' "$payload_b64" 2>/dev/null || true)
+    iss=$(jq -r '.iss // empty' <<<"$claims" 2>/dev/null || true)
+    aud=$(jq -r '.aud // empty' <<<"$claims" 2>/dev/null || true)
+    if [[ "$iss" == "$prin" && "$aud" == "${STUB_EXPECTED_AUD:-uufi://local}" ]]; then
+        valid=true
+    fi
+fi
+
+force_reply=false
+if [[ -n "${STUB_REPLY_TO_INVALID:-}" && "$txn" == *"-${STUB_REPLY_TO_INVALID}" ]]; then
+    force_reply=true
+fi
+
+if [[ "$valid" == "true" || "$force_reply" == "true" ]]; then
+    content='{"version":"1.5.7","control":{"result":"ok"}}'
+    reply=$(jq -nc --arg txn "$txn" --arg p "$prin" --arg sf "$sf" --argjson c "$content" \
+        --arg leak "${STUB_LEAK_TOKEN:-}" --arg tok "$tok" \
+        '{plane:"data",subType:"config",subFolder:$sf,source:"udmis",principal:$p,transactionId:$txn,content:$c} + (if $leak == "1" then {authToken:$tok} else {} end)')
+    printf '%s\n' "$reply" >> "$STATE_DIR/mqtt_bus.jsonl"
+fi
+EOF
+chmod +x "$TMP_BIN/mosquitto_pub"
+
+# Stub gcloud
+cat > "$TMP_BIN/gcloud" <<'EOF'
+#!/bin/bash -eu
+echo "gcloud $*" >> "$STATE_DIR/gcloud_calls.log"
+proj=""
+service=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --project=*) proj="${1#--project=}"; shift ;;
+        pubsub|iam) service="$1"; shift; break ;;
+        *) shift ;;
+    esac
+done
+if [[ "$service" == "iam" ]]; then
+    # gcloud iam service-accounts sign-jwt --iam-account=... <claims_file> <out_file>
+    claims_file=""
+    out_file=""
+    for a in "$@"; do
+        case "$a" in
+            service-accounts|sign-jwt|--iam-account=*) ;;
+            *)
+                if [[ -z "$claims_file" ]]; then
+                    claims_file="$a"
+                else
+                    out_file="$a"
+                fi ;;
+        esac
+    done
+    python3 -c 'import base64,sys; b=base64.urlsafe_b64encode(open(sys.argv[1],"rb").read()).rstrip(b"=").decode(); open(sys.argv[2],"w").write("eyJhbGciOiJSUzI1NiJ9." + b + ".stubsighere")' "$claims_file" "$out_file"
+    exit 0
+fi
+resource="$1"; action="$2"; shift 2
+case "$resource:$action" in
+    topics:describe)
+        exit 0 ;;
+    topics:add-iam-policy-binding)
+        topic="$1"; shift
+        member=""; role=""
+        for a in "$@"; do
+            case "$a" in
+                --member=*) member="${a#--member=}" ;;
+                --role=*) role="${a#--role=}" ;;
+            esac
+        done
+        [[ -f "$STATE_DIR/ps_topic_iam/$topic" ]] || echo '{"bindings":[]}' > "$STATE_DIR/ps_topic_iam/$topic"
+        jq --arg r "$role" --arg m "$member" \
+            '.bindings = ((.bindings // []) + [{role:$r, members:[$m]}])' \
+            "$STATE_DIR/ps_topic_iam/$topic" | sponge "$STATE_DIR/ps_topic_iam/$topic"
+        echo "{}" ;;
+    topics:remove-iam-policy-binding)
+        topic="$1"; shift
+        member=""
+        for a in "$@"; do
+            case "$a" in
+                --member=*) member="${a#--member=}" ;;
+            esac
+        done
+        if [[ -f "$STATE_DIR/ps_topic_iam/$topic" ]]; then
+            jq --arg m "$member" \
+                '.bindings |= map(.members |= map(select(. != $m))) | .bindings |= map(select((.members|length) > 0))' \
+                "$STATE_DIR/ps_topic_iam/$topic" | sponge "$STATE_DIR/ps_topic_iam/$topic"
+        fi
+        echo "{}" ;;
+    topics:get-iam-policy)
+        topic="$1"
+        if [[ -f "$STATE_DIR/ps_topic_iam/$topic" ]]; then
+            cat "$STATE_DIR/ps_topic_iam/$topic"
+        else
+            echo '{"bindings":[]}'
+        fi ;;
+    topics:publish)
+        topic="$1"; shift
+        attrs=""
+        for a in "$@"; do
+            case "$a" in
+                --attribute=*) attrs="${a#--attribute=}" ;;
+            esac
+        done
+        python3 - "$attrs" "$STATE_DIR/ps_queue.json" <<'PY'
+import base64, json, os, sys
+attrs = dict(kv.split("=", 1) for kv in sys.argv[1].split(",") if "=" in kv)
+queue_path = sys.argv[2]
+txn = attrs.get("transactionId", "")
+prin = attrs.get("principal", "")
+tok = attrs.get("authToken", "")
+valid = False
+if tok.count(".") == 2:
+    p = tok.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)).decode())
+        if claims.get("iss") == prin and claims.get("aud") == os.environ.get("STUB_EXPECTED_AUD", ""):
+            valid = True
+    except Exception:
+        pass
+force_tag = os.environ.get("STUB_REPLY_TO_INVALID", "")
+force_reply = bool(force_tag and txn.endswith("-" + force_tag))
+if valid or force_reply:
+    reply_attrs = {
+        "plane": "data",
+        "subType": "config",
+        "subFolder": attrs.get("subFolder", ""),
+        "source": "udmis",
+        "principal": prin,
+        "transactionId": txn,
+    }
+    if os.environ.get("STUB_LEAK_TOKEN") == "1":
+        reply_attrs["authToken"] = tok
+    data_b64 = base64.b64encode(json.dumps({"version": "1.5.7", "control": {"result": "ok"}}).encode()).decode()
+    with open(queue_path, "r") as f:
+        q = json.load(f)
+    q.append({"ackId": f"ack-{txn}", "message": {"attributes": reply_attrs, "data": data_b64}})
+    with open(queue_path, "w") as f:
+        json.dump(q, f)
+PY
+        echo "{}" ;;
+    subscriptions:pull)
+        cat "$STATE_DIR/ps_queue.json" ;;
+    subscriptions:ack)
+        shift # sub
+        ack_csv=""
+        for a in "$@"; do
+            case "$a" in
+                --ack-ids=*) ack_csv="${a#--ack-ids=}" ;;
+            esac
+        done
+        python3 - "$ack_csv" "$STATE_DIR/ps_queue.json" <<'PY'
+import json, sys
+acked = set(sys.argv[1].split(",")) if sys.argv[1] else set()
+queue_path = sys.argv[2]
+with open(queue_path, "r") as f:
+    q = json.load(f)
+q = [m for m in q if m.get("ackId") not in acked]
+with open(queue_path, "w") as f:
+    json.dump(q, f)
+PY
+        echo "{}" ;;
+    subscriptions:describe)
+        sub="$1"
+        [[ -f "$STATE_DIR/ps_subs/$sub" ]] || exit 1
+        cat "$STATE_DIR/ps_subs/$sub" ;;
+    subscriptions:create)
+        sub="$1"; shift
+        topic=""; filter=""
+        for a in "$@"; do
+            case "$a" in
+                --topic=*) topic="${a#--topic=}" ;;
+                --message-filter=*) filter="${a#--message-filter=}" ;;
+            esac
+        done
+        jq -nc --arg n "projects/$proj/subscriptions/$sub" \
+            --arg t "projects/$proj/topics/$topic" --arg f "$filter" \
+            '{name:$n, topic:$t, filter:$f}' > "$STATE_DIR/ps_subs/$sub"
+        echo '{"bindings":[]}' > "$STATE_DIR/ps_iam/$sub" ;;
+    subscriptions:delete)
+        sub="$1"
+        rm -f "$STATE_DIR/ps_subs/$sub" "$STATE_DIR/ps_iam/$sub" ;;
+    subscriptions:list)
+        if compgen -G "$STATE_DIR/ps_subs/*" >/dev/null; then
+            jq -s '.' "$STATE_DIR/ps_subs"/*
+        else
+            echo "[]"
+        fi ;;
+    subscriptions:get-iam-policy)
+        sub="$1"
+        cat "$STATE_DIR/ps_iam/$sub" ;;
+    subscriptions:add-iam-policy-binding)
+        sub="$1"; shift
+        member=""; role=""
+        for a in "$@"; do
+            case "$a" in
+                --member=*) member="${a#--member=}" ;;
+                --role=*) role="${a#--role=}" ;;
+            esac
+        done
+        jq --arg r "$role" --arg m "$member" \
+            '.bindings = ((.bindings // []) + [{role:$r, members:[$m]}])' \
+            "$STATE_DIR/ps_iam/$sub" | sponge "$STATE_DIR/ps_iam/$sub"
+        echo "{}" ;;
+    subscriptions:remove-iam-policy-binding)
+        sub="$1"; shift
+        member=""
+        for a in "$@"; do
+            case "$a" in
+                --member=*) member="${a#--member=}" ;;
+            esac
+        done
+        jq --arg m "$member" \
+            '.bindings |= map(.members |= map(select(. != $m))) | .bindings |= map(select((.members|length) > 0))' \
+            "$STATE_DIR/ps_iam/$sub" | sponge "$STATE_DIR/ps_iam/$sub"
+        echo "{}" ;;
+    *)
+        echo "Unexpected gcloud call: $resource:$action $*" >&2
+        exit 1 ;;
+esac
+EOF
+chmod +x "$TMP_BIN/gcloud"
+
+JWKS_DIR="$TMP_DIR/jwks"
+KEY_DIR="$TMP_DIR/keys"
+mkdir -p "$JWKS_DIR" "$KEY_DIR"
+export UUFI_JWKS_DIR="$JWKS_DIR"
+
+uufi_auth keygen "$KEY_DIR" k1 >/dev/null
+uufi_auth keygen "$KEY_DIR" k2 >/dev/null
+[[ "$(stat -c '%a' "$KEY_DIR/k1.key")" == "600" ]]
+[[ "$(stat -c '%a' "$KEY_DIR/k1.pub")" == "644" ]]
+if uufi_auth keygen "$KEY_DIR" "Bad-Name" --jwks-dir "$JWKS_DIR" >/dev/null 2>&1; then
+    echo "FAIL: expected keygen --jwks-dir to reject non-snake_case name" >&2
+    exit 1
+fi
+
+# 1. Fail-fast validation checks
+for bad in "Bad_Case" "kebab-case" "user@" "user@example.com" "/org/client" "app+tag@proj.iam.gserviceaccount.com" "1abc"; do
+    if bin/uufi_principal //mqtt/localhost:18833 get "$bad" >/dev/null 2>&1; then
+        echo "FAIL: expected invalid principal '$bad' to be rejected" >&2
+        exit 1
+    fi
+done
+if bin/uufi_principal mqtt://localhost:18833 list >/dev/null 2>&1; then
+    echo "FAIL: expected non-canonical mqtt:// spec to be rejected" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 create my_svc >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT create without --password to fail" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw" >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT create for snake_case without --public-key to fail" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw" --public-key "$KEY_DIR/k1.key" >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT create with private key PEM to fail" >&2
+    exit 1
+fi
+if [[ -f "$STATE_DIR/mqtt_clients/my_svc" ]]; then
+    echo "FAIL: failed MQTT create must not leave a client behind" >&2
+    exit 1
+fi
+if bin/uufi_principal //pubsub/my-proj create my_svc >/dev/null 2>&1; then
+    echo "FAIL: expected Pub/Sub create for snake_case principal to fail" >&2
+    exit 1
+fi
+
+# 2. MQTT CRUD for service account (email -> ~ slug, scoped ACLs, rejects --public-key)
+SA="app@proj.iam.gserviceaccount.com"
+SA_SLUG="app~proj.iam.gserviceaccount.com"
+if bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1" --public-key "$KEY_DIR/k1.pub" >/dev/null 2>&1; then
+    echo "FAIL: expected --public-key to be rejected for service account principal" >&2
+    exit 1
+fi
+bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1"
+[[ ! -f "$JWKS_DIR/${SA_SLUG}.jwks.json" ]]
+if bin/uufi_principal //mqtt/localhost:18833 create "$SA" --password "secret1" >/dev/null 2>&1; then
+    echo "FAIL: expected duplicate MQTT create to fail" >&2
+    exit 1
+fi
+out=$(bin/uufi_principal //mqtt/localhost:18833 get "$SA")
+grep -qF "/uufi/p/${SA_SLUG}/#" <<<"$out"
+grep -qF "subscribePattern : allow : /uufi/r/#" <<<"$out"
+grep -qF "subscribePattern : allow : /uufi/c/#" <<<"$out"
+if grep -qF "publishClientSend : allow : /uufi/r/#" <<<"$out"; then
+    echo "FAIL: MQTT role must not allow publishing to /uufi/r/#" >&2
+    exit 1
+fi
+mqtt_list=$(bin/uufi_principal //mqtt/localhost:18833 list)
+grep -qx "$SA" <<<"$mqtt_list"
+bin/uufi_principal //mqtt/localhost:18833 update "$SA" --password "secret2"
+grep -q "setClientPassword ${SA_SLUG} secret2" "$STATE_DIR/mqtt_calls.log"
+bin/uufi_principal //mqtt/localhost:18833 delete "$SA"
+mqtt_list=$(bin/uufi_principal //mqtt/localhost:18833 list)
+if grep -qx "$SA" <<<"$mqtt_list"; then
+    echo "FAIL: deleted MQTT principal still listed" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 get "$SA" >/dev/null 2>&1; then
+    echo "FAIL: expected get on deleted MQTT principal to fail" >&2
+    exit 1
+fi
+if bin/uufi_principal //mqtt/localhost:18833 delete "$SA" >/dev/null 2>&1; then
+    echo "FAIL: expected delete on missing MQTT principal to fail" >&2
+    exit 1
+fi
+
+# 2b. MQTT CRUD + multi-kid JWKS rotation for snake_case principal
+bin/uufi_principal //mqtt/localhost:18833 create my_svc --password "pw1" --public-key "$KEY_DIR/k1.pub"
+[[ -f "$JWKS_DIR/my_svc.jwks.json" ]]
+[[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "1" ]]
+KID1=$(jq -r '.keys[0].kid' "$JWKS_DIR/my_svc.jwks.json")
+bin/uufi_principal //mqtt/localhost:18833 update my_svc --public-key "$KEY_DIR/k2.pub"
+[[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "2" ]]
+svc_out=$(bin/uufi_principal //mqtt/localhost:18833 get my_svc)
+grep -qF "$KID1" <<<"$svc_out"
+bin/uufi_principal //mqtt/localhost:18833 update my_svc --remove-kid "$KID1"
+[[ "$(jq '.keys | length' "$JWKS_DIR/my_svc.jwks.json")" == "1" ]]
+[[ "$(jq -r '.keys[0].kid' "$JWKS_DIR/my_svc.jwks.json")" != "$KID1" ]]
+if bin/uufi_principal //mqtt/localhost:18833 update my_svc --remove-kid "$KID1" >/dev/null 2>&1; then
+    echo "FAIL: expected removing absent kid to fail" >&2
+    exit 1
+fi
+# 2c. MQTT verify via shared live probe driver (happy path + leak/silent-drop failures)
+CERT_TMP="$TMP_DIR/certs"
+mkdir -p "$CERT_TMP"
+printf 'ca\n' > "$CERT_TMP/ca.crt"
+printf 'cert\n' > "$CERT_TMP/client.crt"
+printf 'key\n' > "$CERT_TMP/client.key"
+
+: > "$STATE_DIR/mqtt_bus.jsonl"
+mqtt_verify_out=$(STUB_EXPECTED_AUD="uufi://local" bin/uufi_principal //mqtt/localhost:18833 verify my_svc \
+    --password "pw1" --signing-key "$KEY_DIR/k2.key" \
+    --cafile "$CERT_TMP/ca.crt" --cert "$CERT_TMP/client.crt" --key "$CERT_TMP/client.key" --timeout 5)
+grep -qF "PASS: MQTT dynsec client and scoped ACLs verified for 'my_svc'." <<<"$mqtt_verify_out"
+grep -qF "PASS: Authenticated config/udmi query succeeded" <<<"$mqtt_verify_out"
+grep -qF "PASS: Authenticated config/pointset request accepted" <<<"$mqtt_verify_out"
+grep -qF "PASS: Missing, forged, wrong-audience, and mismatched-principal probes were silently dropped." <<<"$mqtt_verify_out"
+
+: > "$STATE_DIR/mqtt_bus.jsonl"
+if STUB_EXPECTED_AUD="uufi://local" STUB_LEAK_TOKEN=1 bin/uufi_principal //mqtt/localhost:18833 verify my_svc \
+    --password "pw1" --signing-key "$KEY_DIR/k2.key" \
+    --cafile "$CERT_TMP/ca.crt" --cert "$CERT_TMP/client.crt" --key "$CERT_TMP/client.key" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT verify to fail when reply leaks authToken" >&2
+    exit 1
+fi
+: > "$STATE_DIR/mqtt_bus.jsonl"
+if STUB_EXPECTED_AUD="uufi://local" STUB_REPLY_TO_INVALID="forged" bin/uufi_principal //mqtt/localhost:18833 verify my_svc \
+    --password "pw1" --signing-key "$KEY_DIR/k2.key" \
+    --cafile "$CERT_TMP/ca.crt" --cert "$CERT_TMP/client.crt" --key "$CERT_TMP/client.key" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT verify to fail when forged probe receives a reply" >&2
+    exit 1
+fi
+
+bin/uufi_principal //mqtt/localhost:18833 delete my_svc
+[[ ! -f "$JWKS_DIR/my_svc.jwks.json" ]]
+
+# 3. Pub/Sub CRUD (namespaced, service-account-only, always binds serviceAccount:<principal>)
+SA2="gummi@my-proj.iam.gserviceaccount.com"
+if bin/uufi_principal //pubsub/my-proj/dev create "$SA" --member "serviceAccount:${SA}" >/dev/null 2>&1; then
+    echo "FAIL: expected removed --member flag to be rejected" >&2
+    exit 1
+fi
+bin/uufi_principal //pubsub/my-proj/dev create "$SA"
+ps_out=$(bin/uufi_principal //pubsub/my-proj/dev get "$SA")
+[[ "$(jq -r '.subscription.topic' <<<"$ps_out")" == "projects/my-proj/topics/dev~udmi_uufi_out" ]]
+[[ "$(jq -r '.subscription.filter' <<<"$ps_out")" == "attributes.principal = \"$SA\" OR NOT attributes:principal" ]]
+grep -q "topics add-iam-policy-binding dev~udmi_uufi --member=serviceAccount:${SA} --role=roles/pubsub.publisher" "$STATE_DIR/gcloud_calls.log"
+grep -q "subscriptions add-iam-policy-binding dev~udmi_uufi+${SA_SLUG} --member=serviceAccount:${SA} --role=roles/pubsub.subscriber" "$STATE_DIR/gcloud_calls.log"
+
+# 3b. Pub/Sub verify via shared live probe driver (happy path + leak/silent-drop failures)
+echo "[]" > "$STATE_DIR/ps_queue.json"
+ps_verify_out=$(STUB_EXPECTED_AUD="uufi://my-proj/dev~udmi_uufi" bin/uufi_principal //pubsub/my-proj/dev verify "$SA" --timeout 5)
+grep -qF "PASS: Pub/Sub subscription topic, filter, and IAM isolation verified for '$SA'." <<<"$ps_verify_out"
+grep -qF "PASS: Authenticated config/udmi query succeeded" <<<"$ps_verify_out"
+grep -qF "PASS: Authenticated config/pointset request accepted" <<<"$ps_verify_out"
+grep -qF "PASS: Missing, forged, wrong-audience, and mismatched-principal probes were silently dropped." <<<"$ps_verify_out"
+[[ "$(jq 'length' "$STATE_DIR/ps_queue.json")" == "0" ]]
+
+echo "[]" > "$STATE_DIR/ps_queue.json"
+if STUB_EXPECTED_AUD="uufi://my-proj/dev~udmi_uufi" STUB_LEAK_TOKEN=1 bin/uufi_principal //pubsub/my-proj/dev verify "$SA" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected Pub/Sub verify to fail when reply leaks authToken" >&2
+    exit 1
+fi
+echo "[]" > "$STATE_DIR/ps_queue.json"
+if STUB_EXPECTED_AUD="uufi://my-proj/dev~udmi_uufi" STUB_REPLY_TO_INVALID="mismatch" bin/uufi_principal //pubsub/my-proj/dev verify "$SA" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected Pub/Sub verify to fail when mismatched-principal probe receives a reply" >&2
+    exit 1
+fi
+
+bin/uufi_principal //pubsub/my-proj/dev create "$SA2"
+ps_list=$(bin/uufi_principal //pubsub/my-proj/dev list)
+grep -qx "$SA" <<<"$ps_list"
+grep -qx "$SA2" <<<"$ps_list"
+
+: > "$STATE_DIR/gcloud_calls.log"
+bin/uufi_principal //pubsub/my-proj/dev update "$SA2"
+if grep -qE "subscriptions (list|get-iam-policy)" "$STATE_DIR/gcloud_calls.log"; then
+    echo "FAIL: ps_update should not scan other subscriptions or old IAM members" >&2
+    exit 1
+fi
+
+: > "$STATE_DIR/gcloud_calls.log"
+bin/uufi_principal //pubsub/my-proj/dev delete "$SA2"
+if grep -qE "subscriptions (list|get-iam-policy)" "$STATE_DIR/gcloud_calls.log"; then
+    echo "FAIL: ps_delete should not scan other subscriptions or old IAM members" >&2
+    exit 1
+fi
+grep -q "topics remove-iam-policy-binding dev~udmi_uufi --member=serviceAccount:${SA2} --role=roles/pubsub.publisher" "$STATE_DIR/gcloud_calls.log"
+
+bin/uufi_principal //pubsub/my-proj/dev delete "$SA"
+[[ -z "$(bin/uufi_principal //pubsub/my-proj/dev list)" ]]
+
+echo "PASS: test_uufi_principal"

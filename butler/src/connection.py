@@ -11,6 +11,20 @@ from cryptography.hazmat.primitives import serialization
 import jwt
 import paho.mqtt.client as mqtt
 
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_COMMON_PY = os.path.abspath(os.path.join(_SCRIPT_DIR, "../..", "common", "src", "main", "python"))
+if os.path.exists(_COMMON_PY) and _COMMON_PY not in sys.path:
+    sys.path.insert(0, _COMMON_PY)
+
+from udmi.common.uufi_auth import (  # pylint: disable=wrong-import-position
+    AUDIENCE_ENV,
+    CachedUufiJwtProvider,
+    DEFAULT_MQTT_AUDIENCE,
+    SIGNING_KEY_ENV,
+    parse_ttl_env,
+    principal_to_slug,
+)
+
 DEFAULT_REGION = "us-central1"
 DEFAULT_BRIDGE_PORT = 8883
 HASH_PASSWORD_LENGTH = 8
@@ -165,6 +179,7 @@ class ButlerConnection:
 
         self.key_file = find_key_file(site_model, device_id)
         self.key_obj, self.key_bytes = load_private_key(self.key_file)
+        self._uufi_jwt_providers = {}
 
         self._resolve_endpoint()
 
@@ -212,41 +227,59 @@ class ButlerConnection:
         else:
             raise ValueError(f"Unsupported iot_provider: {self.provider}")
 
-    def get_discovery_topics(self, device_id):
+    def get_discovery_topics(self, device_id, principal="butler"):
         """Returns list of topics to publish discovery config for target device."""
+        slug = principal_to_slug(principal)
         if self.provider == "jwt":
             return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
+                f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/config/discovery",
                 f"/devices/{device_id}/config",
             ]
-        uufi_topic = f"/uufi/r/{self.actual_registry}/d/{device_id}/c/config/discovery"
+        uufi_topic = f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/config/discovery"
         if self.prefix:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
 
-    def get_model_topics(self, device_id):
+    def get_model_topics(self, device_id, principal="butler"):
         """Returns list of topics to publish model update for target device."""
+        slug = principal_to_slug(principal)
         if self.provider == "jwt":
             return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system",
+                f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/model/system",
                 f"/devices/{device_id}/model",
             ]
-        uufi_topic = f"/uufi/r/{self.actual_registry}/d/{device_id}/c/model/system"
+        uufi_topic = f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/model/system"
         if self.prefix:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
 
-    def get_propose_topics(self, device_id, sub_folder="system"):
+    def get_propose_topics(self, device_id, sub_folder="system", principal="butler"):
         """Returns list of topics to publish propose update for target device."""
+        slug = principal_to_slug(principal)
         if self.provider == "jwt":
             return [
-                f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",
+                f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}",
                 f"/devices/{device_id}/propose",
             ]
-        uufi_topic = f"/uufi/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}"
+        uufi_topic = f"/uufi/p/{slug}/r/{self.actual_registry}/d/{device_id}/c/propose/{sub_folder}"
         if self.prefix:
             uufi_topic = f"/{self.prefix}{uufi_topic}"
         return [uufi_topic]
+
+    def _get_uufi_token(self, principal):
+        """Returns a cached, client-signed RS256 UUFI authToken for principal."""
+        provider = self._uufi_jwt_providers.get(principal)
+        if provider is None:
+            audience = os.environ.get(AUDIENCE_ENV) or DEFAULT_MQTT_AUDIENCE
+            signing_key = os.environ.get(SIGNING_KEY_ENV) or None
+            provider = CachedUufiJwtProvider(
+                principal,
+                audience,
+                signing_key=signing_key,
+                ttl_sec=parse_ttl_env(),
+            )
+            self._uufi_jwt_providers[principal] = provider
+        return provider.get_token()
 
     def publish_messages(self, topic_message_pairs):
         """Connects once and publishes multiple (topic, message_dict) pairs."""
@@ -301,8 +334,23 @@ class ButlerConnection:
         client.loop_start()
         try:
             for topic, msg in topic_message_pairs:
-                print(f"Publishing message to {topic}: {msg}", file=sys.stderr)
-                inf = client.publish(topic, json.dumps(msg), qos=1)
+                out_msg = msg
+                if (
+                    isinstance(msg, dict)
+                    and "/uufi/p/" in topic
+                    and not topic.startswith("/devices/")
+                    and msg.get("principal")
+                    and "authToken" not in msg
+                ):
+                    out_msg = dict(msg)
+                    out_msg["authToken"] = self._get_uufi_token(msg["principal"])
+                log_msg = (
+                    {**out_msg, "authToken": "<redacted>"}
+                    if isinstance(out_msg, dict) and "authToken" in out_msg
+                    else out_msg
+                )
+                print(f"Publishing message to {topic}: {log_msg}", file=sys.stderr)
+                inf = client.publish(topic, json.dumps(out_msg), qos=1, retain=False)
                 inf.wait_for_publish(timeout=10)
         finally:
             client.loop_stop()

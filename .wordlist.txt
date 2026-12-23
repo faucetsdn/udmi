@@ -85,6 +85,7 @@ MQTTS
 MacOS
 Mod10k
 Mosquitto
+NIST
 NOP
 NPDU
 Nonces
@@ -139,6 +140,7 @@ UDMI
 UDMI's
 UDMIF
 UDMIS
+UDMIS's
 UDP
 UI
 UNK
@@ -191,6 +193,7 @@ cryptographic
 cryptographically
 datapoint
 declaratively
+decrypt
 deduplication
 designator
 deterministically
@@ -222,6 +225,7 @@ faucetsdn
 fieldbus
 fieldbuses
 filesystem
+gRPC
 gcloud
 gcp
 gencode
@@ -247,6 +251,7 @@ invoker
 io
 iot
 ipv
+jitter
 json
 keygen
 keystore
@@ -402,6 +407,7 @@ uufi
 validator
 varchar
 verifiers
+whitespace
 writeable
 writeback
 yaml

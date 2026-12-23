@@ -306,7 +306,7 @@ tmux_init_or_add_window() {
     local window_name="$2"
     local cmd="$3"
 
-    local env_exports="export UDMI_ROOT='$UDMI_ROOT' UDMI_RUN_DIR='${UDMI_RUN_DIR:-}' UDMI_NAMESPACE='${UDMI_NAMESPACE:-}' MQTT_PORT='${MQTT_PORT:-8883}' ETCD_PORT='${ETCD_PORT:-2379}' INFLUX_PORT='${INFLUX_PORT:-8086}' POSTGRES_PORT='${POSTGRES_PORT:-5432}' TARGET_PROJECT='${TARGET_PROJECT:-}' UDMI_REGISTRY_SUFFIX='${UDMI_REGISTRY_SUFFIX:-}' UDMI_ALT_REGISTRY='${UDMI_ALT_REGISTRY:-}' UDMI_NO_BUILD='${UDMI_NO_BUILD:-}' UDMI_POD_READY='${UDMI_POD_READY:-}'"
+    local env_exports="export UDMI_ROOT='$UDMI_ROOT' UDMI_RUN_DIR='${UDMI_RUN_DIR:-}' UDMI_NAMESPACE='${UDMI_NAMESPACE:-}' MQTT_PORT='${MQTT_PORT:-8883}' ETCD_PORT='${ETCD_PORT:-2379}' INFLUX_PORT='${INFLUX_PORT:-8086}' POSTGRES_PORT='${POSTGRES_PORT:-5432}' TARGET_PROJECT='${TARGET_PROJECT:-}' UDMI_REGISTRY_SUFFIX='${UDMI_REGISTRY_SUFFIX:-}' UDMI_ALT_REGISTRY='${UDMI_ALT_REGISTRY:-}' UDMI_NO_BUILD='${UDMI_NO_BUILD:-}' UDMI_POD_READY='${UDMI_POD_READY:-}' UUFI_JWKS_DIR='${UUFI_JWKS_DIR:-}' UUFI_AUTH_AUDIENCE='${UUFI_AUTH_AUDIENCE:-}'"
     local full_cmd="$env_exports; $cmd; ec=\\\$?; echo '=== [$window_name] exited with code '\\\$ec' ==='; while true; do read -r _ 2>/dev/null || sleep 3600; done"
 
     if ! tmux_session_exists "$session_name"; then

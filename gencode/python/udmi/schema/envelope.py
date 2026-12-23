@@ -67,6 +67,7 @@ class Envelope(DataModel):
     transactionId: Optional[str] = None
     transactionParts: Optional[str] = None
     principal: Optional[str] = None
+    authToken: Optional[str] = None
     publishTime: Optional[str] = None
     updateFrom: Optional[str] = None
     rawFolder: Optional[str] = None

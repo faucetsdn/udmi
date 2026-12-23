@@ -20,6 +20,8 @@
 - [Sequences](sequences/) (device-to-cloud API)
 - [Subblocks](subblocks.md) (core-to-apps API)
 - [UUFI](uufi.md) (app-to-system API)
+  - [UUFI Authentication](uufi_auth.md)
+  - [UUFI Server](uufi_server.md)
 - [Blob Updates](blob_updates.md)
 - [Uploads and Downloads](uploads_downloads.md)
 - [Categories](categories.md)

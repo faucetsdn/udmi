@@ -276,11 +276,42 @@ class SimpleMqttPipeTest extends MessagePipeTestBase {
     assertEquals("/uufi/r/reg/c/events/discovery/model",
         SimpleMqttPipe.makeUufiTopic("default", registryEnv));
 
-    // Session topic with no registry/device
+    // Session topic with no registry/device (broadcast vs principal-private)
     Envelope sessionEnv = new Envelope();
     sessionEnv.subType = SubType.CONFIG;
     sessionEnv.subFolder = SubFolder.UDMI;
     assertEquals("/uufi/c/config/udmi", SimpleMqttPipe.makeUufiTopic("default", sessionEnv));
+
+    sessionEnv.principal = "app@project.iam.gserviceaccount.com";
+    String privateSessionTopic = SimpleMqttPipe.makeUufiTopic("default", sessionEnv);
+    assertEquals("/uufi/p/app~project.iam.gserviceaccount.com/c/config/udmi", privateSessionTopic);
+    Map<String, String> parsedPrivate = parseEnvelopeTopic(privateSessionTopic);
+    assertEquals("app@project.iam.gserviceaccount.com", parsedPrivate.get("principal"));
+    assertEquals("config", parsedPrivate.get(SUBTYPE_PROPERTY_KEY));
+    assertEquals("udmi", parsedPrivate.get(SUBFOLDER_PROPERTY_KEY));
+
+    Envelope privateDev = new Envelope();
+    privateDev.principal = "building_orchestrator";
+    privateDev.deviceRegistryId = "reg";
+    privateDev.deviceId = "dev";
+    privateDev.subType = SubType.CONFIG;
+    privateDev.subFolder = SubFolder.POINTSET;
+    privateDev.subSetKey = "zone_temp";
+    String privateDevTopic = SimpleMqttPipe.makeUufiTopic("ns", privateDev);
+    assertEquals("/ns/uufi/p/building_orchestrator/r/reg/d/dev/c/config/pointset/zone_temp",
+        privateDevTopic);
+    Map<String, String> parsedPrivateDev = parseEnvelopeTopic(privateDevTopic);
+    assertEquals("building_orchestrator", parsedPrivateDev.get("principal"));
+    assertEquals("reg", parsedPrivateDev.get(REGISTRY_ID_PROPERTY_KEY));
+    assertEquals("dev", parsedPrivateDev.get(DEVICE_ID_KEY));
+    assertEquals("zone_temp", parsedPrivateDev.get(SUBSET_KEY));
+
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/p//c/config/udmi"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/p/Bad-Slug/c/config/udmi"));
+    assertThrows(Exception.class,
+        () -> parseEnvelopeTopic("/uufi/p/app@example.com/c/config/udmi"));
 
     // Fail fast when deviceId is set without deviceRegistryId or segments have wildcards/slashes
     Envelope orphanDevice = new Envelope();

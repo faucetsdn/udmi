@@ -36,9 +36,17 @@ bin/registrar $site_path $project_spec GAT-123
 entries=$(wc -l < $site_path/out/registration_summary.csv)
 [[ $entries == 2 ]] || fail Unexpected registered entries, found $entries
 
-echo Launching bg pubber for testing using bin/start_dut
+echo Provisioning temporary RSA-2048 UUFI signing key for butler
+butler_key_dir=$(mktemp -d)
+butler_jwks_dir=$(uufi_jwks_dir)
+butler_jwks_file="$butler_jwks_dir/butler.jwks.json"
 serial_no="automapper-$RANDOM"
-trap "bin/start_dut stop $serial_no 2>/dev/null || true" EXIT
+trap 'bin/start_dut stop "$serial_no" 2>/dev/null || true; rm -rf "$butler_key_dir" "$butler_jwks_file"' EXIT
+uufi_auth keygen "$butler_key_dir" butler --jwks-dir "$butler_jwks_dir" >/dev/null
+export UUFI_SIGNING_KEY="$butler_key_dir/butler.key"
+export UUFI_AUTH_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
+
+echo Launching bg pubber for testing using bin/start_dut
 bin/start_dut $site_path $project_spec GAT-123 $serial_no
 
 echo Enable the gateway to auto-provision
@@ -140,6 +148,7 @@ echo Second discovered generation is $second_generation
 
 echo Stopping DUT $serial_no...
 bin/start_dut stop $serial_no
+rm -rf "$butler_key_dir" "$butler_jwks_file"
 trap - EXIT
 
 echo

@@ -8,6 +8,19 @@ import subprocess
 import sys
 from urllib.parse import urlparse
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_COMMON_PY = os.path.join(_REPO_ROOT, "common", "src", "main", "python")
+if os.path.exists(_COMMON_PY) and _COMMON_PY not in sys.path:
+  sys.path.insert(0, _COMMON_PY)
+
+from udmi.common.uufi_auth import (  # pylint: disable=wrong-import-position,import-error
+    AUDIENCE_ENV,
+    DEFAULT_MQTT_AUDIENCE,
+    SIGNING_KEY_ENV,
+    parse_ttl_env,
+    sign_jwt_local,
+)
+
 # Usage: bin/site_trigger <action> <site_path> <device_id> <blob_id> <version>
 #                         [conn_spec]
 
@@ -129,30 +142,22 @@ payload = {
     }
 }
 
-# Publish the registry and device-scoped model/system message over the UUFI bus
-topic = f"/uufi/r/{registry_id}/d/{device_id}/c/model/system"
-if url.path and url.path != "/":
-  prefix = url.path.strip("/")
-  topic = f"/{prefix}/uufi/r/{registry_id}/d/{device_id}/c/model/system"
+# Build shared MQTT auth/TLS arguments for publish
+principal = "site_trigger"
+prefix = url.path.strip("/") if (url.path and url.path != "/") else ""
+uufi_root = f"/{prefix}/uufi" if prefix else "/uufi"
+topic = (
+    f"{uufi_root}/p/{principal}/r/{registry_id}/d/{device_id}/c/model/system"
+)
 
-# Use mosquitto_pub to publish the message
-cmd = [
-    "mosquitto_pub",
-    "-h", host,
-    "-p", str(port),
-    "-t", topic,
-    "-m", json.dumps(payload)
-]
-
-if registry_id:
-  cmd.extend(["-i", f"/uufi/{registry_id}/client"])
+common_args = ["-h", host, "-p", str(port)]
 
 # Add credentials if username/password are in conn_spec,
 # otherwise derive from key if available.
 if url.username:
-  cmd.extend(["-u", url.username])
+  common_args.extend(["-u", url.username])
   if url.password:
-    cmd.extend(["-P", url.password])
+    common_args.extend(["-P", url.password])
 else:
   # Check if reflector/rsa_private.pkcs8 exists
   key_path = os.path.join(site_path, "reflector", "rsa_private.pkcs8")
@@ -167,8 +172,7 @@ else:
       registry_id_with_suffix = registry_id + suffix
       derived_username = f"/r/UDMI-REFLECT/d/{registry_id_with_suffix}"
       print(f"Using derived credentials for user: {derived_username}")
-      cmd.extend(["-u", derived_username])
-      cmd.extend(["-P", derived_password])
+      common_args.extend(["-u", derived_username, "-P", derived_password])
     except OSError as e:
       print(
           f"Warning: Failed to derive credentials from key: {e}",
@@ -178,13 +182,33 @@ else:
 # Attach mTLS certificates and keys directly from site model if available.
 ca_cert = os.path.join(site_path, "reflector", "ca.crt")
 if os.path.exists(ca_cert):
-  cmd.extend(["--cafile", ca_cert])
+  common_args.extend(["--cafile", ca_cert])
 client_cert = os.path.join(site_path, "reflector", "rsa_private.crt")
 if os.path.exists(client_cert):
-  cmd.extend(["--cert", client_cert])
+  common_args.extend(["--cert", client_cert])
 client_key = os.path.join(site_path, "reflector", "rsa_private.pem")
 if os.path.exists(client_key):
-  cmd.extend(["--key", client_key])
+  common_args.extend(["--key", client_key])
+
+# Sign a short-lived RS256 UUFI authToken using UUFI_SIGNING_KEY.
+signing_key = os.environ.get(SIGNING_KEY_ENV, "").strip()
+if not signing_key:
+  sys.exit(
+      f"Error: {SIGNING_KEY_ENV} environment variable is required to sign "
+      f"UUFI authToken for principal '{principal}'."
+  )
+audience = os.environ.get(AUDIENCE_ENV, "").strip() or DEFAULT_MQTT_AUDIENCE
+try:
+  payload["authToken"] = sign_jwt_local(
+      principal, audience, signing_key, ttl_sec=parse_ttl_env()
+  )
+except (OSError, ValueError) as e:
+  sys.exit(f"Error: Failed to sign UUFI authToken: {e}")
+
+# Use mosquitto_pub to publish the message
+cmd = ["mosquitto_pub", *common_args, "-t", topic, "-m", json.dumps(payload)]
+if registry_id:
+  cmd.extend(["-i", f"/uufi/{registry_id}/client"])
 
 print(f"Publishing model/system update to {topic}...")
 try:

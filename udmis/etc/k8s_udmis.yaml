@@ -52,6 +52,30 @@ spec:
               name: config
               key: BITBOX_DISCOVERY
               optional: true
+        - name: UDMI_UUFI
+          valueFrom:
+            configMapKeyRef:
+              name: config
+              key: UDMI_UUFI
+              optional: true
+        - name: UUFI_AUTH_AUDIENCE
+          valueFrom:
+            configMapKeyRef:
+              name: config
+              key: UUFI_AUTH_AUDIENCE
+              optional: true
+        - name: UUFI_ALLOWED_PRINCIPALS
+          valueFrom:
+            configMapKeyRef:
+              name: config
+              key: UUFI_ALLOWED_PRINCIPALS
+              optional: true
+        - name: UUFI_AUTH_MAX_TTL_SEC
+          valueFrom:
+            configMapKeyRef:
+              name: config
+              key: UUFI_AUTH_MAX_TTL_SEC
+              optional: true
       volumes:
       - name: secret-volume
         projected:

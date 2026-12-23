@@ -180,6 +180,10 @@ fi
 
 echo Using UDMIS_CONFIG $UDMIS_CONFIG
 
+export UUFI_AUTH_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
+export UUFI_JWKS_DIR="$(realpath -m "$(uufi_jwks_dir)")"
+[[ -d "$UUFI_JWKS_DIR" ]] || mkdir -p "$UUFI_JWKS_DIR"
+
 nohup $UDMIS_DIR/bin/run $UDMIS_CONFIG >> "$UDMIS_LOG" 2>&1 &
 
 PID=$!

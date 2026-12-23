@@ -16,7 +16,21 @@ PORT=${2:-8883}
 USER=${3:-rocket}
 PASS=${4:-monkey}
 SITE_MODEL=${5:-sites/udmi_site_model}
-CLIENT_ID=${CLIENT_ID:-uufi-test-client}
+CLIENT_ID=${CLIENT_ID:-uufi_test_client}
+PRINCIPAL_SLUG="${CLIENT_ID//@/\~}"
+UUFI_PRIV_ROOT="/uufi/p/${PRINCIPAL_SLUG}"
+AUTH_TOKEN=""
+UUFI_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
+[[ -n "${UUFI_SIGNING_KEY:-}" && -f "${UUFI_SIGNING_KEY:-}" ]] \
+    || fail "UUFI_SIGNING_KEY must point to an existing RSA private key PEM for '$CLIENT_ID'."
+
+uufi_mint_token() {
+    uufi_auth sign \
+        --principal "$CLIENT_ID" \
+        --audience "$UUFI_AUDIENCE" \
+        --signing-key "$UUFI_SIGNING_KEY" \
+        --ttl 300
+}
 TXN_ID="TXN-$(date +%s)-$$"
 DUT_ID=${DUT_ID:-AHU-1}
 REGISTRY_ID=${REGISTRY_ID:-ZZ-TRI-FECTA}
@@ -78,7 +92,8 @@ uufi_handshake() {
     reply_file=$(mktemp)
     TEMP_FILES+=("$reply_file")
     create_fifo hs_fifo
-    mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_hs_sub" -t "/uufi/c/config/udmi" -F "%p" > "$hs_fifo" &
+    local hs_topic="${UUFI_PRIV_ROOT}/c/config/udmi"
+    mosquitto_sub $MQTT_ARGS -i "${CLIENT_ID}_hs_sub" -t "$hs_topic" -F "%p" > "$hs_fifo" &
     hs_mosq_pid=$!
     BG_PIDS+=("$hs_mosq_pid")
     (
@@ -98,7 +113,14 @@ uufi_handshake() {
                     exit 1
                 fi
                 if [[ "$reply_plane" != "data" || -z "$session_ver" || -z "$f_min" || -z "$f_max" ]]; then
-                    echo "ERROR: Unexpected UUFI session reply: $(cat "$reply_file")" >&2
+                    echo "ERROR: Unexpected UUFI session reply (plane=$reply_plane ver=$session_ver)" >&2
+                    exit 1
+                fi
+                local r_has_tok r_has_auth
+                r_has_tok=$(jq -r 'has("authToken")' < "$reply_file" 2>/dev/null || true)
+                r_has_auth=$(jq -r '.content | has("auth")' < "$reply_file" 2>/dev/null || true)
+                if [[ "$r_has_tok" != "false" || "$r_has_auth" != "false" ]]; then
+                    echo "ERROR: Session reply leaked authToken or contained unexpected content.auth" >&2
                     exit 1
                 fi
                 kill -USR1 $$ 2>/dev/null || true
@@ -113,12 +135,14 @@ uufi_handshake() {
     trap "GOT_HANDSHAKE=1" USR1
     sleep 2
 
-    echo "Sending UUFI session query on /uufi/c/config/udmi... (txn: $TXN_ID)"
-    local now_ts
+    AUTH_TOKEN=$(uufi_mint_token)
+    echo "Sending authenticated UUFI session query on $hs_topic... (txn: $TXN_ID)"
+    local now_ts session_query_auth
     now_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     session_query="{\"plane\":\"control\",\"subType\":\"config\",\"subFolder\":\"udmi\",\"transactionId\":\"$TXN_ID\",\"publishTime\":\"$now_ts\",\"source\":\"$CLIENT_ID\",\"principal\":\"$CLIENT_ID\",\"content\":{\"version\":\"1.5.7\",\"timestamp\":\"$now_ts\",\"control\":{\"action\":\"query\"}}}"
-    echo "Session query payload: $session_query"
-    mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_hs_pub" -t "/uufi/c/config/udmi" -m "$session_query"
+    echo "Session query payload (authToken omitted from log): $session_query"
+    session_query_auth=$(jq -c --arg tok "$AUTH_TOKEN" '. + {authToken: $tok}' <<<"$session_query")
+    mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_hs_pub" -t "$hs_topic" -m "$session_query_auth"
 
     timeout=30
     while [ "$GOT_HANDSHAKE" -eq 0 ] && [ "$timeout" -gt 0 ]; do
@@ -132,7 +156,7 @@ uufi_handshake() {
         echo "Timed out waiting for session query reply (txn: $TXN_ID)" >&2
         exit 1
     fi
-    echo "Session Query SUCCESS"
+    echo "Session Query SUCCESS (authenticated, no authToken or content.auth in reply)"
 }
 
 uufi_config_rpc() {
@@ -163,6 +187,9 @@ uufi_config_rpc() {
 
     GOT_RPC=0
     trap "GOT_RPC=1" USR1
+    if [[ -n "$AUTH_TOKEN" ]] && [[ "$(jq -r 'has("authToken")' <<<"$message")" == "false" ]]; then
+        message=$(jq -c --arg tok "$AUTH_TOKEN" '. + {authToken: $tok}' <<<"$message")
+    fi
     sleep 2
     mosquitto_pub $MQTT_ARGS -i "${CLIENT_ID}_${txn}_pub" -t "$topic" -m "$message"
 
@@ -179,6 +206,10 @@ uufi_config_rpc() {
     r_principal=$(jq -r '.principal // empty' < "$out_file" 2>/dev/null || true)
     if [[ "$r_principal" != "$CLIENT_ID" ]]; then
         echo "ERROR: Expected principal $CLIENT_ID in reply for $txn but got '$r_principal': $(cat "$out_file")" >&2
+        exit 1
+    fi
+    if [[ "$(jq -r 'has("authToken")' < "$out_file")" != "false" ]]; then
+        echo "ERROR: Outbound UUFI reply for $txn leaked envelope.authToken" >&2
         exit 1
     fi
 }

@@ -20,6 +20,16 @@ bash $ROOT_DIR/../../bin/build_container test-discovery_node
 
 docker network create --subnet=192.168.11.0/24 --ip-range=192.168.11.0/24 --gateway=192.168.11.254 discoverynode-network || true
 
-source $ROOT_DIR/../../../../venv/bin/activate
+UDMI_ROOT=$(realpath "$ROOT_DIR/../../../..")
+source "$UDMI_ROOT/venv/bin/activate"
+source "$UDMI_ROOT/etc/shell_common.sh"
 
-python3 -m pytest --log-cli-level=INFO $PYTEST_TARGET $ROOT_DIR/test_local.py
+BUTLER_KEY_DIR=$(mktemp -d)
+BUTLER_JWKS_DIR=$(uufi_jwks_dir)
+BUTLER_JWKS_FILE="$BUTLER_JWKS_DIR/butler.jwks.json"
+trap 'rm -rf "$BUTLER_KEY_DIR" "$BUTLER_JWKS_FILE"' EXIT
+uufi_auth keygen "$BUTLER_KEY_DIR" butler --jwks-dir "$BUTLER_JWKS_DIR" >/dev/null
+export UUFI_SIGNING_KEY="$BUTLER_KEY_DIR/butler.key"
+export UUFI_AUTH_AUDIENCE="${UUFI_AUTH_AUDIENCE:-uufi://local}"
+
+python3 -m pytest --log-cli-level=INFO ${PYTEST_TARGET:-} $ROOT_DIR/test_local.py

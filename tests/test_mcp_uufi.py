@@ -69,17 +69,35 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(p_mqtts.port, 8883)
 
         p_ps = UUFIProvider(
-            project_spec="pubsub://app_ctrl@my-gcp-project/custom_uufi", auto_connect=False
+            project_spec="pubsub://app-ctrl%40my-gcp-project.iam.gserviceaccount.com@my-gcp-project/custom_uufi",
+            auto_connect=False,
         )
         self.assertEqual(p_ps.transport, "pubsub")
         self.assertEqual(p_ps.project_id, "my-gcp-project")
         self.assertEqual(p_ps.pubsub_topic, "custom_uufi")
-        self.assertEqual(p_ps.pubsub_subscription, "custom_uufi+app_ctrl")
-        self.assertEqual(p_ps.principal, "app_ctrl@")
+        self.assertEqual(
+            p_ps.pubsub_subscription,
+            "custom_uufi+app-ctrl~my-gcp-project.iam.gserviceaccount.com",
+        )
+        self.assertEqual(p_ps.principal, "app-ctrl@my-gcp-project.iam.gserviceaccount.com")
+        self.assertEqual(p_ps.audience, "uufi://my-gcp-project/custom_uufi")
+
+        p_ps_sa = UUFIProvider(
+            project_spec="pubsub://app%40proj.iam.gserviceaccount.com@my-gcp-project/udmi_uufi",
+            auto_connect=False,
+        )
+        self.assertEqual(p_ps_sa.principal, "app@proj.iam.gserviceaccount.com")
+        self.assertEqual(p_ps_sa.principal_slug, "app~proj.iam.gserviceaccount.com")
+        self.assertEqual(
+            p_ps_sa.pubsub_subscription, "udmi_uufi+app~proj.iam.gserviceaccount.com"
+        )
 
         for bad_spec in (
             "//mqtt/localhost:18833",
             "//pubsub/my-gcp-project/dev_+operator",
+            "pubsub://app_ctrl@my-gcp-project/custom_uufi",
+            "pubsub://user%40example.com@my-gcp-project/udmi_uufi",
+            "pubsub://my-gcp-project/udmi_uufi",
             "pubsub://user@my-gcp-project:8085/udmi_uufi",
             "pubsub://my-gcp-project/topic/extra",
             "http://localhost:1883",
@@ -130,18 +148,23 @@ class TestUUFIProvider(unittest.TestCase):
 
     def test_topic_formatting_and_subfolder_allowlist(self):
         """Verifies canonical topic formatting and rejection of nonexistent 'status' subFolder."""
-        self.assertEqual(self.provider.get_topic("config", "udmi"), "/uufi/c/config/udmi")
+        self.assertEqual(
+            self.provider.get_topic("config", "udmi"), "/uufi/p/test_client/c/config/udmi"
+        )
+        self.assertEqual(
+            self.provider.get_topic("config", "udmi", private=False), "/uufi/c/config/udmi"
+        )
         self.assertEqual(
             self.provider.get_topic(
                 "config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="zone_temp"
             ),
-            "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
+            "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
         )
         self.assertEqual(
             self.provider.get_topic(
                 "state", "blobset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="_iot_endpoint_config"
             ),
-            "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/state/blobset/_iot_endpoint_config",
+            "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/state/blobset/_iot_endpoint_config",
         )
         with self.assertRaises(ValueError):
             self.provider.get_topic("events", "status", registry_id="ZZ-TRI-FECTA", device_id="AHU-1")
@@ -153,13 +176,16 @@ class TestUUFIProvider(unittest.TestCase):
             )
 
         p_multi = UUFIProvider(
-            project_spec="mqtt://localhost:18833/org/env/team/", auto_connect=False
+            project_spec="mqtt://localhost:18833/org/env/team/",
+            client_id="multi_client",
+            auto_connect=False,
         )
         t_multi = p_multi.get_topic(
             "config", "pointset", registry_id="ZZ-TRI-FECTA", device_id="AHU-1", sub_set_key="zone_temp"
         )
         self.assertEqual(
-            t_multi, "/org/env/team/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp"
+            t_multi,
+            "/org/env/team/uufi/p/multi_client/r/ZZ-TRI-FECTA/d/AHU-1/c/config/pointset/zone_temp",
         )
         self.assertEqual(
             UUFIProvider._parse_uufi_topic_segments(t_multi),
@@ -306,7 +332,7 @@ class TestUUFIProvider(unittest.TestCase):
         def _reply():
             time.sleep(0.05)
             sent = self.provider.get_published_messages()[-1]
-            self.assertEqual(sent["topic"], "/uufi/c/config/udmi")
+            self.assertEqual(sent["topic"], "/uufi/p/test_client/c/config/udmi")
             req = sent["envelope"]
             self.assertEqual(req["plane"], "control")
             self.assertEqual(req["subType"], "config")
@@ -349,9 +375,187 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(res["functions_max"], 12)
         self.assertEqual(self.provider.health()["version"], "1.5.7")
         self.assertNotIn("uufi_version", self.provider.health())
-        self.assertEqual(res["reply_topic"], "/uufi/c/config/udmi")
+        self.assertEqual(res["reply_topic"], "/uufi/p/test_client/c/config/udmi")
+        self.assertNotIn("auth_expires_at", res)
+        self.assertNotIn("token", res)
+        self.assertNotIn("authToken", res)
         self.assertIn("transaction_id", res)
         self.assertEqual(self.provider.poll_events()["events"], [])
+
+    def test_uufi_auth_rs256_jwk_cache_and_gcp_iam(self):
+        """Verifies RS256 local signing, JWK validation, 50%+jitter caching, and IAM signJwt."""
+        import base64
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        from udmi.common.uufi_auth import (
+            CachedUufiJwtProvider,
+            MAX_TOKEN_LENGTH,
+            generate_rsa_keypair,
+            public_key_pem_to_jwk,
+            remove_jwks_kid,
+            sign_jwt_gcp_iam,
+            sign_jwt_local,
+            slug_to_principal,
+            validate_principal,
+            write_jwks_key,
+        )
+
+        self.assertEqual(
+            slug_to_principal("app~proj.iam.gserviceaccount.com"),
+            "app@proj.iam.gserviceaccount.com",
+        )
+        for bad_slug in ("", "app@proj.iam.gserviceaccount.com", "Bad-Slug"):
+            with self.assertRaises(ValueError):
+                slug_to_principal(bad_slug)
+
+        with tempfile.TemporaryDirectory() as td:
+            jwk1 = generate_rsa_keypair(td, "svc")
+            priv_path = os.path.join(td, "svc.key")
+            self.assertEqual(os.stat(priv_path).st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                generate_rsa_keypair(td, "svc")
+            self.assertEqual(generate_rsa_keypair(td, "svc", reuse_existing=True)["kid"], jwk1["kid"])
+            jwk2 = generate_rsa_keypair(td, "svc2")
+            jwks_path = os.path.join(td, "jwks", "svc.jwks.json")
+            write_jwks_key(jwks_path, jwk1)
+            write_jwks_key(jwks_path, jwk2)
+            write_jwks_key(jwks_path, jwk1)
+            self.assertEqual(os.stat(jwks_path).st_mode & 0o777, 0o644)
+            with open(jwks_path, "r", encoding="utf-8") as fh:
+                self.assertEqual([k["kid"] for k in json.load(fh)["keys"]], [jwk2["kid"], jwk1["kid"]])
+            remove_jwks_kid(jwks_path, jwk2["kid"])
+            with self.assertRaises(ValueError):
+                remove_jwks_kid(jwks_path, jwk2["kid"])
+            write_jwks_key(jwks_path, jwk2, replace=True)
+            with open(jwks_path, "r", encoding="utf-8") as fh:
+                self.assertEqual([k["kid"] for k in json.load(fh)["keys"]], [jwk2["kid"]])
+
+        with self.assertRaises(ValueError):
+            validate_principal("test_client\n")
+        with self.assertRaises(ValueError):
+            validate_principal("test_client", pubsub_only=True)
+        with self.assertRaises(ValueError):
+            validate_principal("user@example.com")
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        priv_pem = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        pub_pem = key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        jwk = public_key_pem_to_jwk(pub_pem)
+        self.assertEqual(jwk["kty"], "RSA")
+        self.assertEqual(jwk["alg"], "RS256")
+        self.assertEqual(len(jwk["kid"]), 40)
+        self.assertNotIn("d", jwk)
+
+        with self.assertRaises(ValueError):
+            public_key_pem_to_jwk(priv_pem)
+        small_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+        small_pub = small_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        with self.assertRaises(ValueError):
+            public_key_pem_to_jwk(small_pub)
+
+        tok = sign_jwt_local("test_client", "uufi://local", key, ttl_sec=300, now=1700000000)
+        self.assertLessEqual(len(tok), MAX_TOKEN_LENGTH)
+        h_b64, p_b64, s_b64 = tok.split(".")
+        pad = lambda s: s + "=" * (-len(s) % 4)
+        header = json.loads(base64.urlsafe_b64decode(pad(h_b64)))
+        claims = json.loads(base64.urlsafe_b64decode(pad(p_b64)))
+        self.assertEqual(header, {"alg": "RS256", "typ": "JWT", "kid": jwk["kid"]})
+        self.assertEqual(
+            claims,
+            {"iss": "test_client", "aud": "uufi://local", "iat": 1700000000, "exp": 1700000300},
+        )
+        key.public_key().verify(
+            base64.urlsafe_b64decode(pad(s_b64)),
+            f"{h_b64}.{p_b64}".encode("ascii"),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+
+        # CachedUufiJwtProvider refreshes at 50% + jitter (here 0.02 -> 156s of 300s)
+        now_box = [1000.0]
+        calls = []
+
+        def _fake_signer(p, a, ttl, iat):
+            calls.append((p, a, ttl, iat))
+            return f"hdr.pay.{len(calls)}"
+
+        cache = CachedUufiJwtProvider(
+            "test_client",
+            "uufi://local",
+            ttl_sec=300,
+            signer=_fake_signer,
+            clock=lambda: now_box[0],
+            jitter_fn=lambda: 0.02,
+        )
+        self.assertEqual(cache.get_token(), "hdr.pay.1")
+        now_box[0] = 1155.0
+        self.assertFalse(cache.needs_refresh())
+        self.assertEqual(cache.get_token(), "hdr.pay.1")
+        now_box[0] = 1156.0
+        self.assertTrue(cache.needs_refresh())
+        self.assertEqual(cache.get_token(), "hdr.pay.2")
+        self.assertEqual(len(calls), 2)
+
+        with self.assertRaises(ValueError):
+            CachedUufiJwtProvider("test_client", "uufi://local")
+        with self.assertRaises(ValueError):
+            CachedUufiJwtProvider(
+                "app@proj.iam.gserviceaccount.com", "uufi://local", signing_key=key
+            )
+
+        # Mocked GCP IAM signJwt REST call (must call :signJwt, not :signBlob)
+        mock_session = MagicMock()
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.json.return_value = {"keyId": "k1", "signedJwt": "a.b.c"}
+        mock_session.post.return_value = mock_resp
+        sa = "app@proj.iam.gserviceaccount.com"
+        signed = sign_jwt_gcp_iam(
+            sa, "uufi://proj/udmi_uufi", ttl_sec=300, now=1700000000, session=mock_session
+        )
+        self.assertEqual(signed, "a.b.c")
+        called_url = mock_session.post.call_args.args[0]
+        self.assertTrue(called_url.endswith(f"/serviceAccounts/{sa}:signJwt"))
+        sent_payload = json.loads(mock_session.post.call_args.kwargs["json"]["payload"])
+        self.assertEqual(sent_payload["iss"], sa)
+        self.assertEqual(sent_payload["aud"], "uufi://proj/udmi_uufi")
+
+        # UUFIProvider attaches authToken to BOTH config/udmi and resource requests
+        with tempfile.NamedTemporaryFile(suffix=".pem") as kf:
+            kf.write(priv_pem)
+            kf.flush()
+            authed = UUFIProvider(
+                project_spec="mqtt://localhost:18833",
+                client_id="test_client",
+                auto_connect=False,
+                offline_capture=True,
+                signing_key=kf.name,
+            )
+            hs_env = authed.create_envelope(
+                sub_type="config",
+                sub_folder="udmi",
+                inner_payload={"control": {"action": "query"}},
+                plane="control",
+            )
+            l2_env = authed.create_envelope(
+                sub_type="config",
+                sub_folder="pointset",
+                registry_id="ZZ-TRI-FECTA",
+                device_id="AHU-1",
+                inner_payload={"control": {"action": "query"}},
+                plane="control",
+            )
+            self.assertIn("authToken", hs_env)
+            self.assertEqual(hs_env["authToken"], l2_env["authToken"])
 
     def test_handshake_rejects_flat_session_payload_without_setup(self):
         """Verifies handshake fails fast if functions_min/max are not nested under setup."""
@@ -545,7 +749,9 @@ class TestUUFIProvider(unittest.TestCase):
             time.sleep(0.05)
             sent = self.provider.get_published_messages()[-1]
             req = sent["envelope"]
-            self.assertEqual(sent["topic"], "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/config/localnet")
+            self.assertEqual(
+                sent["topic"], "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/config/localnet"
+            )
             self.assertEqual(req["plane"], "control")
             self.assertNotIn("subSetKey", req)
             self.provider.inject_inbound_message(
@@ -585,7 +791,8 @@ class TestUUFIProvider(unittest.TestCase):
             sent = self.provider.get_published_messages()[-1]
             req = sent["envelope"]
             self.assertEqual(
-                sent["topic"], "/uufi/r/ZZ-TRI-FECTA/d/AHU-1/c/state/pointset/zone_temp"
+                sent["topic"],
+                "/uufi/p/test_client/r/ZZ-TRI-FECTA/d/AHU-1/c/state/pointset/zone_temp",
             )
             self.provider.inject_inbound_message(
                 sent["topic"],
@@ -615,7 +822,7 @@ class TestUUFIProvider(unittest.TestCase):
     def test_pubsub_missing_config_query_preserves_update_from(self):
         """Verifies PubSub attributes omit 'content' and missing config query returns update_from."""
         ps = UUFIProvider(
-            project_spec="pubsub://app@my-proj/udmi_uufi",
+            project_spec="pubsub://app%40my-proj.iam.gserviceaccount.com@my-proj/udmi_uufi",
             auto_connect=False,
             offline_capture=True,
         )
@@ -638,7 +845,7 @@ class TestUUFIProvider(unittest.TestCase):
                     "transactionId": attrs["transactionId"],
                     "updateFrom": "0",
                     "source": "udmis",
-                    "principal": "app@",
+                    "principal": "app@my-proj.iam.gserviceaccount.com",
                     "publishTime": "2026-12-05T00:00:05Z",
                 },
                 {
@@ -657,8 +864,17 @@ class TestUUFIProvider(unittest.TestCase):
         self.assertEqual(res, {"found": False, "data": None, "update_from": "0"})
 
     def test_disconnected_publish_fails_fast(self):
-        """Verifies live disconnected providers raise ConnectionError immediately."""
-        live = UUFIProvider(project_spec="mqtt://localhost:18833", auto_connect=False)
+        """Verifies live disconnected providers fail fast on missing key or disconnected broker."""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("UUFI_SIGNING_KEY", None)
+            no_key = UUFIProvider(project_spec="mqtt://localhost:18833", auto_connect=False)
+            with self.assertRaises(ValueError):
+                no_key.publish_config("ZZ-TRI-FECTA", "AHU-1", "pointset", {"points": {}})
+        live = UUFIProvider(
+            project_spec="mqtt://localhost:18833",
+            auto_connect=False,
+            token_signer=lambda _p, _a, _ttl, _iat: "a.b.c",
+        )
         with self.assertRaises(ConnectionError):
             live.publish_config("ZZ-TRI-FECTA", "AHU-1", "pointset", {"points": {}})
         with self.assertRaises(ConnectionError):
@@ -868,7 +1084,7 @@ class TestUUFIProvider(unittest.TestCase):
     def test_pubsub_inbound_rejects_payload_attribute(self):
         """Verifies PubSub inbound rejects messages carrying legacy 'payload' attribute."""
         ps = UUFIProvider(
-            project_spec="pubsub://app@my-proj/udmi_uufi",
+            project_spec="pubsub://app%40my-proj.iam.gserviceaccount.com@my-proj/udmi_uufi",
             auto_connect=False,
             offline_capture=True,
         )

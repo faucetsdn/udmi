@@ -70,6 +70,7 @@ if [[ -n ${UDMI_RUN_DIR:-} ]]; then
     export UDMI_POD_READY="${UDMI_POD_READY:-$UDMI_RUN_DIR/var/pod_ready.txt}"
     export UDMIS_CONFIG="${UDMIS_CONFIG:-$UDMI_RUN_DIR/var/local_pod.json}"
     export UDMIS_LOG="${UDMIS_LOG:-$UDMI_RUN_DIR/out/udmis.log}"
+    export UUFI_JWKS_DIR="${UUFI_JWKS_DIR:-$UDMI_RUN_DIR/var/uufi_jwks}"
     export BUTLER_PID_FILE="${BUTLER_PID_FILE:-$UDMI_RUN_DIR/var/butler.pid}"
     export BUTLER_LOG="${BUTLER_LOG:-$UDMI_RUN_DIR/out/butler.log}"
 fi
@@ -302,4 +303,18 @@ function ensure_pubsub_subscription_exists {
     else
         echo "Subscription '$subscription_name' already exists."
     fi
+}
+
+UUFI_SNAKE_RE='^[a-z][a-z0-9]*(_[a-z0-9]+)*$'
+UUFI_SA_EMAIL_RE='^[a-z0-9][a-z0-9._-]*@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.gserviceaccount\.com$'
+
+function uufi_jwks_dir {
+    printf '%s\n' "${UUFI_JWKS_DIR:-${UDMI_RUN_DIR:-$UDMI_ROOT}/var/uufi_jwks}"
+}
+
+function uufi_auth {
+    local py="python3"
+    [[ ! -x "$UDMI_ROOT/venv/bin/python3" ]] || py="$UDMI_ROOT/venv/bin/python3"
+    PYTHONPATH="$UDMI_ROOT/common/src/main/python${PYTHONPATH:+:$PYTHONPATH}" \
+        "$py" -m udmi.common.uufi_auth "$@"
 }

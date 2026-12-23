@@ -533,12 +533,14 @@ jobs:
           echo Built local UDMIS
       - name: Start UDMIS container
         run: |
-          mkdir -p out
+          mkdir -p out var/uufi_jwks
           docker rm -f udmis || true
           docker run -d --net udminet --name udmis -p 8883:8883 -p 18836:5432 \
+            -e UUFI_JWKS_DIR=/root/udmi/var/uufi_jwks \
             -v $PWD/site_model:/root/site_model \
             -v $PWD/var/tmp:/tmp \
             -v $PWD/var/etcd:/root/udmi/var/etcd \
+            -v $PWD/var/uufi_jwks:/root/udmi/var/uufi_jwks:ro \
             -v $PWD/var/mosquitto:/etc/mosquitto \
             -v $PWD/out:/root/udmi/out \
             udmis udmi/bin/udmi start block site_model //mqtt/localhost:8883 !registrar

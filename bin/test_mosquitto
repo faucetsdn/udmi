@@ -137,11 +137,16 @@ echo "Testing site_trigger utility..."
 # Back up metadata.json
 cp sites/udmi_site_model/devices/AHU-1/metadata.json sites/udmi_site_model/devices/AHU-1/metadata.json.bak
 
-# Set up cleanup trap for metadata.json
-trap 'mv sites/udmi_site_model/devices/AHU-1/metadata.json.bak sites/udmi_site_model/devices/AHU-1/metadata.json 2>/dev/null || true' EXIT
+# Provision a temporary RSA-2048 signing key for site_trigger in UUFI_JWKS_DIR
+ST_KEY_DIR=$(mktemp -d)
+ST_JWKS_DIR=$(uufi_jwks_dir)
+ST_JWKS_FILE="$ST_JWKS_DIR/site_trigger.jwks.json"
+trap 'mv sites/udmi_site_model/devices/AHU-1/metadata.json.bak sites/udmi_site_model/devices/AHU-1/metadata.json 2>/dev/null || true; rm -rf "$ST_KEY_DIR" "$ST_JWKS_FILE"' EXIT
+uufi_auth keygen "$ST_KEY_DIR" site_trigger --jwks-dir "$ST_JWKS_DIR" >/dev/null
 
 # Run site_trigger
-bin/site_trigger update sites/udmi_site_model AHU-1 system v2 "mqtts://${CLNT_USER}:${CLNT_PASS}@${MQTT_HOST}:${MQTT_PORT}"
+UUFI_SIGNING_KEY="$ST_KEY_DIR/site_trigger.key" \
+    bin/site_trigger update sites/udmi_site_model AHU-1 system v2 "mqtts://${CLNT_USER}:${CLNT_PASS}@${MQTT_HOST}:${MQTT_PORT}"
 
 # Verify file was updated on disk
 updated_version=$(jq -r '.system.software.system' sites/udmi_site_model/devices/AHU-1/metadata.json)
@@ -155,8 +160,9 @@ sleep 2
 # Verify message was published and received
 fgrep site_trigger out/mosquitto.sub || fail "did not find expected site_trigger message in out/mosquitto.sub"
 
-# Restore metadata.json and clear trap
+# Restore metadata.json, remove temporary site_trigger key, and clear trap
 mv sites/udmi_site_model/devices/AHU-1/metadata.json.bak sites/udmi_site_model/devices/AHU-1/metadata.json
+rm -rf "$ST_KEY_DIR" "$ST_JWKS_FILE"
 trap - EXIT
 
 echo "site_trigger test successful!"

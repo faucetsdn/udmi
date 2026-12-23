@@ -28,6 +28,18 @@ if os.path.exists(common_py) and common_py not in sys.path:
 from mcp.uufi.errors import UUFIControlError
 import paho.mqtt.client as mqtt
 from udmi.common.site_model import find_ca_file, find_cert_file
+from udmi.common.uufi_auth import (
+    AUDIENCE_ENV,
+    CachedUufiJwtProvider,
+    DEFAULT_MQTT_AUDIENCE,
+    SIGNING_KEY_ENV,
+    TokenSigner,
+    parse_ttl_env,
+    principal_to_slug,
+    slug_to_principal,
+    validate_principal,
+    validate_ttl_sec,
+)
 
 SYSTEM_SOURCES = ("udmis",)
 DEFAULT_PUBSUB_TOPIC = "udmi_uufi"
@@ -77,6 +89,10 @@ class UUFIProvider:
         prefix: Optional[str] = None,
         auto_connect: bool = False,
         offline_capture: bool = False,
+        audience: Optional[str] = None,
+        signing_key: Optional[str] = None,
+        token_ttl_sec: Optional[int] = None,
+        token_signer: Optional[TokenSigner] = None,
     ):
         self.project_spec = project_spec or os.environ.get(
             "TARGET_PROJECT", "mqtt://localhost:1883"
@@ -101,6 +117,23 @@ class UUFIProvider:
         self.pubsub_subscription: Optional[str] = None
 
         self._parse_transport_config(client_id=client_id, prefix=prefix)
+
+        default_audience = (
+            f"uufi://{self.project_id}/{self.pubsub_topic}"
+            if self.transport == "pubsub"
+            else DEFAULT_MQTT_AUDIENCE
+        )
+        self.audience = (audience or os.environ.get(AUDIENCE_ENV) or default_audience).strip()
+        self._signing_key = (
+            signing_key if signing_key is not None else (os.environ.get(SIGNING_KEY_ENV) or None)
+        )
+        self._token_ttl_sec = (
+            validate_ttl_sec(token_ttl_sec) if token_ttl_sec is not None else parse_ttl_env()
+        )
+        self._token_signer = token_signer
+        self._jwt_provider: Optional[CachedUufiJwtProvider] = None
+        if self._token_signer is not None or self._signing_key is not None:
+            self._jwt_provider = self._ensure_jwt_provider()
 
         # Inbound broadcast/uncorrelated event ring buffer
         self._lock = threading.RLock()
@@ -154,15 +187,16 @@ class UUFIProvider:
             self.transport = "pubsub"
             self.project_id = parsed.hostname
             self.prefix = prefix.strip("/") if prefix is not None else ""
-            user = (
-                urllib.parse.unquote(parsed.username)
-                if parsed.username
-                else (client_id or "unknown")
-            )
+            user = urllib.parse.unquote(parsed.username) if parsed.username else client_id
+            if not user:
+                raise ValueError(
+                    f"Missing GCP service account principal in pubsub:// URI: {spec}"
+                )
+            self.principal = validate_principal(user, pubsub_only=True)
+            self.principal_slug = principal_to_slug(self.principal)
             self.pubsub_topic = path_segs[0] if path_segs else DEFAULT_PUBSUB_TOPIC
-            self.pubsub_subscription = f"{self.pubsub_topic}+{user}"
-            self.client_id = user
-            self.principal = f"{user}@"
+            self.pubsub_subscription = f"{self.pubsub_topic}+{self.principal_slug}"
+            self.client_id = self.principal_slug
             return
 
         if scheme not in ("mqtt", "mqtts"):
@@ -194,11 +228,17 @@ class UUFIProvider:
         self.prefix = raw_prefix.strip("/")
 
         nonce = uuid.uuid4().hex[:6]
-        base_name = client_id or f"uufi_mcp_{nonce}"
+        if client_id:
+            raw_principal = client_id
+        elif parsed.username:
+            raw_principal = slug_to_principal(urllib.parse.unquote(parsed.username))
+        else:
+            raw_principal = f"uufi_mcp_{nonce}"
+        self.principal = validate_principal(raw_principal)
+        self.principal_slug = principal_to_slug(self.principal)
         prefix_part = f"/{self.prefix}" if self.prefix else ""
         reg_part = f"/{self.active_registry}" if self.active_registry else ""
-        self.client_id = f"{prefix_part}{reg_part}/{base_name}"
-        self.principal = self.client_id
+        self.client_id = f"{prefix_part}{reg_part}/{self.principal_slug}"
 
     @staticmethod
     def _is_system_source(source: Optional[str]) -> bool:
@@ -296,6 +336,10 @@ class UUFIProvider:
             return None, None, None, None, None
 
         base = uufi_idx + 1
+        if base + 1 < len(parts) and parts[base] == "p":
+            if not parts[base + 1]:
+                return None, None, None, None, None
+            base += 2
         reg_id: Optional[str] = None
         dev_id: Optional[str] = None
         if base + 1 < len(parts) and parts[base] == "r":
@@ -326,15 +370,20 @@ class UUFIProvider:
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
         sub_set_key: Optional[str] = None,
+        private: bool = False,
     ) -> str:
         """Formats a UUFI topic label without rejecting invalid inbound segments."""
         prefix_seg = f"/{self.prefix}" if self.prefix else ""
+        priv_seg = f"/p/{self.principal_slug}" if private else ""
         suffix = f"/{sub_set_key}" if sub_set_key else ""
         if registry_id and device_id:
-            return f"{prefix_seg}/uufi/r/{registry_id}/d/{device_id}/c/{sub_type}/{sub_folder}{suffix}"
+            return (
+                f"{prefix_seg}/uufi{priv_seg}/r/{registry_id}/d/{device_id}"
+                f"/c/{sub_type}/{sub_folder}{suffix}"
+            )
         if registry_id:
-            return f"{prefix_seg}/uufi/r/{registry_id}/c/{sub_type}/{sub_folder}{suffix}"
-        return f"{prefix_seg}/uufi/c/{sub_type}/{sub_folder}{suffix}"
+            return f"{prefix_seg}/uufi{priv_seg}/r/{registry_id}/c/{sub_type}/{sub_folder}{suffix}"
+        return f"{prefix_seg}/uufi{priv_seg}/c/{sub_type}/{sub_folder}{suffix}"
 
     def get_topic(
         self,
@@ -343,6 +392,7 @@ class UUFIProvider:
         registry_id: Optional[str] = None,
         device_id: Optional[str] = None,
         sub_set_key: Optional[str] = None,
+        private: bool = True,
     ) -> str:
         """Constructs a canonical leading-slash UUFI topic path."""
         self._validate_sub_folder(sub_folder)
@@ -356,6 +406,7 @@ class UUFIProvider:
             registry_id=registry_id,
             device_id=device_id,
             sub_set_key=sub_set_key,
+            private=private,
         )
 
     def create_envelope(
@@ -420,8 +471,30 @@ class UUFIProvider:
             envelope["subSetKey"] = sub_set_key
         if update_from is not None:
             envelope["updateFrom"] = update_from
+        if self._jwt_provider is not None:
+            envelope["authToken"] = self._jwt_provider.get_token()
+        elif not self.offline_capture:
+            envelope["authToken"] = self._ensure_jwt_provider().get_token()
 
         return envelope
+
+    def _ensure_jwt_provider(self) -> CachedUufiJwtProvider:
+        """Lazily initializes and returns the cached RS256 JWT provider."""
+        if self._jwt_provider is None:
+            self._jwt_provider = CachedUufiJwtProvider(
+                self.principal,
+                self.audience,
+                signing_key=self._signing_key,
+                ttl_sec=self._token_ttl_sec,
+                signer=self._token_signer,
+            )
+        return self._jwt_provider
+
+    def needs_token_renewal(self, now: Optional[float] = None) -> bool:
+        """Returns True when no token is cached or the proactive refresh threshold has passed."""
+        if self._jwt_provider is None:
+            return True
+        return self._jwt_provider.needs_refresh(now=now)
 
     # --------------------------------------------------------------------------
     # Connection Lifecycle
@@ -429,6 +502,7 @@ class UUFIProvider:
 
     def connect(self) -> bool:
         """Establishes connection to the configured MQTT or PubSub transport."""
+        self._ensure_jwt_provider()
         if self.transport == "pubsub":
             return self._connect_pubsub()
         return self._connect_mqtt()
@@ -519,8 +593,10 @@ class UUFIProvider:
             def _on_connect(c, userdata, flags, rc):
                 if rc == 0:
                     self.is_connected = True
-                    sub_filter = f"/{self.prefix}/uufi/#" if self.prefix else "/uufi/#"
-                    c.subscribe(sub_filter, qos=1)
+                    root = f"/{self.prefix}/uufi" if self.prefix else "/uufi"
+                    c.subscribe(f"{root}/p/{self.principal_slug}/#", qos=1)
+                    c.subscribe(f"{root}/r/#", qos=1)
+                    c.subscribe(f"{root}/c/#", qos=1)
                 else:
                     self.is_connected = False
 
@@ -683,6 +759,11 @@ class UUFIProvider:
         expected_prefix = f"/{self.prefix}/uufi/" if self.prefix else "/uufi/"
         if not isinstance(topic, str) or not topic.startswith(expected_prefix):
             return
+        rel = topic[len(expected_prefix):]
+        if rel.startswith("p/"):
+            rel_parts = rel.split("/", 2)
+            if len(rel_parts) < 3 or rel_parts[1] != self.principal_slug:
+                return
         (
             topic_reg,
             topic_dev,
@@ -1501,7 +1582,7 @@ class UUFIProvider:
                 raise ConnectionError("UUFI PubSub transport is not connected")
         elif self._mqtt_client and self.is_connected:
             raw_data = json.dumps(envelope)
-            inf = self._mqtt_client.publish(topic, raw_data, qos=1)
+            inf = self._mqtt_client.publish(topic, raw_data, qos=1, retain=False)
             inf.wait_for_publish(timeout=5.0)
         elif not self.offline_capture:
             raise ConnectionError(

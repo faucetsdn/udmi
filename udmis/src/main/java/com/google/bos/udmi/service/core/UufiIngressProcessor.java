@@ -23,6 +23,7 @@ import com.google.bos.udmi.service.core.DeviceConfigService.ConfigMutationResult
 import com.google.bos.udmi.service.core.DeviceConfigService.InvalidRequestException;
 import com.google.bos.udmi.service.core.DeviceConfigService.SchemaValidationException;
 import com.google.bos.udmi.service.core.DeviceConfigService.ScopedEntrySpec;
+import com.google.bos.udmi.service.core.UufiAuthenticator.VerificationOutcome;
 import com.google.bos.udmi.service.core.UufiAuthorizer.AuthorizationException;
 import com.google.bos.udmi.service.messaging.MessageContinuation;
 import com.google.bos.udmi.service.messaging.impl.MessageBase.BundleException;
@@ -84,18 +85,28 @@ public class UufiIngressProcessor extends ProcessorBase {
   );
 
   private final UufiAuthorizer authorizer;
+  private final @Nullable UufiAuthenticator authenticator;
   private boolean pubSubProtocol;
 
   /**
-   * Create a new UUFI ingress processor instance with the default authorization policy.
+   * Create a new UUFI ingress processor instance with the default authorization policy, loading
+   * the required {@link UufiAuthenticator} configuration from the environment when the flow is
+   * enabled.
    */
   public UufiIngressProcessor(EndpointConfiguration config) {
-    this(config, UufiAuthorizer.DEFAULT);
+    super(config);
+    this.authorizer = UufiAuthorizer.DEFAULT;
+    this.pubSubProtocol = Protocol.PUBSUB.equals(config.protocol);
+    this.authenticator = isEnabled()
+        ? UufiAuthenticator.fromEnvironment(this.pubSubProtocol) : null;
+    info("UUFI Ingress Processor initialized (enabled=%s, pubsub=%s)", isEnabled(), pubSubProtocol);
   }
 
-  UufiIngressProcessor(EndpointConfiguration config, UufiAuthorizer authorizer) {
+  UufiIngressProcessor(EndpointConfiguration config, UufiAuthorizer authorizer,
+      UufiAuthenticator authenticator) {
     super(config);
     this.authorizer = requireNonNull(authorizer, "authorizer must not be null");
+    this.authenticator = requireNonNull(authenticator, "authenticator must not be null");
     this.pubSubProtocol = Protocol.PUBSUB.equals(config.protocol);
     info("UUFI Ingress Processor initialized (pubsub=%s)", pubSubProtocol);
   }
@@ -137,6 +148,7 @@ public class UufiIngressProcessor extends ProcessorBase {
     uufiEnvelope.source = UDMIS_SOURCE;
     uufiEnvelope.payload = null;
     uufiEnvelope.content = null;
+    uufiEnvelope.authToken = null;
     if (uufiEnvelope.publishTime == null) {
       uufiEnvelope.publishTime = CleanDateFormat.cleanDate();
     }
@@ -146,6 +158,7 @@ public class UufiIngressProcessor extends ProcessorBase {
       Map<String, Object> wrapper = toMap(uufiEnvelope);
       wrapper.put(Common.SOURCE_KEY, UDMIS_SOURCE);
       wrapper.remove(PAYLOAD_KEY);
+      wrapper.remove(Common.AUTH_TOKEN_KEY);
       if (uufiEnvelope.principal != null) {
         wrapper.put(Common.PRINCIPAL_KEY, uufiEnvelope.principal);
       } else {
@@ -173,9 +186,31 @@ public class UufiIngressProcessor extends ProcessorBase {
     }
   }
 
-  private static boolean isValidPrincipal(@Nullable String principal) {
-    return !Strings.isNullOrEmpty(principal)
-        && DeviceConfigService.PRINCIPAL_PATTERN.matcher(principal).matches();
+  private boolean isValidPrincipal(@Nullable String principal) {
+    return pubSubProtocol
+        ? UufiAuthenticator.isServiceAccountPrincipal(principal)
+        : UufiAuthenticator.isCanonicalPrincipal(principal);
+  }
+
+  private boolean verifyOrHandleAuthFailure(Envelope replyCoords, String principal,
+      @Nullable String transactionId, @Nullable String authToken) {
+    VerificationOutcome outcome = authenticator.verify(authToken, principal);
+    return switch (outcome.status()) {
+      case VALID -> true;
+      case EXPIRED -> {
+        info("Rejecting expired UUFI authToken for %s/%s (principal=%s, txn=%s)",
+            replyCoords.subType, replyCoords.subFolder, principal, transactionId);
+        sendControlError(replyCoords, principal, transactionId, Category.SYSTEM_AUTH_FAIL,
+            new AuthorizationException("UUFI authToken expired; mint a fresh JWT and retry"));
+        yield false;
+      }
+      case INVALID -> {
+        warn("Dropping unauthenticated UUFI message for %s/%s (principal=%s, txn=%s): %s",
+            replyCoords.subType, replyCoords.subFolder, principal, transactionId,
+            outcome.reason());
+        yield false;
+      }
+    };
   }
 
   private static boolean isSystemControlNode(@Nullable JsonNode bodyNode) {
@@ -402,6 +437,10 @@ public class UufiIngressProcessor extends ProcessorBase {
     reqEnv.projectId = attrs.get(Common.PROJECT_ID_PROPERTY_KEY);
     reqEnv.principal = principal;
     reqEnv.transactionId = attrs.get(Common.TRANSACTION_KEY);
+    if (!verifyOrHandleAuthFailure(reqEnv, principal, reqEnv.transactionId,
+        attrs.get(Common.AUTH_TOKEN_KEY))) {
+      return;
+    }
     sendControlError(reqEnv, principal, reqEnv.transactionId,
         errorCategoryFor(reqEnv, bundleException), bundleException);
   }
@@ -434,8 +473,11 @@ public class UufiIngressProcessor extends ProcessorBase {
     } catch (Exception e) {
       if (pubSubProtocol && isValidPrincipal(transportEnv.principal)
           && transportEnv.subType != null && transportEnv.subFolder != null) {
-        sendControlError(transportEnv, transportEnv.principal, transportEnv.transactionId,
-            errorCategoryFor(transportEnv, e), e);
+        if (verifyOrHandleAuthFailure(transportEnv, transportEnv.principal,
+            transportEnv.transactionId, transportEnv.authToken)) {
+          sendControlError(transportEnv, transportEnv.principal, transportEnv.transactionId,
+              errorCategoryFor(transportEnv, e), e);
+        }
       } else {
         warn("Dropping non-object UUFI message on %s/%s: %s",
             transportEnv.subType, transportEnv.subFolder, friendlyStackTrace(e));
@@ -452,14 +494,45 @@ public class UufiIngressProcessor extends ProcessorBase {
         ? transportEnv.principal : textOrNull(rawNode, Common.PRINCIPAL_KEY);
     String reqTxnId = pubSubProtocol
         ? transportEnv.transactionId : textOrNull(rawNode, Common.TRANSACTION_KEY);
+    final String reqAuthToken = pubSubProtocol
+        ? transportEnv.authToken : textOrNull(rawNode, Common.AUTH_TOKEN_KEY);
+    transportEnv.authToken = null;
+    if (!pubSubProtocol) {
+      rawNode.remove(Common.AUTH_TOKEN_KEY);
+    }
 
-    if (!isValidPrincipal(reqPrincipal)) {
-      warn("Dropping UUFI client message without valid principal for %s/%s",
-          transportEnv.subType, transportEnv.subFolder);
+    String candidatePlane = pubSubProtocol
+        ? transportEnv.plane : textOrNull(rawNode, Common.PLANE_KEY);
+    JsonNode candidateBody = pubSubProtocol ? rawNode : rawNode.get(Common.CONTENT_KEY);
+    if (Common.PLANE_CONTROL.equals(candidatePlane) && isSystemControlNode(candidateBody)) {
+      warn("Dropping client-originated UUFI control response for %s/%s (principal=%s, txn=%s)",
+          transportEnv.subType, transportEnv.subFolder, reqPrincipal, reqTxnId);
       return;
     }
 
+    if (!isValidPrincipal(reqPrincipal)) {
+      warn("Dropping UUFI client message without valid canonical principal for %s/%s",
+          transportEnv.subType, transportEnv.subFolder);
+      return;
+    }
+    if (!pubSubProtocol) {
+      if (transportEnv.principal == null) {
+        warn("Dropping UUFI MQTT client message on shared broadcast topic for %s/%s (principal=%s)",
+            transportEnv.subType, transportEnv.subFolder, reqPrincipal);
+        return;
+      }
+      if (!transportEnv.principal.equals(reqPrincipal)) {
+        warn("Dropping UUFI MQTT message with topic/envelope principal mismatch (topic=%s, env=%s)",
+            transportEnv.principal, reqPrincipal);
+        return;
+      }
+    }
+
     Envelope replyCoords = deepCopy(transportEnv);
+    if (!verifyOrHandleAuthFailure(replyCoords, reqPrincipal, reqTxnId, reqAuthToken)) {
+      return;
+    }
+
     try {
       final ObjectNode envNode;
       final JsonNode bodyNode;
@@ -492,6 +565,7 @@ public class UufiIngressProcessor extends ProcessorBase {
       Envelope innerEnvelope = convertTo(Envelope.class, envWithoutContent);
       innerEnvelope.payload = null;
       innerEnvelope.content = null;
+      innerEnvelope.authToken = null;
       innerEnvelope.gatewayId = null;
       innerEnvelope.principal = reqPrincipal;
       innerEnvelope.transactionId = reqTxnId;
