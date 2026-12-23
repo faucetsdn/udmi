@@ -54,6 +54,22 @@ if [[ "$MODE" == "integration" || "$MODE" == "all" ]]; then
         "${WORKSPACE_DIR}/bin/keygen" CERT "${WORKSPACE_DIR}/sites/udmi_site_model/devices/AHU-1" >/dev/null
     fi
     ${CONTAINER_ENGINE} build -t udmi-spotter:latest -f "${WORKSPACE_DIR}/edge/spotter/container/Dockerfile" "${WORKSPACE_DIR}" >/dev/null
+    if [[ ! -f "${WORKSPACE_DIR}/edge/spotter/src/installed_version.txt" ]]; then
+        default_ver=$(${CONTAINER_ENGINE} run --rm --entrypoint /venv/bin/python3 udmi-spotter:latest -c 'import os, agent; assert not os.path.lexists("/app/spotter/installed_version.txt"), "installed_version.txt should be absent by default"; print(agent.get_installed_version())')
+        [[ "${default_ver}" == "unknown" ]] || { echo "Expected default version 'unknown', got '${default_ver}'" >&2; exit 1; }
+    fi
+    (
+        VERSION_TEST_TAG="udmi-spotter:version-test-$$-${BASHPID:-sub}"
+        cleanup_version_test() {
+            ${CONTAINER_ENGINE} rmi -f "${VERSION_TEST_TAG}" >/dev/null 2>&1 || true
+        }
+        trap cleanup_version_test EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        ${CONTAINER_ENGINE} build --build-arg SPOTTER_VERSION=1.2.3-ci -t "${VERSION_TEST_TAG}" -f "${WORKSPACE_DIR}/edge/spotter/container/Dockerfile" "${WORKSPACE_DIR}" >/dev/null
+        built_ver=$(${CONTAINER_ENGINE} run --rm --entrypoint /venv/bin/python3 "${VERSION_TEST_TAG}" -c 'import agent; print(agent.get_installed_version())')
+        [[ "${built_ver}" == "1.2.3-ci" ]] || { echo "Expected built version '1.2.3-ci', got '${built_ver}'" >&2; exit 1; }
+    )
 
     echo "--- Step 4: Running Container Lifecycle Integration Tests (test_container) ---"
     (

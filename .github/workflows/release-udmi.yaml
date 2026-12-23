@@ -117,7 +117,12 @@ jobs:
           IMAGE_REF="$PUSH_REGISTRY/$GITHUB_REPOSITORY_OWNER/udmi/spotter"
           IMAGE_TAG=${REF_NAME//\//-}
           [[ $REF_NAME == master ]] && IMAGE_TAG=latest
-          docker build -t $IMAGE_REF:$IMAGE_TAG -f edge/spotter/container/Dockerfile .
-          docker push $IMAGE_REF:$IMAGE_TAG
+          if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
+            SPOTTER_VERSION="${IMAGE_TAG}"
+          else
+            SPOTTER_VERSION="$(date -u +%Y%m%d)_$(git rev-parse --short=7 HEAD)"
+          fi
+          docker build --build-arg "SPOTTER_VERSION=${SPOTTER_VERSION}" -t "$IMAGE_REF:$IMAGE_TAG" -f edge/spotter/container/Dockerfile .
+          docker push "$IMAGE_REF:$IMAGE_TAG"
           echo Pushed built spotter container as $IMAGE_REF:$IMAGE_TAG | tee -a $GITHUB_STEP_SUMMARY
  

@@ -477,8 +477,9 @@ def main():
   signal.signal(signal.SIGINT, handle_signal)
   signal.signal(signal.SIGTERM, handle_signal)
 
+  serial_no = (args.serial_no or "").strip() or "NA"
   LOGGER.info(
-      "Starting UDMI Spotter Unified Agent (Serial: %s)...", args.serial_no
+      "Starting UDMI Spotter Unified Agent (Serial: %s)...", serial_no
   )
 
   endpoint_config = build_endpoint_config(config)
@@ -536,7 +537,7 @@ def main():
   model = hw_config.get("model") or hw_probed.get("model") or "Spotter"
 
   initial_system_state = SystemState(
-      serial_no=(args.serial_no or "").strip() or "NA",
+      serial_no=serial_no,
       hardware=StateSystemHardware(make=make, model=model),
       software={
           "os": os_name,
@@ -649,6 +650,11 @@ def main():
             registry_id=mqtt_config.get("registry_id") or "unknown",
             device_id=mqtt_config.get("device_id") or "unknown",
         ),
+    )
+  elif public_key_file is not None and not isinstance(public_key_file, str):
+    LOGGER.warning(
+        "Ignoring non-string mqtt.public_key_file (type=%s).",
+        type(public_key_file).__name__,
     )
 
   LOGGER.info("Spotter Agent running...")

@@ -11,6 +11,8 @@ from unittest.mock import call
 import pytest
 
 from udmi.core.auth import AuthProvider
+from udmi.core.messaging.abstract_client import AbstractMessagingClient
+from udmi.core.messaging.mqtt_messaging_client import MqttClientCallbacks
 from udmi.core.messaging.mqtt_messaging_client import MqttMessagingClient
 from udmi.core.messaging.mqtt_messaging_client import TlsConfig
 from udmi.schema import EndpointConfiguration
@@ -219,3 +221,97 @@ def test_on_disconnect_calls_callback(mqtt_client):
     mqtt_client._on_disconnect(None, None, None, 5)
 
     mock_disconnect_handler.assert_called_once_with(5)
+
+
+def test_abstract_client_default_connect_failure_handler_is_noop():
+    """Subclasses omitting set_on_connect_failure_handler still instantiate."""
+    class _MinimalClient(AbstractMessagingClient):
+        def connect(self):
+            pass
+
+        def publish(self, channel, payload, device_id=None, wait=False, *,
+                    raise_on_error=False, timeout=None):
+            pass
+
+        def register_channel_subscription(self, channel, device_id=None):
+            pass
+
+        def run(self):
+            pass
+
+        def close(self):
+            pass
+
+        def check_authentication(self):
+            pass
+
+        def set_on_message_handler(self, handler):
+            pass
+
+        def set_on_connect_handler(self, handler):
+            pass
+
+        def set_on_disconnect_handler(self, handler):
+            pass
+
+        def is_connected(self):
+            return False
+
+    client = _MinimalClient()
+    handler = MagicMock()
+    assert client.set_on_connect_failure_handler(handler) is None
+    assert client.set_on_connect_failure_handler(None) is None
+    handler.assert_not_called()
+
+
+def test_mqtt_client_callbacks_backwards_compatible_construction():
+    """Default and 3-arg positional MqttClientCallbacks construction work."""
+    empty = MqttClientCallbacks()
+    assert empty.on_message is None
+    assert empty.on_connect is None
+    assert empty.on_disconnect is None
+    assert empty.on_connect_failure is None
+
+    on_msg, on_conn, on_disc, on_fail = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    positional = MqttClientCallbacks(on_msg, on_conn, on_disc)
+    assert positional.on_message is on_msg
+    assert positional.on_connect is on_conn
+    assert positional.on_disconnect is on_disc
+    assert positional.on_connect_failure is None
+
+    with_failure = MqttClientCallbacks(on_connect_failure=on_fail)
+    assert with_failure.on_connect_failure is on_fail
+
+
+def test_on_connect_failure_callback_invoked_and_normalizes_reason_code(
+    mqtt_client, mock_paho_client_instance
+):
+    """Non-zero _on_connect invokes handler with int code; zero and unset do not."""
+    from paho.mqtt.packettypes import PacketTypes  # pylint: disable=import-outside-toplevel
+    from paho.mqtt.reasoncodes import ReasonCode  # pylint: disable=import-outside-toplevel
+
+    # No handler registered: must not raise.
+    mqtt_client._on_connect(mock_paho_client_instance, None, None, 4)
+
+    handler = MagicMock()
+    mqtt_client.set_on_connect_failure_handler(handler)
+
+    mqtt_client._on_connect(mock_paho_client_instance, None, None, 0)
+    mqtt_client._on_connect(
+        mock_paho_client_instance, None, None,
+        ReasonCode(PacketTypes.CONNACK, identifier=0),
+    )
+    handler.assert_not_called()
+
+    mqtt_client._on_connect(mock_paho_client_instance, None, None, 4)
+    mqtt_client._on_connect(
+        mock_paho_client_instance, None, None,
+        ReasonCode(PacketTypes.CONNACK, identifier=134),
+    )
+    assert handler.call_args_list == [call(4), call(134)]
+    assert all(type(c.args[0]) is int for c in handler.call_args_list)
+
+    handler.reset_mock()
+    mqtt_client.set_on_connect_failure_handler(None)
+    mqtt_client._on_connect(mock_paho_client_instance, None, None, 5)
+    handler.assert_not_called()

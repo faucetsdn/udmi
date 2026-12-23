@@ -15,6 +15,8 @@ OnMessageHandler = Callable[[str, str, str], None]
 OnConnectHandler = Callable[[], None]
 # Signature: (reason_code: int) -> None
 OnDisconnectHandler = Callable[[int], None]
+# Signature: (reason_code: int) -> None
+OnConnectFailureHandler = Callable[[int], None]
 
 
 class AbstractMessagingClient(ABC):
@@ -125,6 +127,20 @@ class AbstractMessagingClient(ABC):
             handler: A callable that accepts (rc: int), where 'rc' is
                      the reason code for the disconnection.
         """
+
+    def set_on_connect_failure_handler(
+        self, handler: Optional[OnConnectFailureHandler]
+    ) -> None:
+        """
+        Sets the external callback for rejected connection attempts.
+
+        Implemented as a default no-op for backwards compatibility with
+        existing AbstractMessagingClient subclasses that do not override it.
+
+        Args:
+            handler: A callable accepting (rc: int), or None to clear.
+        """
+        del handler
 
     @abstractmethod
     def is_connected(self) -> bool:

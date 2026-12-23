@@ -8,11 +8,12 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-import paho.mqtt.client as paho_mqtt
-
 LOGGER = logging.getLogger("mqtt")
 DEFAULT_PUBLIC_KEY_PRINT_INTERVAL_SEC = 3600
 MAX_PUBLIC_KEY_BYTES = 16 * 1024
+# MQTT v3.1.1 (4 = bad user/pass, 5 = not authorized) and
+# MQTT v5 (134 = bad user/pass, 135 = not authorized).
+AUTH_FAILURE_RETURN_CODES = frozenset({4, 5, 134, 135})
 _PUBLIC_KEY_PEM_RE = re.compile(
     r"-----BEGIN PUBLIC KEY-----\n"
     r"(?:[A-Za-z0-9+/=]+\n)+"
@@ -117,7 +118,8 @@ class PublicKeyLogger:
       )
       return None
     content = content.replace("\r\n", "\n").replace("\r", "\n")
-    if not content.strip():
+    stripped = content.strip()
+    if not stripped:
       self._warn_read_failure(
           now, "Public key file %r is empty.", self._public_key_file
       )
@@ -129,14 +131,14 @@ class PublicKeyLogger:
           self._public_key_file,
       )
       return None
-    if _PUBLIC_KEY_PEM_RE.fullmatch(content.strip()) is None:
+    if _PUBLIC_KEY_PEM_RE.fullmatch(stripped) is None:
       self._warn_read_failure(
           now,
           "Refusing to log %r because it is not a single PEM PUBLIC KEY block.",
           self._public_key_file,
       )
       return None
-    return content
+    return f"{stripped}\n"
 
   def print_public_key(self) -> bool:
     """Logs the public key at WARNING level at most once per interval.
@@ -170,22 +172,12 @@ class PublicKeyLogger:
 def attach_public_key_logger(
     device: Any, public_key_logger: Optional[PublicKeyLogger]
 ) -> None:
-  """Hooks device disconnect callbacks to log the public key when refused."""
+  """Registers a connect-failure hook to log the public key on auth failure."""
   if not public_key_logger:
     return
-  raw_on_disconnect = device.on_disconnect
 
-  def spotter_on_disconnect(rc: int) -> None:
-    try:
-      if rc == paho_mqtt.MQTT_ERR_CONN_REFUSED:
-        public_key_logger.print_public_key()
-    except Exception:  # pylint: disable=broad-exception-caught
-      LOGGER.exception("Unexpected error logging public key on disconnect.")
-    finally:
-      raw_on_disconnect(rc)
+  def on_connect_failure(rc: int) -> None:
+    if rc in AUTH_FAILURE_RETURN_CODES:
+      public_key_logger.print_public_key()
 
-  device.on_disconnect = spotter_on_disconnect
-  if device.dispatcher and device.dispatcher.client:
-    # AbstractMessageDispatcher has no disconnect-callback setter; use the
-    # public client setter (MqttMessagingClient and Device.on_disconnect log).
-    device.dispatcher.client.set_on_disconnect_handler(spotter_on_disconnect)
+  device.register_connect_failure_handler(on_connect_failure)

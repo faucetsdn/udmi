@@ -20,6 +20,7 @@ from jwt.exceptions import PyJWTError
 from udmi.core.auth.intf.auth_provider import AuthProvider
 from udmi.core.auth.no_auth_provider import NoAuthProvider
 from udmi.core.messaging.abstract_client import AbstractMessagingClient
+from udmi.core.messaging.abstract_client import OnConnectFailureHandler
 from udmi.core.messaging.abstract_client import OnConnectHandler
 from udmi.core.messaging.abstract_client import OnDisconnectHandler
 from udmi.core.messaging.abstract_client import OnMessageHandler
@@ -51,6 +52,7 @@ class MqttClientCallbacks:
     on_message: Optional[OnMessageHandler] = None
     on_connect: Optional[OnConnectHandler] = None
     on_disconnect: Optional[OnDisconnectHandler] = None
+    on_connect_failure: Optional[OnConnectFailureHandler] = None
 
 
 class MqttMessagingClient(AbstractMessagingClient):
@@ -235,6 +237,11 @@ class MqttMessagingClient(AbstractMessagingClient):
     def set_on_disconnect_handler(self, handler: OnDisconnectHandler) -> None:
         self._callbacks.on_disconnect = handler
 
+    def set_on_connect_failure_handler(
+        self, handler: Optional[OnConnectFailureHandler]
+    ) -> None:
+        self._callbacks.on_connect_failure = handler
+
     # --- Private Helpers ---
 
     def _configure_tls(self) -> None:
@@ -272,7 +279,7 @@ class MqttMessagingClient(AbstractMessagingClient):
     # --- Paho Callbacks ---
 
     def _on_connect(self, client: Any, _userdata: Any, _flags: Any,
-        rc: int = 0, _properties: Any = None) -> None:
+        rc: Any = 0, _properties: Any = None) -> None:
         if rc == 0:
             LOGGER.info("Connected to MQTT broker. Subscribing...")
             for device_id, channel in self._subscribed_channels:
@@ -288,6 +295,10 @@ class MqttMessagingClient(AbstractMessagingClient):
                 self._callbacks.on_connect()
         else:
             LOGGER.error("MQTT connection failed with code: %s", rc)
+            handler = self._callbacks.on_connect_failure
+            if handler:
+                code = int(rc.value) if hasattr(rc, "value") else rc
+                handler(code)
 
     def _on_message(self, _client: Any, _userdata: Any, msg: Any) -> None:
         topic = msg.topic

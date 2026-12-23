@@ -360,6 +360,19 @@ class TestPublicKeyLogger(unittest.TestCase):
     self.assertIn(repr(SAMPLE_PUBLIC_KEY.encode("utf-8")), msg)
     self.assertNotIn("\\r", msg)
 
+  def test_strips_leading_and_trailing_blank_lines(self) -> None:
+    """Strips stray outer blank lines while preserving a single trailing LF."""
+    padded_path = os.path.join(self.test_dir.name, "padded.pem")
+    with open(padded_path, "wb") as f:
+      f.write(f"\n  \n{SAMPLE_PUBLIC_KEY}\n\n".encode("utf-8"))
+    logger = PublicKeyLogger(padded_path, "REG-1", "DSN-1")
+    with self.assertLogs("mqtt", level="WARNING") as captured:
+      self.assertTrue(logger.print_public_key())
+    self.assertIn(
+        repr(SAMPLE_PUBLIC_KEY.encode("utf-8")),
+        captured.records[0].getMessage(),
+    )
+
   def test_defaults_empty_identity_to_unknown(self) -> None:
     """Substitutes 'unknown' when registry_id or device_id is empty."""
     logger = PublicKeyLogger(
@@ -393,7 +406,7 @@ class TestAttachPublicKeyLogger(unittest.TestCase):
     self.test_dir.cleanup()
 
   def _make_device(
-      self, port: int, reconnect_sec: int = 1
+      self, port: int, reconnect_sec: int = 1, on_disconnect=None
   ) -> Device:
     endpoint = EndpointConfiguration(
         client_id="projects/p/locations/r/registries/US-TST-1/devices/DSN-1",
@@ -425,6 +438,14 @@ class TestAttachPublicKeyLogger(unittest.TestCase):
             on_disconnect_callback=on_disc,
         ),
     )
+    if on_disconnect is not None:
+      orig_on_disc = device.on_disconnect
+
+      def wrapped_on_disc(rc: int) -> None:
+        on_disconnect(rc)
+        orig_on_disc(rc)
+
+      device.on_disconnect = wrapped_on_disc
     dispatcher = MessageDispatcher(
         client=build_client(),
         on_ready_callback=device.on_ready,
@@ -444,28 +465,18 @@ class TestAttachPublicKeyLogger(unittest.TestCase):
     """Does not log public key on CONNACK rc=0 or subsequent TCP disconnect."""
     server = _ConnackServer(connack_rc=0, max_connections=1, hold_sec=0.1)
     server.start()
-    device = self._make_device(server.port)
     disconnected = threading.Event()
-    orig_on_disc = device.on_disconnect
-
-    def track_disc(rc: int) -> None:
-      orig_on_disc(rc)
-      if rc == paho_mqtt.MQTT_ERR_CONN_LOST:
-        disconnected.set()
-
-    device.on_disconnect = track_disc
+    device = self._make_device(
+        server.port,
+        on_disconnect=lambda rc: (
+            disconnected.set() if rc == paho_mqtt.MQTT_ERR_CONN_LOST else None
+        ),
+    )
     attach_public_key_logger(
         device, PublicKeyLogger(self.pub_key_path, "US-TST-1", "DSN-1")
     )
     connected = threading.Event()
-    orig_on_ready = device.on_ready
-
-    def mark_ready() -> None:
-      orig_on_ready()
-      connected.set()
-
-    device.on_ready = mark_ready
-    device.dispatcher.client.set_on_connect_handler(mark_ready)
+    device.register_connection_handler(lambda _ep: connected.set())
     try:
       device.dispatcher.connect()
       device.dispatcher.start_loop()
@@ -477,66 +488,111 @@ class TestAttachPublicKeyLogger(unittest.TestCase):
 
     self.assertEqual(self._pubkey_lines(), [])
 
-  def _run_refused_connack_case(self, connack_rc: int) -> None:
+  def _run_connack_failure_case(
+      self, connack_rc: int, expect_logged: bool
+  ) -> None:
     self.collector.clear()
     server = _ConnackServer(
         connack_rc=connack_rc, max_connections=1, hold_sec=0.1
     )
     server.start()
-    device = self._make_device(server.port)
+    disconnected = threading.Event()
+    device = self._make_device(
+        server.port, on_disconnect=lambda _rc: disconnected.set()
+    )
     seen_rcs: List[int] = []
-    orig_on_disc = device.on_disconnect
-    done = threading.Event()
-
-    def track_disc(rc: int) -> None:
-      seen_rcs.append(rc)
-      orig_on_disc(rc)
-      done.set()
-
-    device.on_disconnect = track_disc
     attach_public_key_logger(
         device, PublicKeyLogger(self.pub_key_path, "US-TST-1", "DSN-1")
     )
+    device.register_connect_failure_handler(seen_rcs.append)
     try:
       device.dispatcher.connect()
       device.dispatcher.start_loop()
-      self.assertTrue(done.wait(timeout=3.0))
+      self.assertTrue(disconnected.wait(timeout=3.0))
     finally:
       device.dispatcher.close()
       server.stop()
 
-    self.assertIn(paho_mqtt.MQTT_ERR_CONN_REFUSED, seen_rcs)
+    self.assertIn(connack_rc, seen_rcs)
     lines = self._pubkey_lines()
-    self.assertEqual(len(lines), 1)
-    self.assertIn("-----BEGIN PUBLIC KEY-----", lines[0])
+    if expect_logged:
+      self.assertEqual(len(lines), 1)
+      self.assertIn("-----BEGIN PUBLIC KEY-----", lines[0])
+    else:
+      self.assertEqual(lines, [])
 
-  def test_logs_on_refused_connack_and_forwards_disconnect(self) -> None:
-    """Logs public key once on CONNACK rc=4 and rc=5 refusals."""
-    for connack_rc in (4, 5):
+  def test_logs_only_on_auth_failure_connack_codes(self) -> None:
+    """Logs public key on rc=4/5 and skips non-auth rc=2/3 refusals."""
+    for connack_rc, expect_logged in (
+        (4, True),
+        (5, True),
+        (2, False),
+        (3, False),
+    ):
       with self.subTest(connack_rc=connack_rc):
-        self._run_refused_connack_case(connack_rc)
+        self._run_connack_failure_case(connack_rc, expect_logged)
 
-  def test_hook_survives_connection_factory_rebuild(self) -> None:
-    """Dispatchers created after a reset still log on CONNACK refusal."""
+  def test_logs_on_mqttv5_auth_failure_reason_codes(self) -> None:
+    """Logs on MQTT v5 ReasonCode 134/135 and ignores non-auth 136."""
+    from paho.mqtt.packettypes import PacketTypes  # pylint: disable=import-outside-toplevel
+    from paho.mqtt.reasoncodes import ReasonCode  # pylint: disable=import-outside-toplevel
+
+    for rc, expect_logged in ((134, True), (135, True), (136, False)):
+      with self.subTest(rc=rc):
+        self.collector.clear()
+        device = self._make_device(port=1)
+        attach_public_key_logger(
+            device, PublicKeyLogger(self.pub_key_path, "US-TST-1", "DSN-1")
+        )
+        reason = ReasonCode(PacketTypes.CONNACK, identifier=rc)
+        device.dispatcher.client._on_connect(None, None, None, reason)  # pylint: disable=protected-access
+        expected_count = 1 if expect_logged else 0
+        self.assertEqual(len(self._pubkey_lines()), expected_count)
+
+  def test_initial_dispatcher_on_disconnect_not_bypassed(self) -> None:
+    """Attaching the logger preserves MessageDispatcher._on_disconnect logs."""
     server = _ConnackServer(connack_rc=4, max_connections=1, hold_sec=0.1)
     server.start()
-    device = self._make_device(port=server.port)
     done = threading.Event()
-    orig_on_disc = device.on_disconnect
-
-    def track_disc(rc: int) -> None:
-      orig_on_disc(rc)
-      if rc == paho_mqtt.MQTT_ERR_CONN_REFUSED:
-        done.set()
-
-    device.on_disconnect = track_disc
+    device = self._make_device(
+        server.port, on_disconnect=lambda _rc: done.set()
+    )
     attach_public_key_logger(
         device, PublicKeyLogger(self.pub_key_path, "US-TST-1", "DSN-1")
     )
+    try:
+      with self.assertLogs(
+          "udmi.core.messaging.message_dispatcher", level="WARNING"
+      ) as captured:
+        device.dispatcher.connect()
+        device.dispatcher.start_loop()
+        self.assertTrue(done.wait(timeout=5.0))
+    finally:
+      device.dispatcher.close()
+      server.stop()
+
+    self.assertTrue(
+        any(
+            "Dispatcher: Client disconnected" in r.getMessage()
+            for r in captured.records
+        )
+    )
+
+  def test_hook_survives_connection_factory_rebuild(self) -> None:
+    """Dispatchers wired after a reset still log on CONNACK auth refusal."""
+    server = _ConnackServer(connack_rc=4, max_connections=1, hold_sec=0.1)
+    server.start()
+    done = threading.Event()
+    device = self._make_device(port=server.port)
+    attach_public_key_logger(
+        device, PublicKeyLogger(self.pub_key_path, "US-TST-1", "DSN-1")
+    )
+    device.register_connect_failure_handler(lambda _rc: done.set())
     rebuilt = device.connection_factory(
         device.current_endpoint, device.on_ready, device.on_disconnect
     )
     self.assertIsNot(rebuilt, device.dispatcher)
+    device.wire_up_dispatcher(rebuilt)
     try:
       rebuilt.connect()
       rebuilt.start_loop()
@@ -547,30 +603,19 @@ class TestAttachPublicKeyLogger(unittest.TestCase):
 
     self.assertEqual(len(self._pubkey_lines()), 1)
 
-  def test_exception_in_print_public_key_still_calls_raw_on_disconnect(
-      self,
-  ) -> None:
-    """Exceptions in print_public_key never skip raw_on_disconnect."""
-    seen: List[int] = []
-    mock_device = MagicMock()
-    mock_device.on_disconnect.side_effect = seen.append
-    raw_handler = mock_device.on_disconnect
-    registered = {}
-    mock_device.dispatcher.client.set_on_disconnect_handler.side_effect = (
-        lambda fn: registered.__setitem__("fn", fn)
-    )
+  def test_exception_in_print_public_key_is_isolated(self) -> None:
+    """Exceptions in print_public_key do not block other failure handlers."""
+    device = self._make_device(port=1)
     failing_logger = MagicMock()
     failing_logger.print_public_key.side_effect = RuntimeError("boom")
-    attach_public_key_logger(mock_device, failing_logger)
+    seen: List[int] = []
+    attach_public_key_logger(device, failing_logger)
+    device.register_connect_failure_handler(seen.append)
 
-    with self.assertLogs("mqtt", level="ERROR") as captured:
-      registered["fn"](paho_mqtt.MQTT_ERR_CONN_REFUSED)
+    with self.assertLogs("udmi.core.device", level="ERROR"):
+      device.dispatcher.client._on_connect(None, None, None, 4)  # pylint: disable=protected-access
 
-    raw_handler.assert_called_once_with(paho_mqtt.MQTT_ERR_CONN_REFUSED)
-    self.assertEqual(seen, [paho_mqtt.MQTT_ERR_CONN_REFUSED])
-    self.assertNotIn(
-        "mqtt:print_public_key", _format_records(captured.records)[0]
-    )
+    self.assertEqual(seen, [4])
 
   def test_startup_retries_log_public_key_once_before_device_run_exits(
       self,
