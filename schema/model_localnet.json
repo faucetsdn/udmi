@@ -33,11 +33,11 @@
       }
     },
     "families": {
-      "description": "Address family parameters for the device on local networks",
+      "description": "Local network parameters keyed by protocol family",
       "additionalProperties": false,
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetModel>",
       "patternProperties": {
-        "^[a-z0-9-]+$": {
+        "^[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
           "$ref": "file:model_localnet_family.json"
         }
       },
@@ -76,7 +76,7 @@
       }
     },
     "networks": {
-      "description": "Named local network definitions",
+      "description": "Named local network parameters, allowing multiple entries per protocol family",
       "additionalProperties": false,
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetModel>",
       "propertyNames": {

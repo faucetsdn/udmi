@@ -25,18 +25,18 @@ public class LocalnetModel {
     @JsonPropertyDescription("Parent device to which the device is physically connected")
     public Parent parent;
     /**
-     * Address family parameters for the device on local networks
+     * Local network parameters keyed by protocol family
      * 
      */
     @JsonProperty("families")
-    @JsonPropertyDescription("Address family parameters for the device on local networks")
+    @JsonPropertyDescription("Local network parameters keyed by protocol family")
     public HashMap<String, FamilyLocalnetModel> families;
     /**
-     * Named local network definitions
+     * Named local network parameters, allowing multiple entries per protocol family
      * 
      */
     @JsonProperty("networks")
-    @JsonPropertyDescription("Named local network definitions")
+    @JsonPropertyDescription("Named local network parameters, allowing multiple entries per protocol family")
     public HashMap<String, FamilyLocalnetModel> networks;
 
     @Override

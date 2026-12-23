@@ -16,15 +16,17 @@
       "type": "string"
     },
     "families": {
+      "description": "Local network state keyed by protocol family",
       "additionalProperties": false,
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetState>",
       "patternProperties": {
-        "^_?[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
+        "^[a-z][a-z0-9]*(_[a-z0-9]+)*$": {
           "$ref": "file:state_localnet_family.json"
         }
       }
     },
     "networks": {
+      "description": "Named local network state, allowing multiple entries per protocol family",
       "additionalProperties": false,
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetState>",
       "propertyNames": {

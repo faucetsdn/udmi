@@ -33,18 +33,18 @@ public class LocalnetConfig {
     @JsonPropertyDescription("Version of the UDMI schema")
     public java.lang.String version;
     /**
-     * Address family config for reporting.
+     * Local network configuration parameters keyed by protocol family
      * 
      */
     @JsonProperty("families")
-    @JsonPropertyDescription("Address family config for reporting.")
+    @JsonPropertyDescription("Local network configuration parameters keyed by protocol family")
     public HashMap<String, FamilyLocalnetConfig> families;
     /**
-     * Named local network configurations.
+     * Named local network configuration parameters, allowing multiple entries per protocol family
      * 
      */
     @JsonProperty("networks")
-    @JsonPropertyDescription("Named local network configurations.")
+    @JsonPropertyDescription("Named local network configuration parameters, allowing multiple entries per protocol family")
     public HashMap<String, FamilyLocalnetConfig> networks;
 
     @Override

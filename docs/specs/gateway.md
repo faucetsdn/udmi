@@ -41,10 +41,14 @@ native (e.g. BACnet) communications and UDMI-based messages.
 [_Gateway Config Full Example_](../../tests/schemas/config/gateway.json)
 
 The [🧬gateway block](../../gencode/docs/config.html#gateway) in the [config](../messages/config.md)
-simply specifies the list of target proxy devices. On a config update, the gateway is responsible
+simply specifies the list of target proxy devices (`proxy_ids`). On a config update, the gateway is responsible
 for handling any change in this list (added or removed devices). The details of proxied devices are
 kept to a minimum here (IDs only) to avoid overflowing the allowed block size in cases where there
 are a large number of devices.
+
+When the gateway declares named local networks or domain suffixes in `metadata.localnet.networks`,
+those entries (`family`, `addr`, `network`, and `adjunct`) are also delivered to the gateway in the
+[🧬`localnet` block](../../gencode/docs/config.html#localnet) under `config.localnet.networks`.
 
 ### state
 
@@ -92,12 +96,13 @@ cloud connection.
 
 [_Proxy Device Full Config Example_](../../tests/schemas/config/proxy.json)
 
-Proxy device [_config_](../messages/config.md) contain a special
-[🧬`localnet` block](../../gencode/docs/config.html#localnet) section that
-specifies information required by the gateway to contact the local device.
-E.g., the fact that a device is 'BACnet' and also the device's BACnet object
-ID. Based on this, the gateway can communicate with the target device and proxy
-all other messages.
+Proxy device [_config_](../messages/config.md) messages contain a
+[🧬`gateway.target`](../../gencode/docs/config.html#gateway_target) block specifying
+the information required by the gateway to contact the local device (for example, the
+target protocol `family` and local device address such as a BACnet device ID). Based
+on this, the gateway can communicate with the target device and proxy all other messages.
+If `metadata.localnet` is also configured on the proxy device, the corresponding
+[🧬`localnet` block](../../gencode/docs/config.html#localnet) is included in `config.localnet`.
 
 Additionally, the gateway is responsible for proxying all other supported operations of the config
 bundle. E.g., if a [_pointset_](../messages/pointset.md) has a

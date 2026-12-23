@@ -17,7 +17,7 @@
       "type": "string"
     },
     "families": {
-      "description": "Address family config for reporting.",
+      "description": "Local network configuration parameters keyed by protocol family",
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetConfig>",
       "additionalProperties": false,
       "patternProperties": {
@@ -27,7 +27,7 @@
       }
     },
     "networks": {
-      "description": "Named local network configurations.",
+      "description": "Named local network configuration parameters, allowing multiple entries per protocol family",
       "existingJavaType": "java.util.HashMap<String, FamilyLocalnetConfig>",
       "additionalProperties": false,
       "propertyNames": {

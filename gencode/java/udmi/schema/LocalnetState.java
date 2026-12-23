@@ -32,9 +32,19 @@ public class LocalnetState {
     @JsonProperty("version")
     @JsonPropertyDescription("Version of the UDMI schema")
     public java.lang.String version;
+    /**
+     * Local network state keyed by protocol family
+     * 
+     */
     @JsonProperty("families")
+    @JsonPropertyDescription("Local network state keyed by protocol family")
     public HashMap<String, FamilyLocalnetState> families;
+    /**
+     * Named local network state, allowing multiple entries per protocol family
+     * 
+     */
     @JsonProperty("networks")
+    @JsonPropertyDescription("Named local network state, allowing multiple entries per protocol family")
     public HashMap<String, FamilyLocalnetState> networks;
 
     @Override
