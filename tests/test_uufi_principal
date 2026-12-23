@@ -10,7 +10,9 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 TMP_BIN="$TMP_DIR/bin"
 STATE_DIR="$TMP_DIR/state"
-mkdir -p "$TMP_BIN" "$STATE_DIR/mqtt_clients" "$STATE_DIR/mqtt_roles" "$STATE_DIR/ps_subs" "$STATE_DIR/ps_iam"
+mkdir -p "$TMP_BIN" "$STATE_DIR/mqtt_clients" "$STATE_DIR/mqtt_roles" "$STATE_DIR/ps_subs" "$STATE_DIR/ps_iam" "$STATE_DIR/ps_topic_iam"
+: > "$STATE_DIR/mqtt_bus.jsonl"
+echo "[]" > "$STATE_DIR/ps_queue.json"
 export STATE_DIR
 export PATH="$TMP_BIN:$PATH"
 
@@ -80,26 +82,191 @@ esac
 EOF
 chmod +x "$TMP_BIN/mosquitto_ctrl"
 
+# Stub mosquitto_sub / mosquitto_pub for verify tests
+cat > "$TMP_BIN/mosquitto_sub" <<'EOF'
+#!/bin/bash -eu
+exec tail -n +1 -f "$STATE_DIR/mqtt_bus.jsonl"
+EOF
+chmod +x "$TMP_BIN/mosquitto_sub"
+
+cat > "$TMP_BIN/mosquitto_pub" <<'EOF'
+#!/bin/bash -eu
+msg=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -m) msg="$2"; shift 2 ;;
+        -h|-p|-u|-P|-i|-t|--cafile|--cert|--key) shift 2 ;;
+        *) shift ;;
+    esac
+done
+txn=$(jq -r '.transactionId // empty' <<<"$msg")
+prin=$(jq -r '.principal // empty' <<<"$msg")
+sf=$(jq -r '.subFolder // empty' <<<"$msg")
+tok=$(jq -r '.authToken // empty' <<<"$msg")
+
+valid=false
+if [[ "$tok" == *.*.* ]]; then
+    payload_b64="${tok#*.}"
+    payload_b64="${payload_b64%.*}"
+    claims=$(python3 -c 'import base64,sys; s=sys.argv[1]; print(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode())' "$payload_b64" 2>/dev/null || true)
+    iss=$(jq -r '.iss // empty' <<<"$claims" 2>/dev/null || true)
+    aud=$(jq -r '.aud // empty' <<<"$claims" 2>/dev/null || true)
+    if [[ "$iss" == "$prin" && "$aud" == "${STUB_EXPECTED_AUD:-uufi://local}" ]]; then
+        valid=true
+    fi
+fi
+
+force_reply=false
+if [[ -n "${STUB_REPLY_TO_INVALID:-}" && "$txn" == *"-${STUB_REPLY_TO_INVALID}" ]]; then
+    force_reply=true
+fi
+
+if [[ "$valid" == "true" || "$force_reply" == "true" ]]; then
+    content='{"version":"1.5.7","control":{"result":"ok"}}'
+    reply=$(jq -nc --arg txn "$txn" --arg p "$prin" --arg sf "$sf" --argjson c "$content" \
+        --arg leak "${STUB_LEAK_TOKEN:-}" --arg tok "$tok" \
+        '{plane:"data",subType:"config",subFolder:$sf,source:"udmis",principal:$p,transactionId:$txn,content:$c} + (if $leak == "1" then {authToken:$tok} else {} end)')
+    printf '%s\n' "$reply" >> "$STATE_DIR/mqtt_bus.jsonl"
+fi
+EOF
+chmod +x "$TMP_BIN/mosquitto_pub"
+
 # Stub gcloud
 cat > "$TMP_BIN/gcloud" <<'EOF'
 #!/bin/bash -eu
 echo "gcloud $*" >> "$STATE_DIR/gcloud_calls.log"
 proj=""
+service=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --project=*) proj="${1#--project=}"; shift ;;
-        pubsub) shift; break ;;
+        pubsub|iam) service="$1"; shift; break ;;
         *) shift ;;
     esac
 done
+if [[ "$service" == "iam" ]]; then
+    # gcloud iam service-accounts sign-jwt --iam-account=... <claims_file> <out_file>
+    claims_file=""
+    out_file=""
+    for a in "$@"; do
+        case "$a" in
+            service-accounts|sign-jwt|--iam-account=*) ;;
+            *)
+                if [[ -z "$claims_file" ]]; then
+                    claims_file="$a"
+                else
+                    out_file="$a"
+                fi ;;
+        esac
+    done
+    python3 -c 'import base64,sys; b=base64.urlsafe_b64encode(open(sys.argv[1],"rb").read()).rstrip(b"=").decode(); open(sys.argv[2],"w").write("eyJhbGciOiJSUzI1NiJ9." + b + ".stubsighere")' "$claims_file" "$out_file"
+    exit 0
+fi
 resource="$1"; action="$2"; shift 2
 case "$resource:$action" in
     topics:describe)
         exit 0 ;;
-    topics:add-iam-policy-binding|topics:remove-iam-policy-binding)
+    topics:add-iam-policy-binding)
+        topic="$1"; shift
+        member=""; role=""
+        for a in "$@"; do
+            case "$a" in
+                --member=*) member="${a#--member=}" ;;
+                --role=*) role="${a#--role=}" ;;
+            esac
+        done
+        [[ -f "$STATE_DIR/ps_topic_iam/$topic" ]] || echo '{"bindings":[]}' > "$STATE_DIR/ps_topic_iam/$topic"
+        jq --arg r "$role" --arg m "$member" \
+            '.bindings = ((.bindings // []) + [{role:$r, members:[$m]}])' \
+            "$STATE_DIR/ps_topic_iam/$topic" | sponge "$STATE_DIR/ps_topic_iam/$topic"
+        echo "{}" ;;
+    topics:remove-iam-policy-binding)
+        topic="$1"; shift
+        member=""
+        for a in "$@"; do
+            case "$a" in
+                --member=*) member="${a#--member=}" ;;
+            esac
+        done
+        if [[ -f "$STATE_DIR/ps_topic_iam/$topic" ]]; then
+            jq --arg m "$member" \
+                '.bindings |= map(.members |= map(select(. != $m))) | .bindings |= map(select((.members|length) > 0))' \
+                "$STATE_DIR/ps_topic_iam/$topic" | sponge "$STATE_DIR/ps_topic_iam/$topic"
+        fi
         echo "{}" ;;
     topics:get-iam-policy)
-        echo '{"bindings":[]}' ;;
+        topic="$1"
+        if [[ -f "$STATE_DIR/ps_topic_iam/$topic" ]]; then
+            cat "$STATE_DIR/ps_topic_iam/$topic"
+        else
+            echo '{"bindings":[]}'
+        fi ;;
+    topics:publish)
+        topic="$1"; shift
+        attrs=""
+        for a in "$@"; do
+            case "$a" in
+                --attribute=*) attrs="${a#--attribute=}" ;;
+            esac
+        done
+        python3 - "$attrs" "$STATE_DIR/ps_queue.json" <<'PY'
+import base64, json, os, sys
+attrs = dict(kv.split("=", 1) for kv in sys.argv[1].split(",") if "=" in kv)
+queue_path = sys.argv[2]
+txn = attrs.get("transactionId", "")
+prin = attrs.get("principal", "")
+tok = attrs.get("authToken", "")
+valid = False
+if tok.count(".") == 2:
+    p = tok.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)).decode())
+        if claims.get("iss") == prin and claims.get("aud") == os.environ.get("STUB_EXPECTED_AUD", ""):
+            valid = True
+    except Exception:
+        pass
+force_tag = os.environ.get("STUB_REPLY_TO_INVALID", "")
+force_reply = bool(force_tag and txn.endswith("-" + force_tag))
+if valid or force_reply:
+    reply_attrs = {
+        "plane": "data",
+        "subType": "config",
+        "subFolder": attrs.get("subFolder", ""),
+        "source": "udmis",
+        "principal": prin,
+        "transactionId": txn,
+    }
+    if os.environ.get("STUB_LEAK_TOKEN") == "1":
+        reply_attrs["authToken"] = tok
+    data_b64 = base64.b64encode(json.dumps({"version": "1.5.7", "control": {"result": "ok"}}).encode()).decode()
+    with open(queue_path, "r") as f:
+        q = json.load(f)
+    q.append({"ackId": f"ack-{txn}", "message": {"attributes": reply_attrs, "data": data_b64}})
+    with open(queue_path, "w") as f:
+        json.dump(q, f)
+PY
+        echo "{}" ;;
+    subscriptions:pull)
+        cat "$STATE_DIR/ps_queue.json" ;;
+    subscriptions:ack)
+        shift # sub
+        ack_csv=""
+        for a in "$@"; do
+            case "$a" in
+                --ack-ids=*) ack_csv="${a#--ack-ids=}" ;;
+            esac
+        done
+        python3 - "$ack_csv" "$STATE_DIR/ps_queue.json" <<'PY'
+import json, sys
+acked = set(sys.argv[1].split(",")) if sys.argv[1] else set()
+queue_path = sys.argv[2]
+with open(queue_path, "r") as f:
+    q = json.load(f)
+q = [m for m in q if m.get("ackId") not in acked]
+with open(queue_path, "w") as f:
+    json.dump(q, f)
+PY
+        echo "{}" ;;
     subscriptions:describe)
         sub="$1"
         [[ -f "$STATE_DIR/ps_subs/$sub" ]] || exit 1
@@ -263,6 +430,37 @@ if bin/uufi_principal //mqtt/localhost:18833 update my_svc --remove-kid "$KID1" 
     echo "FAIL: expected removing absent kid to fail" >&2
     exit 1
 fi
+# 2c. MQTT verify via shared live probe driver (happy path + leak/silent-drop failures)
+CERT_TMP="$TMP_DIR/certs"
+mkdir -p "$CERT_TMP"
+printf 'ca\n' > "$CERT_TMP/ca.crt"
+printf 'cert\n' > "$CERT_TMP/client.crt"
+printf 'key\n' > "$CERT_TMP/client.key"
+
+: > "$STATE_DIR/mqtt_bus.jsonl"
+mqtt_verify_out=$(STUB_EXPECTED_AUD="uufi://local" bin/uufi_principal //mqtt/localhost:18833 verify my_svc \
+    --password "pw1" --signing-key "$KEY_DIR/k2.key" \
+    --cafile "$CERT_TMP/ca.crt" --cert "$CERT_TMP/client.crt" --key "$CERT_TMP/client.key" --timeout 5)
+grep -qF "PASS: MQTT dynsec client and scoped ACLs verified for 'my_svc'." <<<"$mqtt_verify_out"
+grep -qF "PASS: Authenticated config/udmi query succeeded" <<<"$mqtt_verify_out"
+grep -qF "PASS: Authenticated config/pointset request accepted" <<<"$mqtt_verify_out"
+grep -qF "PASS: Missing, forged, wrong-audience, and mismatched-principal probes were silently dropped." <<<"$mqtt_verify_out"
+
+: > "$STATE_DIR/mqtt_bus.jsonl"
+if STUB_EXPECTED_AUD="uufi://local" STUB_LEAK_TOKEN=1 bin/uufi_principal //mqtt/localhost:18833 verify my_svc \
+    --password "pw1" --signing-key "$KEY_DIR/k2.key" \
+    --cafile "$CERT_TMP/ca.crt" --cert "$CERT_TMP/client.crt" --key "$CERT_TMP/client.key" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT verify to fail when reply leaks authToken" >&2
+    exit 1
+fi
+: > "$STATE_DIR/mqtt_bus.jsonl"
+if STUB_EXPECTED_AUD="uufi://local" STUB_REPLY_TO_INVALID="forged" bin/uufi_principal //mqtt/localhost:18833 verify my_svc \
+    --password "pw1" --signing-key "$KEY_DIR/k2.key" \
+    --cafile "$CERT_TMP/ca.crt" --cert "$CERT_TMP/client.crt" --key "$CERT_TMP/client.key" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected MQTT verify to fail when forged probe receives a reply" >&2
+    exit 1
+fi
+
 bin/uufi_principal //mqtt/localhost:18833 delete my_svc
 [[ ! -f "$JWKS_DIR/my_svc.jwks.json" ]]
 
@@ -279,12 +477,46 @@ ps_out=$(bin/uufi_principal //pubsub/my-proj/dev get "$SA")
 grep -q "topics add-iam-policy-binding dev~udmi_uufi --member=serviceAccount:${SA} --role=roles/pubsub.publisher" "$STATE_DIR/gcloud_calls.log"
 grep -q "subscriptions add-iam-policy-binding dev~udmi_uufi+${SA_SLUG} --member=serviceAccount:${SA} --role=roles/pubsub.subscriber" "$STATE_DIR/gcloud_calls.log"
 
+# 3b. Pub/Sub verify via shared live probe driver (happy path + leak/silent-drop failures)
+echo "[]" > "$STATE_DIR/ps_queue.json"
+ps_verify_out=$(STUB_EXPECTED_AUD="uufi://my-proj/dev~udmi_uufi" bin/uufi_principal //pubsub/my-proj/dev verify "$SA" --timeout 5)
+grep -qF "PASS: Pub/Sub subscription topic, filter, and IAM isolation verified for '$SA'." <<<"$ps_verify_out"
+grep -qF "PASS: Authenticated config/udmi query succeeded" <<<"$ps_verify_out"
+grep -qF "PASS: Authenticated config/pointset request accepted" <<<"$ps_verify_out"
+grep -qF "PASS: Missing, forged, wrong-audience, and mismatched-principal probes were silently dropped." <<<"$ps_verify_out"
+[[ "$(jq 'length' "$STATE_DIR/ps_queue.json")" == "0" ]]
+
+echo "[]" > "$STATE_DIR/ps_queue.json"
+if STUB_EXPECTED_AUD="uufi://my-proj/dev~udmi_uufi" STUB_LEAK_TOKEN=1 bin/uufi_principal //pubsub/my-proj/dev verify "$SA" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected Pub/Sub verify to fail when reply leaks authToken" >&2
+    exit 1
+fi
+echo "[]" > "$STATE_DIR/ps_queue.json"
+if STUB_EXPECTED_AUD="uufi://my-proj/dev~udmi_uufi" STUB_REPLY_TO_INVALID="mismatch" bin/uufi_principal //pubsub/my-proj/dev verify "$SA" --timeout 5 >/dev/null 2>&1; then
+    echo "FAIL: expected Pub/Sub verify to fail when mismatched-principal probe receives a reply" >&2
+    exit 1
+fi
+
 bin/uufi_principal //pubsub/my-proj/dev create "$SA2"
 ps_list=$(bin/uufi_principal //pubsub/my-proj/dev list)
 grep -qx "$SA" <<<"$ps_list"
 grep -qx "$SA2" <<<"$ps_list"
+
+: > "$STATE_DIR/gcloud_calls.log"
 bin/uufi_principal //pubsub/my-proj/dev update "$SA2"
+if grep -qE "subscriptions (list|get-iam-policy)" "$STATE_DIR/gcloud_calls.log"; then
+    echo "FAIL: ps_update should not scan other subscriptions or old IAM members" >&2
+    exit 1
+fi
+
+: > "$STATE_DIR/gcloud_calls.log"
 bin/uufi_principal //pubsub/my-proj/dev delete "$SA2"
+if grep -qE "subscriptions (list|get-iam-policy)" "$STATE_DIR/gcloud_calls.log"; then
+    echo "FAIL: ps_delete should not scan other subscriptions or old IAM members" >&2
+    exit 1
+fi
+grep -q "topics remove-iam-policy-binding dev~udmi_uufi --member=serviceAccount:${SA2} --role=roles/pubsub.publisher" "$STATE_DIR/gcloud_calls.log"
+
 bin/uufi_principal //pubsub/my-proj/dev delete "$SA"
 [[ -z "$(bin/uufi_principal //pubsub/my-proj/dev list)" ]]
 

@@ -4,7 +4,7 @@
 # authentication test deployment in a GCP project.
 #
 
-UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+UDMI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 source "$UDMI_ROOT/etc/shell_common.sh"
 
 SA_ID_RE='^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
@@ -446,7 +446,7 @@ do_teardown() {
     log_step "Teardown complete for '${PROJECT_SPEC}' (note: '${TARGET_TOPIC}' was left intact)"
 }
 
-log_step "Starting bin/test_uufi_pubsub (spec='${PROJECT_SPEC}', action='${ACTION}', k8s_ns='${K8S_NS}', image_repo='${IMAGE_REPO}', udmis_sa='${UDMIS_SA_EMAIL}', client_sa='${CLIENT_SA}', signer_role='${SIGNER_ROLE}', audience='${AUDIENCE}')"
+log_step "Starting misc/bin/test_uufi_pubsub (spec='${PROJECT_SPEC}', action='${ACTION}', k8s_ns='${K8S_NS}', image_repo='${IMAGE_REPO}', udmis_sa='${UDMIS_SA_EMAIL}', client_sa='${CLIENT_SA}', signer_role='${SIGNER_ROLE}', audience='${AUDIENCE}')"
 
 case "$ACTION" in
     setup)    do_setup ;;
