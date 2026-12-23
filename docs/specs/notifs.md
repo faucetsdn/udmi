@@ -131,6 +131,7 @@ In UDMI, `state` messages are **sticky** (last-known-good state retained by the 
 
 ## Related Documentation
 
+- [UDMI Notifications Client Flow](udmi_notifs.md)
 - [Notifs Message & Schema Reference](../messages/notifs.md)
 - [Status Objects](../messages/status.md)
 - [Messages Overview](../messages/readme.md)
