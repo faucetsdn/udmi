@@ -57,7 +57,7 @@ named network in the device's `model_localnet.json` (under the
 
 The metadata values in the examples below map to the following complete Modbus URIs:
 
-*   **Network RTU Point**: `modbus://192.483.4.1/1/3/40001/1?type=INT16&border=MSB`
+*   **Network RTU Point**: `modbus://192.28.27.3/1/3/40001/1?type=INT16&border=MSB`
 *   **Network TCP Point**: `modbus://192.168.2.3:2833/1/3/40001/1?type=INT16&border=MSB`
 *   **`fan_status`**: `modbus://modbus_rtu_1/2/1/101?type=BOOLEAN`
 *   **`filter_differential_pressure`**: `modbus://localhost/2/4/30005?type=UINT32&worder=LWF&scale=0.01`
