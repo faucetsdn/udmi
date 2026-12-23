@@ -1,6 +1,7 @@
 package com.google.bos.udmi.service.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -12,6 +13,7 @@ import com.google.bos.udmi.service.support.EtcdDataProvider;
 import com.google.cloud.pubsub.v1.Publisher;
 import com.google.common.hash.Hashing;
 import com.google.pubsub.v1.PubsubMessage;
+import java.util.HashMap;
 import java.util.Map;
 import org.apache.commons.cli.CommandLine;
 import org.eclipse.paho.mqttv5.client.IMqttClient;
@@ -1283,6 +1285,198 @@ class MqttToPubSubBridgeTest {
     verify(mockPublisher, org.mockito.Mockito.timeout(5000)).publish(pubsubMessageCaptor.capture());
 
     return pubsubMessageCaptor.getValue().getAttributesMap();
+  }
+
+  @Test
+  void testSetupBridgeExtractsSubSetKeyOnlyForUploads() throws Exception {
+    IMqttClient mockMqttClient = mock(IMqttClient.class);
+    when(mockMqttClient.getClientId()).thenReturn("test-client");
+    Publisher mockPublisher = mock(Publisher.class);
+    when(mockPublisher.publish(any(PubsubMessage.class)))
+        .thenReturn(ApiFutures.immediateFuture("msg-789"));
+
+    new MqttToPubSubBridge().setupBridge(
+        mockMqttClient, mockPublisher, "/r/+/d/#", null, "zanzara", null, false);
+
+    ArgumentCaptor<MqttCallback> callbackCaptor =
+        ArgumentCaptor.forClass(MqttCallback.class);
+    verify(mockMqttClient).setCallback(callbackCaptor.capture());
+    MqttCallback callback = callbackCaptor.getValue();
+
+    MqttMessage uploadMsg = new MqttMessage("{\"event_no\":1,\"data\":\"AAAA\"}".getBytes());
+    uploadMsg.setId(801);
+    callback.messageArrived("/r/ZZ-TRI-FECTA/d/DSN-1/uploads/discovery/bacnet_trace", uploadMsg);
+
+    MqttMessage eventMsg = new MqttMessage("{\"version\":\"1.5.7\"}".getBytes());
+    eventMsg.setId(803);
+    callback.messageArrived("/r/ZZ-TRI-FECTA/d/DSN-1/events/pointset/gateway_sub", eventMsg);
+
+    ArgumentCaptor<PubsubMessage> msgCaptor = ArgumentCaptor.forClass(PubsubMessage.class);
+    verify(mockPublisher, org.mockito.Mockito.timeout(5000).times(2)).publish(msgCaptor.capture());
+    Map<String, Map<String, String>> bySubType = new HashMap<>();
+    for (PubsubMessage msg : msgCaptor.getAllValues()) {
+      Map<String, String> attrs = msg.getAttributesMap();
+      bySubType.put(attrs.get("subType"), attrs);
+    }
+
+    Map<String, String> uploadAttrs = bySubType.get("uploads");
+    assertEquals("uploads", uploadAttrs.get("subType"));
+    assertEquals("discovery", uploadAttrs.get("subFolder"));
+    assertEquals("bacnet_trace", uploadAttrs.get("subSetKey"));
+    assertEquals("DSN-1", uploadAttrs.get("deviceId"));
+    assertEquals("ZZ-TRI-FECTA", uploadAttrs.get("deviceRegistryId"));
+
+    Map<String, String> eventAttrs = bySubType.get("events");
+    assertEquals("events", eventAttrs.get("subType"));
+    assertEquals("pointset", eventAttrs.get("subFolder"));
+    assertFalse(eventAttrs.containsKey("subSetKey"));
+  }
+
+  @Test
+  void testSetupBridgeDropsDownloadsFailClosed() throws Exception {
+    for (boolean omitSubtype : new boolean[] {false, true}) {
+      IMqttClient mockMqttClient = mock(IMqttClient.class);
+      when(mockMqttClient.getClientId()).thenReturn("test-client");
+      Publisher mockPublisher = mock(Publisher.class);
+      when(mockPublisher.publish(any(PubsubMessage.class)))
+          .thenReturn(ApiFutures.immediateFuture("msg-sentinel"));
+
+      MqttToPubSubBridge bridge = new MqttToPubSubBridge();
+      try {
+        bridge.setupBridge(
+            mockMqttClient, mockPublisher, "/r/+/d/#", null, "zanzara", null, omitSubtype);
+
+        ArgumentCaptor<MqttCallback> callbackCaptor =
+            ArgumentCaptor.forClass(MqttCallback.class);
+        verify(mockMqttClient).setCallback(callbackCaptor.capture());
+        MqttCallback callback = callbackCaptor.getValue();
+
+        // QoS 0 downloads message must be dropped without publishing or calling ack
+        MqttMessage qos0Download = new MqttMessage("{\"data\":\"SECRET_0\"}".getBytes());
+        qos0Download.setQos(0);
+        qos0Download.setId(901);
+        callback.messageArrived(
+            "/r/ZZ-TRI-FECTA/d/DSN-1/downloads/blobset/tls_client_key", qos0Download);
+
+        // Misconfigured QoS 1 downloads message must be dropped, never published, AND ACKed
+        MqttMessage qos1Download = new MqttMessage("{\"data\":\"SECRET_1\"}".getBytes());
+        qos1Download.setQos(1);
+        qos1Download.setId(902);
+        callback.messageArrived(
+            "/r/ZZ-TRI-FECTA/d/DSN-1/downloads/blobset/tls_client_key", qos1Download);
+
+        // Channel-prefixed, double-slash, legacy, and UUFI downloads topics must also drop
+        String[] alternateDownloads = {
+            "/r/ZZ-TRI-FECTA/d/DSN-1/c/control/downloads/blobset/tls_client_key",
+            "/r/ZZ-TRI-FECTA/d/DSN-1//downloads/blobset/tls_client_key",
+            "/devices/DSN-1/downloads/blobset/tls_client_key",
+            "/uufi/r/ZZ-TRI-FECTA/d/DSN-1/c/downloads/blobset/tls_client_key"
+        };
+        for (int i = 0; i < alternateDownloads.length; i++) {
+          MqttMessage altMsg = new MqttMessage(("{\"data\":\"SECRET_ALT_" + i + "\"}").getBytes());
+          altMsg.setQos(1);
+          altMsg.setId(910 + i);
+          callback.messageArrived(alternateDownloads[i], altMsg);
+        }
+
+        // Legitimate non-downloads topics containing "downloads" must still be bridged
+        MqttMessage sentinelEvent = new MqttMessage("{\"ok\":true}".getBytes());
+        sentinelEvent.setQos(1);
+        sentinelEvent.setId(903);
+        callback.messageArrived(
+            "/r/ZZ-TRI-FECTA/d/DSN-1/events/pointset/downloads", sentinelEvent);
+
+        MqttMessage namedDeviceEvent = new MqttMessage("{\"ok\":2}".getBytes());
+        namedDeviceEvent.setQos(1);
+        namedDeviceEvent.setId(904);
+        callback.messageArrived("/r/downloads/d/downloads/events/pointset", namedDeviceEvent);
+      } finally {
+        bridge.shutdown();
+      }
+
+      // After bridge.shutdown(), all 24 worker threads have drained deterministically.
+      ArgumentCaptor<PubsubMessage> pubCaptor = ArgumentCaptor.forClass(PubsubMessage.class);
+      verify(mockPublisher, org.mockito.Mockito.times(2)).publish(pubCaptor.capture());
+      java.util.Set<String> publishedTopics = pubCaptor.getAllValues().stream()
+          .map(msg -> msg.getAttributesMap().get("mqttTopic"))
+          .collect(java.util.stream.Collectors.toSet());
+      assertEquals(
+          java.util.Set.of(
+              "/r/ZZ-TRI-FECTA/d/DSN-1/events/pointset/downloads",
+              "/r/downloads/d/downloads/events/pointset"),
+          publishedTopics);
+
+      verify(mockMqttClient, org.mockito.Mockito.never()).messageArrivedComplete(901, 0);
+      verify(mockMqttClient).messageArrivedComplete(902, 1);
+      for (int i = 0; i < 4; i++) {
+        verify(mockMqttClient).messageArrivedComplete(910 + i, 1);
+      }
+      verify(mockMqttClient).messageArrivedComplete(903, 1);
+      verify(mockMqttClient).messageArrivedComplete(904, 1);
+      assertEquals(0, bridge.getUnackedCount());
+    }
+  }
+
+  @Test
+  void testSetupBridgeOmitSubtypeSkipsUploadSubSetKey() throws Exception {
+    IMqttClient mockMqttClient = mock(IMqttClient.class);
+    when(mockMqttClient.getClientId()).thenReturn("test-client");
+    Publisher mockPublisher = mock(Publisher.class);
+    when(mockPublisher.publish(any(PubsubMessage.class)))
+        .thenReturn(ApiFutures.immediateFuture("msg-804"));
+
+    String uploadTopic = "/r/ZZ-TRI-FECTA/d/DSN-1/uploads/discovery/bacnet_trace";
+    new MqttToPubSubBridge().setupBridge(
+        mockMqttClient, mockPublisher, uploadTopic, null, "zanzara", null, true);
+
+    Map<String, String> attrs = publishedAttributes(mockMqttClient, mockPublisher, uploadTopic);
+    assertEquals("DSN-1", attrs.get("deviceId"));
+    assertEquals("ZZ-TRI-FECTA", attrs.get("deviceRegistryId"));
+    assertFalse(attrs.containsKey("subType"));
+    assertFalse(attrs.containsKey("subFolder"));
+    assertFalse(attrs.containsKey("subSetKey"));
+  }
+
+  @Test
+  void testSetupBridgeRejectsMalformedUploadSubSetKeyTopics() throws Exception {
+    IMqttClient mockMqttClient = mock(IMqttClient.class);
+    when(mockMqttClient.getClientId()).thenReturn("test-client");
+    Publisher mockPublisher = mock(Publisher.class);
+    when(mockPublisher.publish(any(PubsubMessage.class)))
+        .thenReturn(ApiFutures.immediateFuture("msg-805"));
+
+    new MqttToPubSubBridge().setupBridge(
+        mockMqttClient, mockPublisher, "/r/+/d/#", null, "zanzara", null, false);
+
+    ArgumentCaptor<MqttCallback> callbackCaptor =
+        ArgumentCaptor.forClass(MqttCallback.class);
+    verify(mockMqttClient).setCallback(callbackCaptor.capture());
+    MqttCallback callback = callbackCaptor.getValue();
+
+    String emptySubFolder = "/r/ZZ-TRI-FECTA/d/DSN-1/uploads//bacnet_trace";
+    String fourSegments = "/r/ZZ-TRI-FECTA/d/DSN-1/uploads/discovery/bacnet_trace/extra";
+    String trailingSlash = "/r/ZZ-TRI-FECTA/d/DSN-1/uploads/discovery/bacnet_trace/";
+    String[] malformedTopics = {emptySubFolder, fourSegments, trailingSlash};
+    for (int i = 0; i < malformedTopics.length; i++) {
+      MqttMessage msg = new MqttMessage("{\"event_no\":1}".getBytes());
+      msg.setId(810 + i);
+      callback.messageArrived(malformedTopics[i], msg);
+    }
+
+    ArgumentCaptor<PubsubMessage> msgCaptor = ArgumentCaptor.forClass(PubsubMessage.class);
+    verify(mockPublisher, org.mockito.Mockito.timeout(5000).times(3)).publish(msgCaptor.capture());
+    Map<String, Map<String, String>> byTopic = new HashMap<>();
+    for (PubsubMessage msg : msgCaptor.getAllValues()) {
+      Map<String, String> attrs = msg.getAttributesMap();
+      byTopic.put(attrs.get("mqttTopic"), attrs);
+    }
+
+    assertFalse(byTopic.get(emptySubFolder).containsKey("subSetKey"));
+    assertFalse(byTopic.get(emptySubFolder).containsKey("subFolder"));
+    assertFalse(byTopic.get(fourSegments).containsKey("subSetKey"));
+    assertEquals("discovery", byTopic.get(fourSegments).get("subFolder"));
+    assertFalse(byTopic.get(trailingSlash).containsKey("subSetKey"));
+    assertEquals("discovery", byTopic.get(trailingSlash).get("subFolder"));
   }
 }
 
