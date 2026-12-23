@@ -45,7 +45,7 @@ to do anything other than specify the correct `subFolder` postfix of the MQTT to
     (`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`).
 * **`authToken`**: Optional short-lived compact `RS256` JWT string (at most 1024 ASCII bytes)
   authenticating `principal` on all inbound UUFI messages (including `config/udmi` readiness
-  queries). Signed by the client (see [UUFI Server Authentication](../specs/uufi_auth.md)),
+  queries). Signed by the client (see [UUFI Authentication](../specs/uufi_auth.md)),
   stripped on ingress, and never emitted on outbound envelopes.
 * **`transactionParts`**: Optional positive decimal integer string matching `^[1-9][0-9]*$` (for
   example, `"2"`) declaring the total number of distinct parts grouped under the same immutable

@@ -1,400 +1,408 @@
-[**UDMI**](../../) / [**Docs**](../) / [**Specs**](./) / [UUFI Server Authentication](#)
+[**UDMI**](../../) / [**Docs**](../) / [**Specs**](./) / [UUFI Authentication](#)
 
-# UUFI Server Authentication
+# UUFI Authentication
 
-This document describes how UDMIS and its messaging layer authenticate inbound
-UUFI callers on the server side using cached, client-signed `RS256` JWTs. For the
-external, client-facing wire contract, see the [UUFI specification](uufi.md).
+This document is the external authentication and onboarding guide for clients
+connecting to the Unified UDMI Functional Interface (UUFI) over GCP Pub/Sub or
+MQTT/MQTTS. For connection URIs, message framing, and channel semantics, see the
+[UUFI specification](uufi.md). For UDMI operator configuration and provisioning,
+see [UUFI Server](uufi_server.md).
 
-## Why UDMIS uses client-signed JWTs
+## How UUFI authentication works
 
-Neither GCP Pub/Sub nor a shared MQTT topic tells UDMIS which caller published a
-message. On GCP Pub/Sub, `roles/pubsub.publisher` on the shared inbound topic is
-a binary check: it allows publishing to the topic, does not forward the caller's
-IAM identity to subscribers, and cannot restrict what a caller writes into
-`attributes.principal`. On its own, `principal` is self-asserted and cannot be
-trusted.
+Neither GCP Pub/Sub nor a shared MQTT topic tells UDMI which caller published a
+message. On GCP Pub/Sub, `roles/pubsub.publisher` on the shared inbound topic
+only checks whether a caller may publish at all; it does not forward the
+caller's IAM identity to subscribers and cannot constrain `attributes.principal`.
+Without cryptographic proof, `principal` is self-asserted and cannot be trusted.
 
-Each UUFI client therefore signs a compact, short-lived `RS256` JWT with its own
-asymmetric key, caches it in memory, and attaches it as `authToken` on every
-inbound message. UDMIS verifies the JWT locally against cached public keys.
+Every UUFI client therefore signs a short-lived `RS256` JWT using its own
+asymmetric key, caches the JWT in memory, and attaches it as `authToken` on
+every inbound message. UDMI verifies the signature and claims locally against
+cached public keys.
 
-In essence, **UDMIS never mints tokens, never holds signing keys, and stores no
-session state**. In GCP production, private keys stay inside Google's managed
-IAM service (no exported key files and no shared secret injected into UDMIS
-replicas), so any UDMIS replica can verify any inbound request independently.
-
-## High-level flow
+In essence, **clients sign their own short-lived tokens, and UDMI never mints
+tokens, never holds client private keys, and stores no session state**.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant C as UUFI Client
-    participant K as Signer
-    participant S as UDMIS
+    participant K as Client Signer
+    participant S as UDMI System
     participant J as Public JWKS
 
-    Note over C,K: 1. Mint and cache
-    C->>K: signJwt (iss, aud, iat, exp)
-    K-->>C: signedJwt
+    Note over C,K: 1. Sign and cache JWT
+    C->>K: Sign claims (iss, aud, iat, exp)
+    K-->>C: Compact RS256 JWT
 
-    Note over C,J: 2. Authenticated requests
+    Note over C,J: 2. Send authenticated requests
     C->>S: Request + authToken
-    S->>J: Fetch JWKS (cache miss)
+    S->>J: Fetch public keys (cache miss)
     J-->>S: Public RSA keys
     Note over S: Verify, strip, authorize
     S-->>C: Reply (no authToken)
 
-    Note over C,K: 3. Refresh (50% TTL + jitter)
-    C->>K: signJwt (fresh iat, exp)
-    K-->>C: New signedJwt (swap)
+    Note over C,K: 3. Proactive refresh (50% TTL + jitter)
+    C->>K: Sign fresh JWT
+    K-->>C: New JWT (atomic swap)
 
     Note over C,S: 4. Expired token recovery
-    C->>S: Request (expired)
+    C->>S: Request (expired authToken)
     S-->>C: 500 system.auth.fail
-    Note over C: Refresh and retry
+    Note over C: Mint fresh JWT and retry
 ```
 
-*Server-side authentication flow. Public-key fetches occur only on cache expiry
-or a rate-limited unknown `kid`, not per request. Broadcasts (no `principal`)
-bypass private channels and are not shown.*
+*End-to-end UUFI request-reply authentication flow. UDMI fetches public keys
+only on cache expiry or a rate-limited unknown `kid`, never on every request.
+Unsolicited system broadcasts (which still travel on the channel, sent without a
+`principal` or `authToken` field) are not shown here.*
 
-Every inbound UUFI message — including `config/udmi` readiness queries, resource
-queries, scoped config writes, and scoped deletes — must carry a valid
-`authToken` bound to its `principal`. `schema/config_udmi.json` is unchanged,
-and `authToken` is never emitted on outbound messages.
+Authentication is always on across both transports, including local
+development. Every inbound message — including the `config/udmi` readiness
+query, resource queries, scoped config writes, and scoped deletes — must carry a
+valid `authToken` bound to its `principal`. Outbound replies and broadcasts
+never contain `authToken`.
 
-## Canonical principal and transport slug
+## Principal identity and transport slug
 
 Every UUFI `principal` identifies a backend service or infrastructure component,
-never a human end user. At UUFI ingress, `UufiAuthenticator.isCanonicalPrincipal`
-enforces a strict lowercase format of 1 to 128 characters:
+never a human end user. UDMI enforces a lowercase format of 1 to 128 characters
+at UUFI ingress:
 
-* **GCP service account email (required on GCP Pub/Sub; supported on MQTT):**
-  Lowercase email ending in `.gserviceaccount.com`, matching
-  `^[a-z0-9][a-z0-9._-]*@([a-z0-9]|[a-z0-9][a-z0-9-]*[a-z0-9])(\.([a-z0-9]|[a-z0-9][a-z0-9-]*[a-z0-9]))*\.gserviceaccount\.com$`
-  (for example, `app@client-proj.iam.gserviceaccount.com`).
-* **Lowercase `snake_case` identifier (local or offline MQTT only):** Matches
-  `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` (for example, `gummi_prod`,
-  `building_orchestrator`, or `site_trigger`).
+* **GCP service account email:** A lowercase email address ending in
+  `.gserviceaccount.com` (for example, `app@client-proj.iam.gserviceaccount.com`
+  or `telemetry-sync@prod-iot.iam.gserviceaccount.com`). Required on GCP Pub/Sub
+  and supported on MQTT.
+* **Lowercase `snake_case` identifier:** Lowercase letters, digits, and single
+  underscores starting with a letter (for example, `gummi_prod`,
+  `building_orchestrator`, or `site_trigger`). Supported on local or offline
+  MQTT.
 
 Uppercase letters, `~`, `/`, `+`, `#`, `%`, whitespace, and control characters
-are rejected in both formats.
+are rejected.
 
-Because `@` is not valid in all transport identifiers, UDMIS maps `@` to `~` to
-form a reversible, collision-free transport slug (for example,
-`app~client-proj.iam.gserviceaccount.com`). `UufiAuthenticator.toSlug` and
-`UufiAuthenticator.fromSlug` perform this conversion and reject invalid inputs.
+Because `@` is not valid in every transport identifier, UDMI replaces `@` with
+`~` to form a reversible transport slug (`{slug}`).
 
-The shared `schema/envelope.json` intentionally keeps a broader `principal`
-pattern so the internal reflector (`ReflectProcessor`) can continue using its
-existing instance identifiers.
-
-## Transport isolation
-
-Because a cached JWT is a bearer token (not bound to a single message body), the
-messaging layer must stop clients from reading another client's inbound
-`authToken` and from forging system replies. All non-loopback deployments must
-run over TLS.
-
-| Aspect | MQTT (Mosquitto) | GCP Pub/Sub |
+| Context | Format | Example |
 | :--- | :--- | :--- |
-| Allowed principals | GCP service account emails or `snake_case` IDs | GCP service account emails only |
-| Inbound requests | `/uufi/p/{slug}/...` (carries `authToken`) | `{prefix}udmi_uufi` (client publish-only; carries `authToken`) |
-| Private replies | `/uufi/p/{slug}/...` (no `authToken`) | `{prefix}udmi_uufi_out` via `{prefix}udmi_uufi+{slug}` (never carries tokens) |
-| Shared broadcasts | `/uufi/r/#` and `/uufi/c/#` (read-only) | `{prefix}udmi_uufi_out` (same subscription, no `principal` attribute) |
-| Subscription filter | Topic prefix ACL per role `uufi_p_{slug}` | `attributes.principal = "<principal>" OR NOT attributes:principal` |
-| Client access control | Dynamic security: publish/subscribe only on own `/p/{slug}/#`, subscribe on `/r/#` and `/c/#` | `roles/pubsub.publisher` on inbound topic; `roles/pubsub.subscriber` on own subscription; no IAM on outbound topic |
+| `envelope.principal` and JWT `iss` | `<principal>` | `app@client-proj.iam.gserviceaccount.com` |
+| Pub/Sub subscription filter | `attributes.principal = "<principal>"` | `attributes.principal = "app@client-proj.iam.gserviceaccount.com"` |
+| Pub/Sub subscription name | `{prefix}{topic}+{slug}` | `udmi_uufi+app~client-proj.iam.gserviceaccount.com` |
+| MQTT broker username | `{slug}` | `app~client-proj.iam.gserviceaccount.com` |
+| MQTT private topic prefix | `[/{prefix}]/uufi/p/{slug}/...` | `/uufi/p/app~client-proj.iam.gserviceaccount.com/...` |
 
-Two server-side routing rules enforce this separation:
+For a `snake_case` identifier such as `building_orchestrator`, `{slug}` has no
+`@` to replace, so the MQTT username is `building_orchestrator` and the private
+topic prefix is `/uufi/p/building_orchestrator/...`.
 
-* **MQTT topic binding (`SimpleMqttPipe`):** On ingress, the pipe reads
-  `principal` strictly from the `/uufi/p/{slug}/` topic segment and does not
-  copy it from the JSON body. This lets `UufiIngressProcessor` reject messages
-  sent to shared broadcast topics or carrying a mismatched envelope `principal`.
-  On egress, frames with a `principal` go to `/uufi/p/{slug}/...`; frames
-  without one go to the shared broadcast topics. The shared `uufi` role in
-  `bin/start_mosquitto` grants only `subscribePattern` on `/uufi/r/#` and
-  `/uufi/c/#` (never `/uufi/#`). Clients must publish with `retain = false` and
-  ignore self-echoes where `source != "udmis"`.
-* **Pub/Sub topic split (`udmis/etc/prod_pod.json`):** UDMIS reads from
-  `${UDMI_PREFIX}udmi_uufi-udmis` and publishes both replies
-  (`flows.uufi.side_id`) and broadcasts (`flows.uufi_stream.send_id`) to
-  `${UDMI_PREFIX}udmi_uufi_out`. Splitting inbound and outbound topics keeps
-  clients from reading other clients' inbound `authToken` values and from
-  publishing spoofed `source: "udmis"` replies. Because `{prefix}udmi_uufi_out`
-  never carries tokens, per-principal filtered subscriptions are **not** in the
-  inbound authentication path; they provide reply confidentiality and routing.
+The shared `schema/envelope.json` permits a broader `principal` syntax for
+internal reflector envelopes, but UUFI ingress always enforces the formats
+above.
 
-### GCP IAM ownership
+## Client onboarding
 
-Signing permissions live in the **client** project, not in the UDMI project:
+Onboarding differs by whether the client authenticates with a GCP service
+account (using Google-managed keys) or supplies its own RSA public key.
 
-| Project | Required configuration |
-| :--- | :--- |
-| Client project | Enable `iamcredentials.googleapis.com`. Grant `iam.serviceAccounts.signJwt` (prefer a custom role with only `signJwt`, or `roles/iam.serviceAccountTokenCreator`) on the client service account resource itself to that service account (or its impersonator). Bind on the single service account, never at the project level. |
-| UDMI project | No `signJwt` or `TokenCreator` permissions. Grant only `roles/pubsub.publisher` on `{prefix}udmi_uufi` and `roles/pubsub.subscriber` on `{prefix}udmi_uufi+{slug}`. |
-| UDMIS to client project | No cross-project IAM required. Google serves each service account's public `JWKS` publicly over HTTPS. |
+| Step | GCP service account client | Client supplying a public key |
+| :--- | :--- | :--- |
+| **What you supply to the UDMI operator** | Your service account email only (never export a private key JSON file or static public key) | Your `principal` **and** your RSA public key (`PEM`, ≥ 2048-bit) |
+| **Where the private key lives** | Inside Google-managed Cloud IAM (never leaves Google) | Exclusively on the client (never sent to UDMI) |
+| **How UDMI obtains your public key** | Automatically over HTTPS from Google's public `JWKS` endpoint | Registered out of band by the UDMI operator into UDMI's public key store |
+| **What the UDMI operator returns to you** | Transport connection details (inbound Pub/Sub topic and reply subscription `{prefix}udmi_uufi+{slug}`, or MQTT broker host, port, TLS/credentials, and topic prefix), canonical `aud`, and `max_ttl` | Same transport connection details, canonical `aud`, and `max_ttl`, plus the registered `kid` for your supplied public key |
 
-### Pub/Sub IAM access restrictions
+### Onboarding a GCP service account client
 
-These restrictions apply only to `{prefix}udmi_uufi` and
-`{prefix}udmi_uufi_out`; other Pub/Sub topics in the project are unaffected.
-Because subscription filters are immutable after creation, per-subscription IAM
-(managed via Terraform) maintains isolation as long as four rules hold:
+Signing permissions belong in the **client's** GCP project, never in the UDMI
+project.
 
-* **Resource-level bindings only:** Because Cloud IAM is additive, only UDMIS
-  administrators (already inside UDMIS's trust boundary) should hold project- or
-  folder-level `roles/pubsub.subscriber`, `roles/pubsub.editor`,
-  `roles/pubsub.admin`, `roles/editor`, or `roles/owner`. Client service
-  accounts and non-admin human users must receive resource-level bindings only
-  (or be excluded with IAM Deny policies on the UUFI topics and subscriptions),
-  because inherited subscriber access exposes inbound `authToken` values on
-  `{prefix}udmi_uufi-udmis` and lets callers read or consume another principal's
-  replies.
-* **No `attachSubscription` on either topic:** Clients (including cross-project
-  clients) must not hold `pubsub.topics.attachSubscription` on
-  `{prefix}udmi_uufi` or `{prefix}udmi_uufi_out`, which would allow attaching
-  an unfiltered subscription. Grant cross-project clients
-  `roles/pubsub.subscriber` only on a filtered subscription provisioned by
-  UDMIS-side Terraform.
-* **Publish-only inbound topic:** Inbound requests carry live `authToken`
-  values, so clients must hold only `roles/pubsub.publisher` on
-  `{prefix}udmi_uufi` with no read or attach access to `{prefix}udmi_uufi` or
-  `{prefix}udmi_uufi-udmis`.
-* **No unfiltered catch-all sinks on inbound:** Any unfiltered monitoring,
-  debug, or data lake subscription on `{prefix}udmi_uufi` observes live bearer
-  tokens and must be excluded or restricted to the same trust level as UDMIS. On
-  `{prefix}udmi_uufi_out`, broadcast-only consumers must filter on
-  `NOT attributes:principal` (or consume from a separate broadcast-only topic)
-  to avoid reading private unicast replies.
+1. **Enable the IAM Credentials API** (`iamcredentials.googleapis.com`) in the
+   client project.
+2. **Grant `iam.serviceAccounts.signJwt` on the client service account resource
+   itself** to that service account (or to the workload/caller impersonating it).
+   Prefer a custom role containing only `iam.serviceAccounts.signJwt` when
+   policy allows; `roles/iam.serviceAccountTokenCreator` also grants `signJwt`
+   but is broader. Never bind this role at the project level.
+3. **Give only the service account email** to the UDMI operator. The UDMI
+   operator grants your service account publish access on `{prefix}udmi_uufi`
+   and pull access on `{prefix}udmi_uufi+{slug}`, and adds your email to the
+   deployment's allowed principals list. No cross-project IAM from UDMI back to
+   the client project is needed because Google serves each service account's
+   public `JWKS` over HTTPS.
 
-## Token format and signing
+### Onboarding with a supplied public key
+
+Clients that do not sign through Google IAM generate and hold their own RSA key
+pair and register the public key with the UDMI operator (currently supported for
+`snake_case` principals over MQTT/MQTTS).
+
+1. **Generate an RSA-2048 (or larger) key pair on the client.** RSA-2048 is
+   recommended because larger keys reduce headroom under the 1,024-byte
+   `authToken` limit:
+
+   ```bash
+   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out my_service.key
+   openssl pkey -in my_service.key -pubout -out my_service.pub
+   ```
+
+   Clients using this repository can alternatively run
+   `python3 -m udmi.common.uufi_auth keygen <key_dir> my_service`, which writes
+   `my_service.key` and `my_service.pub` and prints the public `JWK` JSON
+   (including its `kid`).
+
+2. **Supply only the public key `PEM` to the UDMI operator.** Deliver
+   `my_service.pub` (`-----BEGIN PUBLIC KEY-----`, `SubjectPublicKeyInfo`
+   format, RSA ≥ 2048 bits) along with your `principal` over an authenticated
+   out-of-band channel. Never transmit `my_service.key`; UDMI rejects private
+   key `PEM` files and any `JWK` containing private key fields (`d`, `p`, `q`, `dp`,
+   `dq`, `qi`, `oth`).
+
+3. **Match the `kid` header to the registered public key.** UDMI assigns `kid`
+   as the first **40 lowercase hex characters** of the SHA-256 hash of the
+   canonical RFC 7638 RSA `JWK` JSON (sorted keys, compact ASCII, no spaces):
+
+   ```text
+   {"e":"<base64url(e)>","kty":"RSA","n":"<base64url(n)>"}
+   ```
+
+   Here `n` (modulus) and `e` (public exponent) are unsigned big-endian byte
+   strings encoded with base64url (without `=` padding). You can compute this
+   `kid` directly, print it with
+   `python3 -m udmi.common.uufi_auth pem-to-jwk my_service.pub`, or confirm the
+   registered value from the operator. Your JWT header `kid` must match an
+   active `kid` registered for your principal.
+
+4. **Receive transport credentials and audience from the operator.** The
+   operator creates your isolated client credentials, scoped ACLs, and public
+   key entry, and returns your connection details, canonical `aud`, registered
+   `kid`, and `max_ttl`.
+
+### Rotating keys without downtime (supplied public keys)
+
+UDMI stores multiple active public keys per principal keyed by `kid`, so clients
+using supplied public keys can rotate keys with zero downtime:
+
+1. Generate a new RSA-2048 key pair (`new.key`, `new.pub`) on the client and
+   send `new.pub` to the UDMI operator.
+2. Wait for the operator to register `new.pub` alongside the existing key. UDMI
+   immediately accepts tokens signed by either active `kid`.
+3. Switch the client to sign new JWTs with `new.key` and its new `kid`.
+4. After all tokens signed with the old key expire (at least `ttl + 30s`), ask
+   the operator to remove the old `kid`.
+
+For GCP service accounts, Google rotates managed signing keys automatically and
+UDMI refreshes Google's public `JWKS` on demand.
+
+## Transport connection and wire framing
+
+Because a cached JWT is a bearer token (not bound to one message body), the
+transport layer prevents clients from reading another client's inbound
+`authToken` or forging system replies. All non-loopback connections must run
+over TLS with strict server certificate verification.
+
+| Aspect | GCP Pub/Sub (`pubsub://`) | MQTT / MQTTS (`mqtt://`, `mqtts://`) |
+| :--- | :--- | :--- |
+| **Connection URI** | `pubsub://[user@]project[/topic]` (`:port` prohibited) | `mqtts://[user[:password]@]host[:port][/prefix]` (or `mqtt://` on loopback) |
+| **Allowed principals** | GCP service account emails only | GCP service account emails or `snake_case` IDs |
+| **Inbound requests** | Publish to `{prefix}udmi_uufi` (publish-only) | Publish to `[/{prefix}]/uufi/p/{slug}/...` (`retain = false`) |
+| **Private replies** | Pull from provisioned subscription `{prefix}udmi_uufi+{slug}` | Subscribe to `[/{prefix}]/uufi/p/{slug}/#` |
+| **Shared broadcasts** | Delivered on the same subscription (`principal` absent) | Subscribe to `[/{prefix}]/uufi/r/#` and `[/{prefix}]/uufi/c/#` (read-only) |
+| **Where `authToken` goes** | `PubsubMessage.attributes["authToken"]` (body in `data`) | Root JSON wrapper `"authToken"` (body under `"content"`) |
+| **Broker/IAM isolation** | Publish-only on `{prefix}udmi_uufi`; pull-only on `{prefix}udmi_uufi+{slug}` | Per-principal role granting publish/subscribe only on own `/p/{slug}/#` and subscribe on `/r/#` and `/c/#` |
+
+Follow four transport rules in your client:
+
+* **Pub/Sub single consumer:** Your operator provisions
+  `{prefix}udmi_uufi+{slug}` filtered to your `principal` and shared broadcasts
+  (`attributes.principal = "<principal>" OR NOT attributes:principal`). Because
+  it is a competing-consumer subscription, run a single consumer pod per Pub/Sub
+  principal so replies return to the process awaiting that `transactionId`.
+* **MQTT non-retained publishes:** Always publish inbound MQTT messages with
+  `retain = false` so the broker never caches a live `authToken`.
+* **MQTT self-echo filtering:** Because `[/{prefix}]/uufi/p/{slug}/#` is
+  bidirectional, the broker echoes your own inbound publishes back to your
+  subscriber. Ignore every frame where `source != "udmis"`.
+* **MQTT topic and principal match:** On MQTT, UDMI derives the transport
+  principal from the `/uufi/p/{slug}/` topic path and rejects messages published
+  to shared broadcast topics or whose `envelope.principal` does not match
+  `{slug}`. Never subscribe to a blanket `[/{prefix}]/uufi/#` wildcard.
+
+## Building and signing `authToken`
 
 Every inbound `authToken` is a standard three-segment compact `JWS` (RFC 7515 /
-RFC 7519), encoded as ASCII and at most 1,024 bytes (matching `maxLength: 1024`
-in `schema/envelope.json` and GCP Pub/Sub's 1,024-byte attribute value limit).
+RFC 7519) encoded as printable ASCII and at most **1,024 bytes** (matching
+`maxLength: 1024` in `schema/envelope.json` and GCP Pub/Sub's 1,024-byte
+attribute value cap).
+
+### JWT header and claims
 
 | Part | Field | Requirement |
 | :--- | :--- | :--- |
-| Header | `alg` | Must be `"RS256"` (RSA-2048 with SHA-256). Any other algorithm (including `none`) is rejected. |
-| Header | `typ` | `"JWT"` (set automatically by `signJwt`). |
-| Header | `kid` | Required key identifier matching an active key for the principal. |
+| Header | `alg` | Must be `"RS256"` (RSA with SHA-256). Any other algorithm (including `none`) is rejected. |
+| Header | `typ` | `"JWT"` (set automatically by `signJwt`; if present, must equal `"JWT"`). |
+| Header | `kid` | Required 40-character lowercase hex key identifier matching an active public key for the principal (for example, `"2a25291b8e0834599e61b2132453a604fd62d8fd"`). Set automatically by `signJwt` for GCP service accounts; equals the registered SHA-256 RFC 7638 thumbprint for supplied keys. |
 | Payload | `iss` | Required canonical `principal`; must equal `envelope.principal`. |
-| Payload | `aud` | Required deployment-scoped audience: `uufi://{project}/{prefix}{topic}` (Pub/Sub) or `uufi://{deployment}` (MQTT). |
-| Payload | `iat` | Required integer Unix epoch seconds when issued. |
+| Payload | `aud` | Required deployment-scoped audience string (see below). |
+| Payload | `iat` | Required integer Unix epoch seconds when issued (`iat <= now + 30s`). |
 | Payload | `exp` | Required integer Unix epoch seconds when expiring (`0 < exp - iat <= max_ttl`). |
 
-Clients should omit `sub` (since `iss` carries the canonical `principal`) and
-extra custom claims. With RSA-2048 (342-character signature), a ~103-character
-header, and minimal claims (~200–267 characters for up to an 85-byte service
-account email and 60-byte `aud`), a token is roughly 650–715 bytes — well under
-the 1,024-byte Pub/Sub attribute limit.
+Example decoded header and payload for a 5-minute token:
 
-* **GCP service accounts:** Clients sign the claims payload using the standard
-  GCP IAM Service Account Credentials API (`signJwt`) with the service account's
-  Google-managed key (no exported key files).
-* **Local or offline MQTT (`snake_case` principals):** Clients sign the exact
-  same JWT format and claims in-process using their own RSA-2048 private key.
-  UDMIS verifies against admin-provisioned public keys stored in UDMIS.
+```json
+// Header
+{"alg": "RS256", "typ": "JWT", "kid": "2a25291b8e0834599e61b2132453a604fd62d8fd"}
 
-### Token lifetime, overlap, and renewal
+// Payload
+{
+  "iss": "my_service",
+  "aud": "uufi://bridgehead",
+  "iat": 1798037000,
+  "exp": 1798037300
+}
+```
 
-* **Configurable lifetime (< 1 hour):** Clients configure a token lifetime in
-  minutes, strictly under 1 hour (recommended default: 5 minutes / 300 seconds).
-* **Server-enforced `max_ttl`:** Because `signJwt` permits `exp` up to 12 hours
-  and the client sets `iat` and `exp`, UDMIS enforces a configurable `max_ttl`
-  strictly under 3,600 seconds (recommended default: 15 minutes / 900 seconds).
+Omit `sub` (since `iss` carries the canonical `principal`) and extra custom
+claims. With RSA-2048 (342-character signature), a ~103-character header, and
+minimal claims (~200–267 characters for up to an 85-byte service account email
+and 60-byte `aud`), a token is ~650–715 bytes — leaving 300+ bytes of headroom
+under the 1,024-byte ceiling.
+
+### Canonical audience (`aud`)
+
+Each deployment enforces one exact `aud` string so a token signed for one
+environment cannot be replayed against another:
+
+* **GCP Pub/Sub:** `uufi://{udmis_project}/{prefix}{topic}`, where
+  `{udmis_project}` is the **UDMIS deployment's** GCP project hosting the
+  inbound topic, not the client's project (for example,
+  `uufi://udmis-prod-proj/udmi_uufi` or
+  `uufi://udmis-prod-proj/dev~udmi_uufi`).
+* **MQTT:** `uufi://{deployment}` (for example, `uufi://local` for local
+  development or `uufi://bridgehead`).
+
+### Signing methods
+
+* **GCP service accounts (`signJwt`):** Call the IAM Credentials REST endpoint
+  directly:
+
+  ```text
+  POST https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{principal}:signJwt
+  Body: {"payload": "{\"iss\":\"...\",\"aud\":\"...\",\"iat\":...,\"exp\":...}"}
+  ```
+
+  Call `:signJwt` directly rather than helpers that invoke `:signBlob` (such as
+  `google.auth.iam.Signer`) so your service account only needs
+  `iam.serviceAccounts.signJwt`. The response returns `{"signedJwt": "..."}`
+  with `alg: "RS256"`, `typ: "JWT"`, and Google's active `kid` populated.
+* **Supplied public keys (local RSA signing):** Encode the header and payload as
+  base64url (without `=` padding), sign `<header_b64>.<payload_b64>` using RSA
+  `PKCS#1 v1.5` with SHA-256, and append `.<signature_b64>`. Python clients in
+  this repository can reuse `CachedUufiJwtProvider` from `udmi.common.uufi_auth`
+  (configured with `UUFI_AUTH_AUDIENCE`, `UUFI_SIGNING_KEY`, and
+  `UUFI_AUTH_TTL_SEC`), or mint a single token via
+  `python3 -m udmi.common.uufi_auth sign --principal <p> --audience <aud> --signing-key <priv.pem> --ttl 300`.
+
+### Lifetime, caching, and proactive refresh
+
+* **Client lifetime (< 1 hour):** Configure a token lifetime strictly under 3,600
+  seconds (recommended default: **300 seconds / 5 minutes**).
+* **Server-enforced `max_ttl`:** Because `signJwt` permits lifetimes up to 12
+  hours and the client sets `iat` and `exp`, UDMI enforces a configurable
+  `max_ttl` strictly under 3,600 seconds (default: **900 seconds / 15 minutes**).
   Tokens with `exp <= iat` or `exp - iat > max_ttl` are rejected as `INVALID`.
-* **Clock skew:** UDMIS allows ±30 seconds of skew on `iat` and `exp` (so a
-  5-minute token has an effective maximum lifetime of ~5 minutes 30 seconds).
-* **Proactive refresh and overlap:** Multiple unexpired JWTs for the same
-  `principal` are valid simultaneously. Active clients compute refresh timing
-  from `iat` and `exp`, refresh at **50% of the lifetime plus small random
-  jitter** (~2.5 minutes for a 5-minute token, avoiding thundering herds after
-  restarts), and swap the cached token atomically in memory. Idle clients may
-  refresh lazily before publishing once past 50% of the lifetime.
-* **Operational trade-offs:** At a 5-minute lifetime and 50% refresh, each
-  active client makes ~24 `signJwt` calls per hour (100 principals is ~0.67
-  requests per second). An `iamcredentials.googleapis.com` outage longer than
-  the remaining lifetime blocks refreshes until recovery, and a UDMIS outage or
+* **Clock skew:** Keep client and server clocks within **±30 seconds** (UDMI
+  accepts `iat <= now + 30s` and `now <= exp + 30s`).
+* **Refresh at 50% lifetime + jitter:** Compute refresh timing from the cached
+  token's `iat` and `exp` rather than a fixed timer. Active clients should
+  refresh at **50% of the lifetime plus 0–5% random jitter** (~2.5 minutes for a
+  5-minute token, avoiding synchronized bursts after restarts) and swap the
+  cached token atomically in memory. Idle clients may refresh lazily before
+  publishing once past 50% of the lifetime.
+* **Concurrent overlap:** Multiple unexpired JWTs for the same `principal` are
+  valid simultaneously, so in-flight requests continue smoothly across refreshes.
+* **Operational trade-offs:** At a 5-minute lifetime and 50% refresh, each active
+  client makes ~24 `signJwt` calls per hour (100 principals is ~0.67 requests
+  per second). An `iamcredentials.googleapis.com` outage longer than the
+  remaining lifetime blocks refreshes until recovery, and a UDMI outage or
   Pub/Sub backlog longer than the lifetime causes queued requests to fail with
-  `system.auth.fail` (clients must refresh with backoff and jitter rather than
-  treating expiry as fatal).
+  `system.auth.fail`.
 
-## Public-key resolution and caching
+## Verification outcomes and client error handling
 
-UDMIS resolves public keys from one of two sources based on the principal format,
-and never falls back between them:
+UDMI checks authentication on every inbound UUFI message before schema
+validation, authorization, or dispatch, and strips `authToken` immediately upon
+receipt. Verification yields one of three outcomes:
 
-* **GCP service account:**
-  `https://www.googleapis.com/service_accounts/v1/metadata/jwk/{principal}`,
-  fetched over HTTPS. UDMIS must build this URL strictly from the validated,
-  allowed `principal` and never from a URL inside the JWT. Registration records
-  only the service account email, never a static public-key snapshot, because
-  Google rotates system-managed keys automatically.
-* **Local or offline MQTT `snake_case` principal:** Admin-provisioned public
-  keys stored in UDMIS (no outbound network call), registered or updated by a
-  trusted administrator over an authenticated path outside normal client UUFI
-  (for example, `bin/uufi_principal`, Terraform/`ConfigMap`, or a shared store
-  such as etcd). The backing store is a deployment detail and must be shared
-  across replicas in multi-pod deployments. UDMIS accepts public keys only
-  (RSA ≥ 2048-bit, rejecting private keys) and should audit-log key additions
-  and removals.
-
-Three caching rules prevent abuse and support zero-downtime rotation:
-
-* **Allowed-principal check before fetch:** UDMIS checks that `principal` is in
-  its configured allowed-principals set *before* issuing any outbound `JWKS`
-  request, so spoofed `principal` values cannot trigger unbounded HTTP fetches.
-* **Bounded caching:** Each replica caches each principal's public keys in
-  memory, honoring HTTP `Cache-Control` `max-age` (with a bounded default and
-  cap) for Google `JWKS`, and using a bounded cache lifetime for
-  admin-provisioned keys so revocations propagate promptly across replicas.
-* **Multi-`kid` and unknown-`kid` refresh:** Both sources keep multiple active
-  keys keyed by `kid` per principal so overlapping rotations succeed with zero
-  downtime (for admin-provisioned keys: add the new key, switch the client,
-  remove the old key). On an unknown `kid`, UDMIS triggers at most one refresh
-  per principal per cool-down interval (for example, 60 seconds) and rejects the
-  token as `INVALID` if the `kid` is still absent.
-
-## Ingress enforcement
-
-Authentication is always on across both transports, including local development,
-with no unauthenticated bypass mode. `UufiIngressProcessor` evaluates every
-inbound message before schema validation, authorization, dispatch, or sending
-error replies for malformed bundles or Pub/Sub JSON parse failures:
-
-1. **Drop client control replies:** Silently drop `plane: "control"` frames
-   carrying `result` or `status` without `action` to prevent loops.
-2. **Check principal format:** Reject missing or non-canonical `principal`
-   values (and reject `snake_case` on GCP Pub/Sub).
-3. **Check MQTT topic match:** On MQTT, require a `/uufi/p/{slug}/` segment and
-   verify that its decoded principal equals the envelope `principal`.
-4. **Check allowed-principals set:** Reject principals not in the deployment's
-   allowed set before any `JWKS` lookup.
-5. **Verify `authToken`:** Call `UufiAuthenticator.verify(token, principal)` to
-   check size (≤ 1,024 ASCII bytes), compact three-segment `JWS` syntax,
-   `alg == "RS256"`, non-empty `kid`, RSA-SHA256 signature,
-   `iss == envelope.principal`, `aud` match, integer `iat` and `exp`,
-   `iat <= now + 30s`, `0 < exp - iat <= max_ttl`, and `now <= exp + 30s`.
-6. **Strip `authToken`:** Clear `authToken` from the inbound envelope
-   immediately.
-7. **Authorize and dispatch:** Pass the verified `principal` to
-   `UufiAuthorizer`, then validate payload schema and dispatch.
-
-Verification produces one of three outcomes:
-
-| Outcome | When it occurs | Server action |
-| :--- | :--- | :--- |
-| `VALID` | Signature, claims, lifetime bounds, and timestamps all pass | Strip `authToken`; continue to validation, `UufiAuthorizer`, and dispatch |
-| `EXPIRED` | Valid signature and all claims/bounds pass, except `now > exp + 30s` | Log at `INFO`; reply with `control.result: "error"`, category `system.auth.fail`, level 500 |
-| `INVALID` | Missing, oversized, malformed, disallowed `alg`, unknown `kid`, bad signature, disallowed/invalid `principal`, MQTT `{slug}` mismatch, wrong `iss`/`aud`, future `iat`, or `exp - iat` outside `(0, max_ttl]` | Log reason at `WARN`; silently drop with no reply |
+| Outcome | When it occurs | UDMI response | Client action |
+| :--- | :--- | :--- | :--- |
+| `VALID` | Signature, claims, lifetime bounds, and timestamps all pass | Strips `authToken`, authorizes, and processes the request | Process normal reply |
+| `EXPIRED` | Valid signature and all claims/bounds pass, except `now > exp + 30s` | Replies with `plane: "control"`, `control.result: "error"`, category `system.auth.fail`, level `500` | Fail that `transactionId`, invalidate cached token, mint a fresh JWT (with backoff + jitter), and retry if appropriate |
+| `INVALID` | Any other auth failure (see table below) | **Silently dropped** (no reply) | Check service health and client configuration; do not assume network loss alone |
 
 Invalid tokens are **silently dropped** so unauthenticated callers cannot use
-UDMIS to reflect error traffic onto another principal's channel or probe token
-validity. Expired tokens receive an error reply because the valid signature
-proves the caller held a legitimate token for that principal. (Once Google
-retires a rotated signing key, a very old expired token fails key lookup and is
-dropped as `INVALID`.)
+UDMI to reflect error traffic onto another principal's channel or probe token
+validity. Expired tokens receive a `system.auth.fail` error because the valid
+signature proves the caller held an authentic token for that principal (once a
+rotated signing key is retired, an old expired token fails key lookup and is
+dropped as `INVALID`).
 
-### Audit logging and attribution
+### Troubleshooting silent drops
 
-UDMIS should emit a structured audit log entry for every UUFI mutation (write or
-delete) and every authentication or authorization rejection, including
-`principal`, `source`, `transactionId`, target coordinates (`deviceRegistryId`,
-`deviceId`, `subType`, `subFolder`, and `subSetKey` when present), action,
-outcome, and `updateFrom` (when applicable). Raw `authToken` values must never
-appear in audit entries.
+If a client's `config/udmi` readiness query or resource request times out with
+no reply, verify service health and each check UDMI runs before responding:
 
-* **Service principal vs. end user:** Verified requests attribute actions only to
-  the authenticated service `principal`. End-user attribution belongs in the
-  calling client application and is correlated via `transactionId`.
-* **Dropped Pub/Sub messages:** Because Pub/Sub does not attach the publisher's
-  IAM identity on the shared `{prefix}udmi_uufi` topic, dropped-message logs
-  record only the **claimed** `principal` and failure reason. Identifying the
-  actual publisher requires enabling GCP Pub/Sub Data Access audit logs
-  (`DATA_WRITE`, disabled by default) and correlating `Publish` RPC caller,
-  timestamp, and message ID. On MQTT, `/uufi/p/{slug}/#` ACLs and broker logs
-  identify the publishing broker username `{slug}`.
+| Common cause | What to check |
+| :--- | :--- |
+| UDMIS is not operational | Confirm the UDMIS service is running, healthy, and connected to the target transport and namespace before debugging token fields. |
+| Missing or oversized `authToken` | Confirm `authToken` is attached (in Pub/Sub attributes or MQTT root JSON wrapper), printable ASCII only, and ≤ 1,024 bytes. |
+| Principal not allowed | Confirm the operator registered your exact lowercase `principal` (and remember `snake_case` principals are rejected on Pub/Sub). |
+| Unknown `kid` or key mismatch | For supplied keys, confirm your public key `PEM` is registered in UDMI and your JWT header `kid` matches the registered 40-char SHA-256 RFC 7638 thumbprint. |
+| `aud` mismatch | Confirm your JWT `aud` exactly matches the deployment's canonical audience from the operator (including `{udmis_project}` on Pub/Sub, with no trailing slash). |
+| `iss` or MQTT `{slug}` mismatch | Confirm JWT `iss` equals `envelope.principal`, and on MQTT confirm the topic path `/uufi/p/{slug}/...` matches `principal` with `@` replaced by `~`. |
+| Lifetime or clock skew violation | Confirm `0 < exp - iat <= max_ttl` and your host clock is within ±30 seconds of UTC. |
+| Unsupported `alg` or `typ` | Confirm header `alg` is `"RS256"` and `typ` (if present) is `"JWT"`. |
+| Wrong MQTT topic | Confirm requests go to `/uufi/p/{slug}/...` (never `/uufi/r/...` or `/uufi/c/...`). |
 
-## Secret handling
+## Secret handling and revocation
 
-* **Envelope stripping:** UDMIS clears `authToken` from the inbound envelope on
-  receipt and removes it in `publishUufiFrame`. Tokens are never forwarded
-  internally or echoed in outbound frames.
-* **Log redaction:** `SimpleMqttPipe` logs only the byte length of inbound UUFI
-  payloads at trace level, and `VerificationOutcome` reasons never contain the
-  raw token. Clients must likewise keep cached JWTs strictly in process memory
-  and redact `authToken` from logs, traces, and crash dumps.
-
-## Revocation and blast radius
-
-There is no per-token revocation list. Operators revoke access through three
-controls:
-
-* **Remove from the allowed-principals set:** Stops UDMIS from accepting any JWT
-  for that `principal` (including unexpired tokens) once the updated config
-  takes effect.
-* **Revoke transport access:** Removing `roles/pubsub.publisher` on
-  `{prefix}udmi_uufi` and `roles/pubsub.subscriber` on `{prefix}udmi_uufi+{slug}`
-  (or removing the MQTT client and ACL) immediately stops that identity from
-  publishing or reading replies.
-* **Disable signing:** Revoking `iam.serviceAccounts.signJwt` or disabling the
-  service account in the client project stops new JWTs from being minted. On
-  GCP, individual Google-managed key versions cannot be disabled on demand; for
-  `snake_case` principals, remove the principal's public key from UDMIS.
-
-On Pub/Sub, a leaked token is unusable without `roles/pubsub.publisher` on
-`{prefix}udmi_uufi`. Even if leaked to a *different* authorized publisher, it
-permits only blind writes and deletes until `exp + 30s` (bounded to minutes by
-`max_ttl`), without reply access or the ability to mint new tokens. On MQTT,
-`/uufi/p/{slug}/#` ACLs and the `{slug}` match block other principals unless
-they also hold the victim's broker credentials or mTLS certificate.
-
-## Principal provisioning and verification
-
-Operators manage UDMI-side principal resources with Terraform or
-`bin/uufi_principal` against either `//mqtt/<host>[:<port>][/<prefix>]` or
-`//pubsub/<project_id>[/<namespace>]`:
-
-* **Lifecycle commands:** `create`, `get`, `list`, `update`, and `delete` manage
-  the Mosquitto client, `uufi_p_{slug}` role, ACLs, and admin-provisioned public
-  keys in UDMIS (MQTT), or the filtered subscription and IAM bindings (Pub/Sub).
-  Client-project `signJwt` bindings are managed in the client project.
-* **Live check:** `verify` confirms direct ACL or IAM isolation and the
-  subscription filter, sends an authenticated request with a freshly signed JWT
-  and checks that `authToken` is stripped from the reply, and confirms that
-  missing, forged, wrong-audience, and mismatched-principal probes are silently
-  dropped. Inherited project-level IAM and unrelated subscriptions attached to
-  the topics must be audited via Terraform or IAM policy.
+* **Client secret hygiene:** Keep private signing keys exclusively on the client
+  and keep cached JWTs strictly in process memory. Redact `authToken` from
+  client logs, traces, and crash dumps, and never publish retained MQTT
+  messages.
+* **Server secret hygiene:** UDMI strips `authToken` from inbound envelopes on
+  receipt and outbound frames before publish, and never embeds raw tokens in
+  error messages or audit entries.
+* **Revocation controls:** There is no per-token revocation list. Access is
+  revoked by removing the principal or its public key in UDMI, revoking
+  transport access, or disabling the signing key or service account.
+* **Bounded blast radius:** On Pub/Sub, a leaked token is unusable without
+  publish access on `{prefix}udmi_uufi`; even if obtained by another authorized
+  publisher, it allows only blind writes/deletes until `exp + 30s` with no reply
+  access or renewal capability. On MQTT, broker ACLs on `/uufi/p/{slug}/#` and
+  topic-slug matching block other principals unless they also hold the victim's
+  broker credentials or mTLS certificate.
 
 ## Scope and limits
 
-* **Authentication only:** This mechanism proves who is calling, not what they
-  may do. Operation policy stays behind `UufiAuthorizer`, whose default allows
-  `config` writes, `config` deletes, and queries, while denying inbound writes
-  to `events/*`, `model/*`, and `state/*`.
+* **Authentication only:** Authentication proves who is calling, not what they
+  may do. Operation permissions are enforced separately (by default, clients may
+  perform `config` writes, `config` deletes, and supported queries, while
+  inbound writes to `events/*`, `model/*`, and `state/*` are denied).
 * **Service accounts only on GCP:** Human user accounts cannot call `signJwt`
   directly without impersonating a service account.
-* **Single-pod Pub/Sub client scope:** While UDMIS operates as a stateless,
-  multi-pod server, the Pub/Sub request/reply channel targets single-consumer
-  (single-pod) service-account clients because `{prefix}udmi_uufi+{slug}` is a
-  competing-consumer subscription. Distributed, multi-pod clients and
-  user-based authentication are deferred to a future HTTP or gRPC interface.
-* **Outbound HTTPS on GCP:** UDMIS replicas must reach `www.googleapis.com` (or
-  use Private Google Access) to fetch and refresh service account `JWKS` data.
-* **Existing Pub/Sub topics:** `bin/uufi_principal` requires `udmi_uufi` and
-  `udmi_uufi_out` to exist already. It does not create or delete the shared
-  topics.
-* **Key size and post-quantum cryptography:** `signJwt` uses Google-managed
-  RSA-2048 keys, which are not post-quantum safe (NIST IR 8547 targets
-  deprecating RSA-2048 after 2030 and disallowing it after 2035). Short-lived
-  authentication signatures are not vulnerable to "harvest now, decrypt later"
-  attacks, because tokens expire in minutes and are stripped on ingress rather
-  than archived for long-term non-repudiation. However, if Google moves service
-  account keys to RSA-4096 (683-character signature), the 1,024-byte attribute
-  budget shrinks to ~175 raw JSON bytes; and post-quantum signatures such as
-  `ML-DSA-44` (2,420 raw bytes) or `ML-DSA-65` (3,309 raw bytes) will not fit in
-  a single 1,024-byte Pub/Sub attribute, requiring a future move to the message
-  body, attribute sharding, or an HTTP/gRPC transport.
+* **Single-pod Pub/Sub clients:** `{prefix}udmi_uufi+{slug}` is a
+  competing-consumer subscription, so Pub/Sub request/reply clients are scoped
+  to single-consumer pods. Multi-pod clients and end-user auth are deferred to a
+  future HTTP or gRPC interface.
+* **Key size and post-quantum cryptography:** Google-managed `signJwt` keys use
+  RSA-2048. Short-lived authentication signatures are not vulnerable to "harvest
+  now, decrypt later" attacks because tokens expire in minutes and are stripped
+  on ingress. Moving to RSA-4096 shrinks the 1,024-byte attribute payload budget
+  significantly, and post-quantum signatures (such as `ML-DSA-44` or
+  `ML-DSA-65`) exceed a single 1,024-byte Pub/Sub attribute, requiring a future
+  wire format or HTTP/gRPC transport.
+
+For UDMI operator configuration, public-key provisioning, IAM isolation, and
+live verification tooling, see [UUFI Server](uufi_server.md).
