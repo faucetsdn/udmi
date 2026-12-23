@@ -45,6 +45,7 @@ import udmi.schema.SystemModel;
 public class ModelDiscoveryHandler {
 
   public static final String MODEL_SUBSET_KEY = "model";
+  private static final String FETCH_METADATA_ERROR_PREFIX = "Failed fetching model metadata for ";
   private static final ConcurrentMap<String, Object> REGISTRY_LOCKS =
       new MapMaker().weakValues().makeMap();
 
@@ -140,25 +141,35 @@ public class ModelDiscoveryHandler {
         publishMarkerEvent(registryId, providerId, generation, transactionId, 0);
 
         int eventNo = 0;
+        int failedCount = 0;
+        Exception firstDeviceError = null;
         for (String deviceId : activeDevices) {
           eventNo++;
-          publishDeviceEvent(registryId, providerId, generation, transactionId, deviceId, eventNo);
+          Exception deviceError = publishDeviceEvent(
+              registryId, providerId, generation, transactionId, deviceId, eventNo);
+          if (deviceError != null) {
+            failedCount++;
+            if (firstDeviceError == null) {
+              firstDeviceError = deviceError;
+            }
+          }
           emittedCount = eventNo;
         }
 
         publishMarkerEvent(registryId, providerId, generation, transactionId, -(totalCount + 1));
+        udmi.schema.Entry summaryStatus = failedCount > 0
+            ? makeErrorEntry(
+                format("%s%d/%d devices (first: %s)", FETCH_METADATA_ERROR_PREFIX,
+                    failedCount, totalCount, summarizeDeviceError(firstDeviceError)),
+                friendlyStackTrace(firstDeviceError))
+            : null;
         publishState(registryId, providerId, generation, transactionId, Phase.STOPPED, totalCount,
-            null);
+            summaryStatus);
       } catch (Exception e) {
         controller.error("Model discovery failed for %s: %s", registryId, friendlyStackTrace(e));
-        udmi.schema.Entry status = new udmi.schema.Entry();
-        status.category = Category.DISCOVERY_FAMILY_SCAN;
-        status.level = Level.ERROR.value();
-        status.message = isNotEmpty(e.getMessage())
-            ? e.getMessage()
-            : e.getClass().getSimpleName();
-        status.detail = friendlyStackTrace(e);
-        status.timestamp = new Date();
+        udmi.schema.Entry status = makeErrorEntry(
+            isNotEmpty(e.getMessage()) ? e.getMessage() : e.getClass().getSimpleName(),
+            friendlyStackTrace(e));
         publishState(registryId, providerId, generation, transactionId, Phase.STOPPED, emittedCount,
             status);
       }
@@ -206,13 +217,44 @@ public class ModelDiscoveryHandler {
         event);
   }
 
-  private void publishDeviceEvent(String registryId, String providerId, Date generation,
+  private Exception publishDeviceEvent(String registryId, String providerId, Date generation,
       String transactionId, String deviceId, int eventNo) {
     DiscoveryEvents event = createDiscoveryEvent(generation, eventNo);
     event.addr = deviceId;
-    event.model = fetchDeviceMetadata(registryId, deviceId);
+    Exception deviceError = null;
+    try {
+      event.model = fetchDeviceMetadata(registryId, deviceId);
+    } catch (Exception e) {
+      deviceError = e;
+      controller.error("Model discovery device error for %s/%s: %s", registryId, deviceId,
+          friendlyStackTrace(e));
+      event.status = makeErrorEntry(
+          isNotEmpty(e.getMessage()) ? e.getMessage() : e.getClass().getSimpleName(),
+          friendlyStackTrace(e));
+    }
     controller.publish(createOutputEnvelope(registryId, providerId, SubType.EVENTS, transactionId),
         event);
+    return deviceError;
+  }
+
+  private static String summarizeDeviceError(Exception error) {
+    String message = error.getMessage();
+    if (!isNotEmpty(message)) {
+      return error.getClass().getSimpleName();
+    }
+    return message.startsWith(FETCH_METADATA_ERROR_PREFIX)
+        ? message.substring(FETCH_METADATA_ERROR_PREFIX.length())
+        : message;
+  }
+
+  private udmi.schema.Entry makeErrorEntry(String message, String detail) {
+    udmi.schema.Entry status = new udmi.schema.Entry();
+    status.category = Category.DISCOVERY_FAMILY_SCAN;
+    status.level = Level.ERROR.value();
+    status.message = message;
+    status.detail = detail;
+    status.timestamp = new Date();
+    return status;
   }
 
   private DiscoveryEvents createDiscoveryEvent(Date generation, int eventNo) {
@@ -270,8 +312,8 @@ public class ModelDiscoveryHandler {
       return metadata;
     } catch (Exception e) {
       throw new RuntimeException(
-          format("Failed fetching model metadata for %s/%s: %s", registryId, deviceId,
-              e.getMessage()), e);
+          format("%s%s/%s: %s", FETCH_METADATA_ERROR_PREFIX, registryId, deviceId,
+              isNotEmpty(e.getMessage()) ? e.getMessage() : e.getClass().getSimpleName()), e);
     }
   }
 }

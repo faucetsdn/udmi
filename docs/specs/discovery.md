@@ -227,6 +227,12 @@ ordered sequence of `events/discovery` messages sharing the same `generation` ti
 1. **Start marker** with `event_no: 0`: Signals the start of the scan stream for `generation`.
 2. **Device model events** with `event_no: 1 .. N`: One event per active device in sorted
    `deviceId` order, with `addr` set to the device ID and `model` populated with the device's
-   [metadata](metadata.md).
+   [metadata](metadata.md). If fetching or parsing a device's metadata fails, the event is still
+   emitted in sequence with `addr` set, `model` omitted, and `status` populated at `ERROR` level
+   so that remaining devices continue to be exported.
 3. **End marker** with `event_no: -(N + 1)`: Signals completion of the scan stream. When a
    registry has zero active devices, `event_no: 0` is followed immediately by `event_no: -1`.
+
+After the end marker, `state/discovery` transitions `families.iot` to `phase` `stopped` with
+`active_count` equal to `N` (and a summary `ERROR` `status` entry if any device failed during
+the scan).
