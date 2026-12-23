@@ -178,12 +178,35 @@ public class ConfigManager {
       String family = target.family;
       String localAddr = ifNotNullGet(family, this::getLocalnetAddr);
       String gatewayAddr = target.addr;
+      boolean isVendorRef = Boolean.TRUE.equals(target.vendor_ref);
+      if (!isVendorRef && family != null && gatewayAddr != null) {
+        captureSchemaViolation(
+            format("%s gateway target addr", family),
+            () -> getFamilyProvider(family).validateAddr(gatewayAddr));
+      }
       captureSchemaViolation(
               format("%s gateway target", family),
           () -> checkState(localAddr == null || gatewayAddr == null,
               format("both gateway.target.addr and localnet.families.%s.addr should not be defined",
                   family)));
-      configVar.target.addr = ofNullable(localAddr).orElse(gatewayAddr);
+      String deviceAddr = ofNullable(localAddr).orElse(gatewayAddr);
+      configVar.target.addr = deviceAddr;
+      String localUnitId = ifNotNullGet(family, this::getLocalnetUnitId);
+      String gatewayUnitId = target.unitid;
+      captureSchemaViolation(
+              format("%s gateway target unitid", family),
+          () -> checkState(localUnitId == null || gatewayUnitId == null,
+              format("both gateway.target.unitid and localnet.families.%s.unitid "
+                  + "should not be defined", family)));
+      String unitId = ofNullable(localUnitId).orElse(gatewayUnitId);
+      if (!isVendorRef && unitId != null) {
+        captureSchemaViolation(
+            format("%s gateway target unitid", family),
+            () -> checkState(deviceAddr != null,
+                format("gateway.target.unitid or localnet.families.%s.unitid requires addr",
+                    family)));
+      }
+      configVar.target.unitid = unitId;
     });
 
     return gatewayConfig;
@@ -217,6 +240,11 @@ public class ConfigManager {
           () -> getFamilyProvider(family).validateAddr(addr));
     }
     return addr;
+  }
+
+  private String getLocalnetUnitId(String rawFamily) {
+    String family = ofNullable(rawFamily).orElse(DEFAULT_FAMILY);
+    return catchToNull(() -> metadata.localnet.families.get(family).unitid);
   }
 
   private String getLocalnetNetwork(String rawFamily) {
@@ -301,6 +329,9 @@ public class ConfigManager {
     String deviceAddr = ofNullable(localAddr).orElse(gatewayAddr);
     String localUnitId = catchToNull(() -> metadata.localnet.families.get(family).unitid);
     String gatewayUnitId = catchToNull(() -> metadata.gateway.target.unitid);
+    checkState(localUnitId == null || gatewayUnitId == null,
+        format("both gateway.target.unitid and localnet.families.%s.unitid should not be defined",
+            family));
     String unitId = ofNullable(localUnitId).orElse(gatewayUnitId);
     boolean isVendorRef = metadata.gateway != null
         && metadata.gateway.target != null
@@ -309,6 +340,9 @@ public class ConfigManager {
       captureSchemaViolation(
           format("%s %s", family, pointRef),
           () -> {
+            checkState(unitId == null || deviceAddr != null,
+                format("gateway.target.unitid or localnet.families.%s.unitid requires addr",
+                    family));
             String fullRef = pointRef.contains("://") ? pointRef
                 : constructUrl(family, deviceAddr, unitId, pointRef);
             String targetFamily = "vendor";

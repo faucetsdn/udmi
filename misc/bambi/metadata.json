@@ -73,22 +73,11 @@
         },
         "families": {
             "bacnet": {
-                "addr": "12345",
-                "adjunct": {
-                    "name": "My BACnet device",
-                    "description": "My very special device"
-                }
+                "addr": "12345"
             },
             "modbus": {
-                "addr": "100",
-                "adjunct": {
-                    "protocol": "RTU|ASCII|TCP",
-                    "device": "/dev/ttyUSB0|COM1",
-                    "baud": "9600",
-                    "parity": "none|odd|even|mark|space",
-                    "data_bits": "5|6|7|8",
-                    "stop_bits": "1|1.5|2"
-                }
+                "addr": "modbus_rtu_1",
+                "unitid": "2"
             },
             "mbus": {
                 "addr": "10",
@@ -112,6 +101,43 @@
             },
             "iot": {
                 "addr": "DEV-1"
+            }
+        },
+        "networks": {
+            "modbus_rtu_1": {
+                "family": "modbus",
+                "adjunct": {
+                    "protocol": "RTU",
+                    "device": "/dev/ttyUSB0",
+                    "baud": "9600",
+                    "parity": "none",
+                    "data_bits": "8",
+                    "stop_bits": "1"
+                }
+            },
+            "localhost": {
+                "family": "modbus",
+                "addr": "127.0.0.1",
+                "adjunct": {
+                    "protocol": "TCP"
+                }
+            },
+            "bacnet_mstp_1": {
+                "family": "bacnet",
+                "addr": "19233",
+                "network": "9288",
+                "adjunct": {
+                    "protocol": "MSTP",
+                    "device": "/dev/ttyS0",
+                    "baud": "38400",
+                    "parity": "none",
+                    "data_bits": "8",
+                    "stop_bits": "1",
+                    "mac": "0"
+                }
+            },
+            ".bms.site.local": {
+                "family": "fqdn"
             }
         }
     },

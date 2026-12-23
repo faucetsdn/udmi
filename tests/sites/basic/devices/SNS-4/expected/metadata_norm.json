@@ -23,8 +23,9 @@
   "gateway": {
     "gateway_id": "GAT-123",
     "target": {
-      "addr": "modbus_rtu_1/2",
-      "family": "modbus"
+      "addr": "modbus_rtu_1",
+      "family": "modbus",
+      "unitid": "2"
     }
   },
   "pointset": {

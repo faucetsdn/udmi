@@ -99,14 +99,16 @@ The serial-bus `RTU` and domain-suffix `TCP` network specifications as part of a
 
 ### Proxy Device Example
 
-For a proxied Modbus device, the `gateway` block in the `metadata.json` specifies the target device ID (Unit ID), while the `pointset` block defines the individual points and their register mappings.
+For a proxied Modbus device, the `gateway` block in the `metadata.json` specifies the parent `gateway_id`, target network or host (`addr`), and target Slave ID (`unitid`), while the `pointset` block defines the individual points and their register mappings. Optional `:port` suffixes are not allowed on `gateway.target.addr` (specify `:port` in an absolute `modbus://` point `ref` if a non-default TCP port is needed).
 
 ```json
 {
   "gateway": {
+    "gateway_id": "GAT-123",
     "target": {
       "family": "modbus",
-      "addr": "modbus_rtu_1/2"
+      "addr": "modbus_rtu_1",
+      "unitid": "2"
     }
   },
   "pointset": {

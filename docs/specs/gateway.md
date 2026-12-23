@@ -62,6 +62,26 @@ the nature of the problem. If the gateway can attach successfully, any other err
 inability to communicate with the device over the local network, should be indicated as part of the
 proxy device status block.
 
+#### Localnet Networks (`state.localnet.networks`)
+
+When `config.localnet.networks` is configured on a gateway, the gateway **MUST** report a
+corresponding [🧬`localnet.networks`](../../gencode/docs/state.html#localnet) map in `state`
+with **strict 1:1 key correspondence** for every key present in `config.localnet.networks`
+(and omit `state.localnet.networks` when `config.localnet.networks` is absent). Each entry uses
+`state_localnet_family.json` (`addr` and `status`):
+
+| Entry kind (`config.localnet.networks.<key>`) | `state.localnet.networks.<key>.addr` | `state.localnet.networks.<key>.status` |
+| :--- | :--- | :--- |
+| **Modbus serial bus** (`RTU`/`ASCII`) | Active serial device path (e.g., `"/dev/ttyUSB0"` or `"COM1"`), or omitted if port failed to open | Error `Entry` (`level >= 500`) if serial port open or configuration fails; omitted when operational |
+| **Modbus TCP exact-host alias** (e.g., `localhost`) | Active or resolved target host address (e.g., `"127.0.0.1"` or resolved IP for an FQDN alias) | Error `Entry` (`level >= 500`) if target host cannot be resolved or reached; omitted when operational |
+| **BACnet IP network** (e.g., `bacnet_1`) | Gateway's active BACnet device instance (e.g., `"19233"`), or omitted if not bound | Error `Entry` (`level >= 500`) if BACnet interface fails to initialize; omitted when operational |
+| **BACnet MS/TP serial bus** (e.g., `bacnet_mstp_1`) | Active serial port path (e.g., `"/dev/ttyS0"`), or omitted if port failed to open | Error `Entry` (`level >= 500`) if MS/TP serial port fails to initialize; omitted when operational |
+| **DNS suffix zone** (e.g., `.bms.site.local`) | Omitted (`{}` — suffix zones have no single interface address) | Error `Entry` (`level >= 500`) only if suffix configuration is invalid or unsupported; otherwise `{}` |
+| **Unknown or unmanaged network key** | Omitted | **Required** error `Entry` (`level >= 500`) reporting that the configured network key is unknown or unmanaged by the gateway |
+
+See [networks_only.json](../../tests/schemas/state_localnet/networks_only.json) for a minimal
+`state.localnet.networks` example.
+
 ### telemetry
 
 [Telemetry](../messages/event.md) from the gateway would primarily consist of standard messages,

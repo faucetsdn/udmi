@@ -12,6 +12,9 @@ _state_ updates from a device in under a second they should be coalesced into on
 * `last_config` should be the timestamp _from_ the `timestamp` field of the last successfully
 parsed `config` message (not the timestamp the message was received/processed).
 * The state message are sent as a part of [sequences](../specs/sequences/)
+* For gateways configured with `config.localnet.networks`, see
+[Localnet Networks (`state.localnet.networks`)](../specs/gateway.md#localnet-networks-statelocalnetnetworks)
+for required key correspondence, `addr`, and `status` reporting rules.
 
 This [working example](../../tests/schemas/state/example.json) shows how a typical `state` message
 is constructed.

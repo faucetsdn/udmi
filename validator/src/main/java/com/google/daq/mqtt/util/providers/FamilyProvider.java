@@ -62,8 +62,16 @@ public interface FamilyProvider {
 
   /**
    * Construct a URL for the given family, device, unitId, and point.
+   * When {@code device} is null and {@code unitId} is null, {@code point} is expected to supply
+   * the remaining {@code <addr>[/<unitid>]/<ref>} suffix (family-only prefix factoring).
    */
   static String constructUrl(String family, String device, String unitId, String point) {
+    if (device == null) {
+      if (unitId != null) {
+        return family + "://null/" + unitId + "/" + (point != null ? point : "");
+      }
+      return family + "://" + (point != null ? point : "");
+    }
     if (unitId != null) {
       return family + "://" + device + "/" + unitId + "/" + (point != null ? point : "");
     }

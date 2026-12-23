@@ -276,12 +276,36 @@ class LocalDevice implements SiteDevice {
     String deviceAddr = ofNullable(localAddr).orElse(gatewayAddr);
     String localUnitId = catchToNull(() -> metadata.localnet.families.get(family).unitid);
     String gatewayUnitId = catchToNull(() -> metadata.gateway.target.unitid);
+    if (localUnitId != null && gatewayUnitId != null) {
+      exceptionMap.put(ExceptionCategory.validation, new RuntimeException(
+          format("both gateway.target.unitid and localnet.families.%s.unitid "
+              + "should not be defined", family)));
+      return;
+    }
     String unitId = ofNullable(localUnitId).orElse(gatewayUnitId);
     List<Exception> validationErrors = new ArrayList<>();
 
     boolean isVendorRef = metadata.gateway != null
         && metadata.gateway.target != null
         && Boolean.TRUE.equals(metadata.gateway.target.vendor_ref);
+
+    if (!isVendorRef && rawFamily != null && gatewayAddr != null) {
+      try {
+        if (namedFamilies.containsKey(family)) {
+          namedFamilies.get(family).validateAddr(gatewayAddr);
+        } else {
+          throw new RuntimeException("Unknown protocol family: " + family);
+        }
+      } catch (Exception e) {
+        validationErrors.add(new RuntimeException(
+            format("While validating gateway.target.addr %s: %s", gatewayAddr, e.getMessage()), e));
+      }
+    }
+
+    if (!isVendorRef && unitId != null && deviceAddr == null) {
+      validationErrors.add(new RuntimeException(
+          format("gateway.target.unitid or localnet.families.%s.unitid requires addr", family)));
+    }
 
     String gatewayId = catchToNull(() -> metadata.gateway.gateway_id);
     Map<String, FamilyLocalnetModel> gatewayNetworks = null;

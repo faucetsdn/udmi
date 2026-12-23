@@ -1242,20 +1242,6 @@
         "41489"
       ]
     },
-    "localnet.families.bacnet.adjunct.name": {
-      "style": "bold",
-      "description": "BACnet device name",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.bacnet.adjunct.description": {
-      "style": "bold",
-      "description": "BACnet device description",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
     "localnet.families.modbus.addr": {
       "display": "show",
       "style": "bold",
@@ -1266,42 +1252,6 @@
         "192.168.1.3",
         "41489"
       ]
-    },
-    "localnet.families.modbus.adjunct.protocol": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.device": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.baud": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.parity": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.data_bits": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
-    },
-    "localnet.families.modbus.adjunct.stop_bits": {
-      "style": "bold",
-      "display": "show",
-      "section": "localnet",
-      "type": "string"
     },
     "localnet.families.mbus.addr": {
       "display": "show",

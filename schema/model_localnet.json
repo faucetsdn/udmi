@@ -44,22 +44,8 @@
       "examples": ["bacnet", "modbus", "mbus", "ether", "ipv4", "ipv6", "iot"],
       "$presentation": {
         "paths": {
-          "bacnet": {
-            "adjunct.paths": {
-              "name": { "style": "bold", "description": "BACnet device name" },
-              "description": { "style": "bold", "description": "BACnet device description" }
-            }
-          },
-          "modbus": {
-            "adjunct.paths": {
-              "protocol": { "style": "bold" },
-              "device": { "style": "bold" },
-              "baud": { "style": "bold" },
-              "parity": { "style": "bold" },
-              "data_bits": { "style": "bold" },
-              "stop_bits": { "style": "bold" }
-            }
-          },
+          "bacnet": { },
+          "modbus": { },
           "mbus": {
             "adjunct.paths": {
               "device": { "style": "bold" },

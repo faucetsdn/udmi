@@ -581,6 +581,149 @@ public class RegistrarTest {
   }
 
   @Test
+  public void gatewayTargetAddrRejectsSlashAndPortTest() {
+    Registrar slashRegistrar = getRegistrar(ImmutableList.of());
+    slashRegistrar.execute(() -> {
+      FamilyLocalnetModel target =
+          slashRegistrar.getWorkingDevices().get("SNS-4").getMetadata().gateway.target;
+      target.addr = "modbus_rtu_1/2";
+      target.unitid = null;
+    });
+    LocalDevice slashDevice = slashRegistrar.getWorkingDevices().get("SNS-4");
+    assertTrue("gateway.target.addr containing /unitid should fail validation",
+        slashDevice.hasCategory(ExceptionCategory.validation)
+            || slashDevice.hasCategory(ExceptionCategory.schema));
+
+    Registrar portRegistrar = getRegistrar(ImmutableList.of());
+    portRegistrar.execute(() -> {
+      FamilyLocalnetModel target =
+          portRegistrar.getWorkingDevices().get("SNS-4").getMetadata().gateway.target;
+      target.addr = "192.168.2.3:2833";
+      target.unitid = "2";
+    });
+    LocalDevice portDevice = portRegistrar.getWorkingDevices().get("SNS-4");
+    assertTrue("gateway.target.addr containing :port should fail validation",
+        portDevice.hasCategory(ExceptionCategory.validation)
+            || portDevice.hasCategory(ExceptionCategory.schema));
+  }
+
+  @Test
+  public void localnetUnitIdPropagatesToGatewayTargetTest() {
+    Registrar registrar = getRegistrar(ImmutableList.of());
+    registrar.execute(() -> {
+      Metadata sns4 = registrar.getWorkingDevices().get("SNS-4").getMetadata();
+      sns4.gateway.target.addr = null;
+      sns4.gateway.target.unitid = null;
+      sns4.localnet = new LocalnetModel();
+      sns4.localnet.families = new HashMap<>();
+      FamilyLocalnetModel modbus = new FamilyLocalnetModel();
+      modbus.addr = "modbus_rtu_1";
+      modbus.unitid = "2";
+      sns4.localnet.families.put("modbus", modbus);
+    });
+
+    LocalDevice sns4 = registrar.getWorkingDevices().get("SNS-4");
+    assertFalse("SNS-4 should not have validation error when addr/unitid are in localnet.families",
+        sns4.hasCategory(ExceptionCategory.validation));
+    assertFalse("SNS-4 should not have schema error when addr/unitid are in localnet.families",
+        sns4.hasCategory(ExceptionCategory.schema));
+    assertEquals("modbus_rtu_1", sns4.deviceConfigObject().gateway.target.addr);
+    assertEquals("2", sns4.deviceConfigObject().gateway.target.unitid);
+    assertEquals("modbus://modbus_rtu_1/2/1/101?type=BOOLEAN",
+        sns4.getMetadata().pointset.points.get("fan_status").url);
+
+    Registrar dupRegistrar = getRegistrar(ImmutableList.of());
+    dupRegistrar.execute(() -> {
+      Metadata dupMeta = dupRegistrar.getWorkingDevices().get("SNS-4").getMetadata();
+      dupMeta.localnet = new LocalnetModel();
+      dupMeta.localnet.families = new HashMap<>();
+      FamilyLocalnetModel modbus = new FamilyLocalnetModel();
+      modbus.unitid = "2";
+      dupMeta.localnet.families.put("modbus", modbus);
+    });
+    LocalDevice dupSns4 = dupRegistrar.getWorkingDevices().get("SNS-4");
+    assertTrue("Defining both gateway.target.unitid and localnet.families.modbus.unitid must fail",
+        dupSns4.hasCategory(ExceptionCategory.validation)
+            || dupSns4.hasCategory(ExceptionCategory.schema));
+  }
+
+  @Test
+  public void familyOnlyGatewayTargetPrefixFactoringTest() {
+    // Valid multi-address BACnet: gateway.target.family only, points supply <addr>/<ref>.
+    Registrar bacnetRegistrar = getRegistrar(ImmutableList.of());
+    bacnetRegistrar.execute(() -> {
+      Metadata sns4 = bacnetRegistrar.getWorkingDevices().get("SNS-4").getMetadata();
+      sns4.gateway.target.family = "bacnet";
+      sns4.gateway.target.addr = null;
+      sns4.gateway.target.unitid = null;
+      sns4.pointset.points.clear();
+      PointPointsetModel pointA = new PointPointsetModel();
+      pointA.ref = "1234/AV/1";
+      PointPointsetModel pointB = new PointPointsetModel();
+      pointB.ref = "5678/AV/1";
+      sns4.pointset.points.put("point_a", pointA);
+      sns4.pointset.points.put("point_b", pointB);
+    });
+    LocalDevice bacnetDevice = bacnetRegistrar.getWorkingDevices().get("SNS-4");
+    assertFalse("Multi-address BACnet with family-only target should pass validation",
+        bacnetDevice.hasCategory(ExceptionCategory.validation));
+    assertFalse("Multi-address BACnet with family-only target should pass schema validation",
+        bacnetDevice.hasCategory(ExceptionCategory.schema));
+    assertEquals("bacnet://1234/AV/1",
+        bacnetDevice.getMetadata().pointset.points.get("point_a").url);
+    assertEquals("bacnet://5678/AV/1",
+        bacnetDevice.getMetadata().pointset.points.get("point_b").url);
+
+    // Valid multi-address Modbus: family-only target + <network>/<unitid>/<ref> points.
+    Registrar modbusRegistrar = getRegistrar(ImmutableList.of());
+    modbusRegistrar.execute(() -> {
+      Metadata sns4 = modbusRegistrar.getWorkingDevices().get("SNS-4").getMetadata();
+      sns4.gateway.target.addr = null;
+      sns4.gateway.target.unitid = null;
+      sns4.pointset.points.get("fan_status").ref = "modbus_rtu_1/2/1/101?type=BOOLEAN";
+      sns4.pointset.points.get("filter_differential_pressure").ref =
+          "modbus_rtu_1/3/4/30005?type=UINT32&worder=LWF&scale=0.01";
+      sns4.pointset.points.get("test_offset_point").ref =
+          "modbus_rtu_1/4/3/40001?type=INT16&scale=0.1&offset=100.5";
+    });
+    LocalDevice modbusDevice = modbusRegistrar.getWorkingDevices().get("SNS-4");
+    assertFalse("Multi-address Modbus with family-only target should pass validation",
+        modbusDevice.hasCategory(ExceptionCategory.validation));
+    assertFalse("Multi-address Modbus with family-only target should pass schema validation",
+        modbusDevice.hasCategory(ExceptionCategory.schema));
+    assertEquals("modbus://modbus_rtu_1/2/1/101?type=BOOLEAN",
+        modbusDevice.getMetadata().pointset.points.get("fan_status").url);
+
+    // Invalid: family-only BACnet with point-only ref (forgot addr) must fail.
+    Registrar missingAddrRegistrar = getRegistrar(ImmutableList.of());
+    missingAddrRegistrar.execute(() -> {
+      Metadata sns4 = missingAddrRegistrar.getWorkingDevices().get("SNS-4").getMetadata();
+      sns4.gateway.target.family = "bacnet";
+      sns4.gateway.target.addr = null;
+      sns4.gateway.target.unitid = null;
+      sns4.pointset.points.clear();
+      PointPointsetModel pointA = new PointPointsetModel();
+      pointA.ref = "AV/1";
+      sns4.pointset.points.put("point_a", pointA);
+    });
+    LocalDevice missingAddrDevice = missingAddrRegistrar.getWorkingDevices().get("SNS-4");
+    assertTrue("Family-only BACnet with point-only ref must fail validation",
+        missingAddrDevice.hasCategory(ExceptionCategory.validation)
+            || missingAddrDevice.hasCategory(ExceptionCategory.schema));
+
+    // Invalid: unitid without addr (skipping a prefix level) must fail when !vendor_ref.
+    Registrar skippedAddrRegistrar = getRegistrar(ImmutableList.of());
+    skippedAddrRegistrar.execute(() -> {
+      Metadata sns4 = skippedAddrRegistrar.getWorkingDevices().get("SNS-4").getMetadata();
+      sns4.gateway.target.addr = null;
+    });
+    LocalDevice skippedAddrDevice = skippedAddrRegistrar.getWorkingDevices().get("SNS-4");
+    assertTrue("Setting unitid without addr must fail validation",
+        skippedAddrDevice.hasCategory(ExceptionCategory.validation)
+            || skippedAddrDevice.hasCategory(ExceptionCategory.schema));
+  }
+
+  @Test
   public void credentialsPreservedOnSettingsErrorTest() {
     Registrar registrar = getRegistrar(ImmutableList.of());
     registrar.execute(() -> {

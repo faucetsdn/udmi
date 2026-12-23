@@ -60,7 +60,8 @@
     "gateway_id": "GAT-123",
     "target": {
       "family": "modbus",
-      "addr": "modbus_rtu_1/2"
+      "addr": "modbus_rtu_1",
+      "unitid": "2"
     }
   },
   "version": "1.5.7",

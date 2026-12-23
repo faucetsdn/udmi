@@ -19,6 +19,12 @@ public class VendorFamilyProvider implements FamilyProvider {
   }
 
   @Override
+  public String validatePort(String urlAddr) {
+    // Always passes, no restrictions!
+    return urlAddr;
+  }
+
+  @Override
   public void validatePoint(String pointRef) {
     // Always passes, no restrictions!
   }

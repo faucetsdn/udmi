@@ -49,6 +49,7 @@ public class DiscoveryValidator {
     if (discoveryEvents.refs == null) {
       familyProvider.validateUrl(constructUrl(scanFamily, discoveryEvents.addr, null));
     } else {
+      checkNotNull(discoveryEvents.addr, "discovery addr not defined");
       discoveryEvents.refs.forEach((key, value) ->
           familyProvider.validateUrl(constructUrl(scanFamily, discoveryEvents.addr, key)));
     }

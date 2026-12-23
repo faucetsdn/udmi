@@ -3,6 +3,7 @@
     "target": {
       "family": "modbus",
       "network": "modbus_1",
+      "unitid": "1",
       "vendor_ref": true
     }
   },

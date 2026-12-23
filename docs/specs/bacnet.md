@@ -112,6 +112,7 @@ For a proxied BACnet device, the `gateway` block in the `metadata.json` specifie
 ```json
 {
   "gateway": {
+    "gateway_id": "GAT-123",
     "target": {
       "family": "bacnet"
     }

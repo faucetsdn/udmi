@@ -5,7 +5,7 @@
 UDMI abstracts various fieldbus protocols (such as BACnet, Modbus, IP, etc.) through its `FamilyProvider` interface. A `FamilyProvider` is responsible for translating local protocol-specific addressing and metadata into standardized, globally unique Uniform Resource Locators (URLs) and vice-versa. 
 
 These URLs provide a protocol-agnostic, structured path for identifying devices and data points:
-`<family>://<addr>/<ref>`
+`<family>://<addr>[/<unitid>]/<ref>`
 
 This document details how a complete `FamilyProvider` URL is generated and resolved based on a device's metadata specification and how validation constraints enforce these rules.
 
@@ -13,12 +13,13 @@ This document details how a complete `FamilyProvider` URL is generated and resol
 
 ## Core URL Structure
 
-Every generated URL consists of three primary logical components:
+Every generated URL consists of three primary logical components (plus an optional `unitid` segment for protocols such as Modbus):
 
 | Component | Description | Mapping to Metadata | Example |
 | :--- | :--- | :--- | :--- |
 | **`family`** | The protocol/address family. | `gateway.target.family` | `bacnet` or `modbus` |
-| **`addr`** | The physical device address or host on that family. | `gateway.target.addr` | `1234` or `modbus_rtu_1` |
+| **`addr`** | The physical device address, host, or named `localnet.networks` key on that family (without `/` or `:port`). | `gateway.target.addr` or `localnet.families.<family>.addr` | `1234` or `modbus_rtu_1` |
+| **`unitid`** | (Optional) The slave unit ID for protocols like Modbus. | `gateway.target.unitid` or `localnet.families.<family>.unitid` | `2` |
 | **`ref`** | The relative reference identifier of the data point. | `pointset.points.<point_name>.ref` | `AV/1` or `1/101?type=BOOLEAN` |
 
 ---
@@ -27,13 +28,18 @@ Every generated URL consists of three primary logical components:
 
 The configuration manager uses a dynamic fallback strategy to resolve these components.
 
-### 1. Device Address Selection (`device`)
+### 1. Device Address (`device`) and Unit ID (`unitid`) Selection
 The local device address `device` can be defined in one of two places, but **not both** (defining both raises a validation error):
 - **Localnet Override**: `metadata.localnet.families.<family>.addr`
 - **Gateway Target**: `metadata.gateway.target.addr`
 
 The effective device address is resolved as:
 `device_address = metadata.localnet.families.<family>.addr != null ? localnet.families.<family>.addr : gateway.target.addr`
+
+Both `localnet.families.<family>.addr` and `gateway.target.addr` are validated standalone via the family provider's `validateAddr` rule (no `/` path separators and no `:port` suffixes).
+
+Similarly, when a protocol uses a slave `unitid` (such as Modbus), it can be defined in `metadata.localnet.families.<family>.unitid` or `metadata.gateway.target.unitid`, but **not both**, and is delivered to the gateway in `config.gateway.target.unitid`:
+`unit_id = metadata.localnet.families.<family>.unitid != null ? localnet.families.<family>.unitid : gateway.target.unitid`
 
 #### Address Authority Classification & Gateway `localnet.networks` Matching
 Port stripping is delegated to the URL scheme's `FamilyProvider.validatePort` (for example, `ether` does not support ports, so colons in a MAC address such as `ether://12:72:9f:28:0a:9b` are preserved as part of the address; `ipv6` only treats `:` immediately following `]` as a port). Families that do not participate in gateway network lookup (`vendor` and `iot`) bypass `localnet.networks` matching. For participating families, the non-port `<addr>` authority component is validated under one of three mutually exclusive syntactic forms:
@@ -68,8 +74,16 @@ When multiple keys match (for example, both `.local` and `.bms.local` match `plc
 | **BACnet MS/TP serial bus** | Single-label key (e.g., `bacnet_mstp_1`) | Required: `bacnet` | Optional: gateway device instance (`1`–`4194303`) | Optional: BACnet network number (`1`–`65534`) | Required: `protocol` (`MSTP`), `device`, `baud`, `parity`, `data_bits`, `stop_bits`; optional `mac` (`0`–`127`) |
 
 ### 2. URL Combination Logic
-For standard configurations, the system constructs the complete URL by concatenating the components:
-`full_url = family + "://" + device_address + "/" + point_ref`
+If `point_ref` already contains `://`, it is treated as a complete absolute URL and used directly. Otherwise, `gateway.target` (with optional `localnet.families.<family>` for `addr` and `unitid`) supplies a **contiguous prefix** of `<family>://<addr>[/<unitid>]/<point_ref>`, and `point_ref` supplies the remaining suffix:
+
+| Factored prefix in `gateway.target` (or `localnet.families.<family>`) | `point_ref` format | Resulting URL |
+| :--- | :--- | :--- |
+| **None** (Multi-Family) | `<family>://<addr>[/<unitid>]/<ref>` | `point_ref` (absolute) |
+| **`family` only** (Multi-Address, single protocol) | `<addr>[/<unitid>]/<ref>` | `family + "://" + point_ref` |
+| **`family` + `addr`** | `[<unitid>/]<ref>` | `family + "://" + device_address + "/" + point_ref` |
+| **`family` + `addr` + `unitid`** | `<ref>` | `family + "://" + device_address + "/" + unit_id + "/" + point_ref` |
+
+Specifying `unitid` without `addr` is invalid (unless `"vendor_ref": true` is set), because prefix levels cannot be skipped. Gateways consuming `config.gateway.target` and `config.pointset.points.<point_name>.ref` apply the same prefix-combination rule.
 
 ### 3. Normalized URL Output (`url`)
 During normalization, the `registrar` tool compiles the fully resolved URL for each data point and writes it to the generated `metadata_norm.json` file inside the `pointset.points.<point_name>.url` field. If there is doubt about how the configuration resolves (including fallback behaviors or relative-to-absolute expansions), the generated `metadata_norm.json` file can be checked to see the exact URLs that were generated.
@@ -92,12 +106,12 @@ During normalization, the `registrar` tool compiles the fully resolved URL for e
 
 ## Validation Constraints & Patterns
 
-Because the validator constructs the URL programmatically as `family + "://" + device_address + "/" + point_ref`, the structure of the metadata determines whether point references can be relative or absolute.
+Because the validator assembles relative point references by prepending the configured `gateway.target` prefix (`family`, optional `addr`, optional `unitid`), the structure of the metadata determines which components each point's `ref` must supply.
 
 ### Pattern A: Combined Style (Target + Relative Reference)
-In this pattern, a shared device/gateway target definition provides the default protocol family and target address for the device. The individual point definitions specify only their relative references. 
+In this pattern, a shared device/gateway target definition provides the default protocol family and target address (plus optional `unitid`) for the device. The individual point definitions specify only their relative references.
 
-**This is the required pattern when a concrete gateway target family (e.g. `"bacnet"`, `"modbus"`) is specified.**
+When `gateway.target.family` is set without `addr`, each point supplies `<addr>[/<unitid>]/<ref>` (see *Multi-Address Devices* below).
 
 #### Example JSON Metadata
 ```json
@@ -177,7 +191,8 @@ An address family representing BACnet devices and objects.
 An address family representing Modbus registers.
 * **Combined Example:**
   * **Gateway Target Family**: `modbus`
-  * **Gateway Target Addr**: `modbus_rtu_1/2`
+  * **Gateway Target Addr**: `modbus_rtu_1`
+  * **Gateway Target Unit ID**: `2`
   * **Point Ref**: `3/40005?type=UINT32&worder=LWF&scale=0.01`
   * **Resulting URL**: `modbus://modbus_rtu_1/2/3/40005?type=UINT32&worder=LWF&scale=0.01`
 
@@ -185,21 +200,24 @@ An address family representing Modbus registers.
 
 ## Advanced Deployment Topologies
 
-The flexibility of absolute references enables advanced topologies where one logical UDMI "device" maps to multiple physical fieldbus targets or multiple protocols. 
+Prefix factoring and absolute references enable advanced topologies where one logical UDMI "device" maps to multiple physical fieldbus targets or multiple protocols:
 
-**Because these topologies mix different target addresses or families, the `gateway.target.family` field must be left empty or omitted.** Every point must specify its full, absolute URL explicitly in its `ref` field.
+* **Multi-Address Devices (Single Protocol):** Set `gateway.target.family` and omit `addr` (and `unitid`) so the shared protocol family is not repeated on every point; each point's `ref` supplies `<addr>[/<unitid>]/<ref>`.
+* **Multi-Family Devices (Mixed Protocols):** Omit `gateway.target.family` (or leave it empty); every point specifies its full, absolute URL (`<family>://...`) explicitly in its `ref` field.
 
 ### A. Multi-Address Devices (Single Protocol)
 A multi-address device represents a single logical UDMI device whose points physically reside on different physical devices on the same local fieldbus network (e.g. multiple distinct BACnet devices).
 
 #### Multi-Address Device Metadata Example
-In the example below, `point_a` resides on BACnet device `1234`, while `point_b` physically resides on BACnet device `5678`.
+In the example below, `point_a` resides on BACnet device `1234`, while `point_b` physically resides on BACnet device `5678`. Factoring `"family": "bacnet"` into `gateway.target` avoids repeating `bacnet://` on every point.
 
 ```json
 {
   "gateway": {
     "gateway_id": "LTGW-123",
-    "family": "bacnet"
+    "target": {
+      "family": "bacnet"
+    }
   },
   "pointset": {
     "points": {
