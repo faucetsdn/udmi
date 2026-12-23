@@ -336,6 +336,8 @@ public class SequenceBase {
   public SequenceTestWatcher testWatcher = new SequenceTestWatcher();
   protected Config deviceConfig;
   protected State deviceState;
+  // Registry that the currently accepted deviceState was received from (Primary or Alternate).
+  protected String deviceStateRegistryId;
   protected boolean configAcked;
   protected String lastSerialNo;
   @VisibleForTesting
@@ -1978,7 +1980,7 @@ public class SequenceBase {
     String subFolderRaw = attributes.get("subFolder");
     String subTypeRaw = attributes.get("subType");
     String transactionId = attributes.get("transactionId");
-    final boolean isBackup = SequenceBase.registryId.equals(registryId) == useAlternateClient;
+    final boolean isBackup = !isSelectedRegistry(registryId, useAlternateClient);
 
     String commandSignature = format("%s/%s/%s", deviceId, subTypeRaw, subFolderRaw);
     debug("Received command " + commandSignature + " as " + transactionId);
@@ -2178,6 +2180,7 @@ public class SequenceBase {
                 isoConvert(cutoff)));
 
         deviceState = convertedState;
+        deviceStateRegistryId = envelope.deviceRegistryId;
         ifNotNullThen(catchToNull(() -> deviceConfig.pointset),
             pointset -> pointset.state_etag = catchToNull(() -> deviceState.pointset.state_etag));
         validSerialNo();
@@ -2191,6 +2194,26 @@ public class SequenceBase {
     } catch (Exception e) {
       throw new RuntimeException("While handling reflector message", e);
     }
+  }
+
+  /**
+   * Determines if a message from the given source registry is from the Selected registry, i.e.
+   * the one that Sequencer is currently focused on (Primary unless inside withAlternateClient).
+   * Messages from the Non-Selected registry are marked as backup (fallback) messages.
+   */
+  @VisibleForTesting
+  static boolean isSelectedRegistry(String sourceRegistryId, boolean alternateFocus) {
+    return SequenceBase.registryId.equals(sourceRegistryId) != alternateFocus;
+  }
+
+  /**
+   * Checks if the currently accepted device state was received from the Selected registry. This
+   * is evaluated against the current focus (not the focus at the time of receipt), so a state
+   * received before a focus swap can never be mistaken for one from the newly Selected registry.
+   */
+  protected boolean isDeviceStateFromSelectedRegistry() {
+    return deviceState != null && deviceStateRegistryId != null
+        && isSelectedRegistry(deviceStateRegistryId, useAlternateClient);
   }
 
   private static boolean isBackupMessage(Envelope envelope) {
@@ -2446,17 +2469,13 @@ public class SequenceBase {
   }
 
   protected void withAlternateClient(Runnable evaluator) {
-    withAlternateClient(false, evaluator);
-  }
-
-  protected void withAlternateClient(boolean suppressEndpointType, Runnable evaluator) {
     checkNotNull(altClient, "Alternate client used but test not skipped");
     checkState(!useAlternateClient, "Alternate client already in use");
     checkState(deviceConfig.system.testing.endpoint_type == null, "endpoint type not null");
     try {
       useAlternateClient = true;
       warning("Now using alternate connection client!");
-      deviceConfig.system.testing.endpoint_type = suppressEndpointType ? null : "alternate";
+      deviceConfig.system.testing.endpoint_type = "alternate";
       whileDoing("using alternate client", evaluator);
     } finally {
       useAlternateClient = false;
