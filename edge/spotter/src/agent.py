@@ -15,7 +15,7 @@ import signal
 import socket
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence, Union
 
 from udmi.core.factory import ClientConfig, create_device
 from udmi.core.managers import LocalnetManager
@@ -38,6 +38,7 @@ try:
   )
   from manager.discovery import SpotterDiscoveryManager
   from manager.system import SpotterSystemManager
+  from mqtt import PublicKeyLogger, attach_public_key_logger
   from providers.bacnet import BacnetFamilyProvider
   from providers.ether import EtherFamilyProvider
   from providers.passive import PassiveFamilyProvider
@@ -48,12 +49,42 @@ except ImportError:
   )
   from edge.spotter.src.manager.discovery import SpotterDiscoveryManager
   from edge.spotter.src.manager.system import SpotterSystemManager
+  from edge.spotter.src.mqtt import PublicKeyLogger, attach_public_key_logger
   from edge.spotter.src.providers.bacnet import BacnetFamilyProvider
   from edge.spotter.src.providers.ether import EtherFamilyProvider
   from edge.spotter.src.providers.passive import PassiveFamilyProvider
 
 
 LOGGER = logging.getLogger("spotter_agent")
+INSTALLED_VERSION_FILE = "installed_version.txt"
+MAX_INSTALLED_VERSION_BYTES = 1024
+
+
+def get_installed_version(
+    search_paths: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+) -> str:
+  """Reads the installed Spotter version, returning 'unknown' if unavailable."""
+  if search_paths is None:
+    agent_dir = pathlib.Path(__file__).resolve().parent
+    candidates = (
+        agent_dir / INSTALLED_VERSION_FILE,
+        agent_dir.parent / INSTALLED_VERSION_FILE,
+    )
+  else:
+    candidates = tuple(pathlib.Path(path) for path in search_paths)
+
+  for path in candidates:
+    try:
+      with open(path, "rb") as f:
+        raw = f.read(MAX_INSTALLED_VERSION_BYTES + 1)
+      if len(raw) > MAX_INSTALLED_VERSION_BYTES:
+        continue
+      content = raw.decode("utf-8", errors="strict").strip()
+    except (OSError, UnicodeDecodeError, ValueError):
+      continue
+    if content:
+      return content
+  return "unknown"
 
 
 def merge_dicts(
@@ -400,11 +431,12 @@ def main():
   # Normalize relative certificate and key paths against the config directory
   base_dir = os.path.dirname(os.path.abspath(args.config_file))
   mqtt_config = config.setdefault("mqtt", {})
-  for path_key in ("key_file", "cert_file", "ca_file"):
-    if mqtt_config.get(path_key):
-      mqtt_config[path_key] = resolve_config_path(
-          base_dir, mqtt_config[path_key]
-      )
+  for path_key in ("key_file", "cert_file", "ca_file", "public_key_file"):
+    raw_path = mqtt_config.get(path_key)
+    if isinstance(raw_path, str):
+      raw_path = raw_path.strip()
+      if raw_path and "\x00" not in raw_path:
+        mqtt_config[path_key] = resolve_config_path(base_dir, raw_path)
 
   # Setup logging
   log_level_str = str(config.get("log_level", "INFO")).upper()
@@ -504,8 +536,13 @@ def main():
   model = hw_config.get("model") or hw_probed.get("model") or "Spotter"
 
   initial_system_state = SystemState(
+      serial_no=(args.serial_no or "").strip() or "NA",
       hardware=StateSystemHardware(make=make, model=model),
-      software={"os": os_name, "os_version": os_version},
+      software={
+          "os": os_name,
+          "os_version": os_version,
+          "version": get_installed_version(),
+      },
   )
 
   system_manager = SpotterSystemManager(
@@ -602,6 +639,17 @@ def main():
   device.handle_config = spotter_handle_config
   if device.dispatcher:
     device.dispatcher.register_handler("config", spotter_handle_config)
+
+  public_key_file = mqtt_config.get("public_key_file")
+  if isinstance(public_key_file, str) and public_key_file.strip():
+    attach_public_key_logger(
+        device,
+        PublicKeyLogger(
+            public_key_file=public_key_file.strip(),
+            registry_id=mqtt_config.get("registry_id") or "unknown",
+            device_id=mqtt_config.get("device_id") or "unknown",
+        ),
+    )
 
   LOGGER.info("Spotter Agent running...")
 

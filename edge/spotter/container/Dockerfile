@@ -47,5 +47,8 @@ RUN setcap cap_net_raw,cap_net_admin=eip $(which tcpdump || echo /usr/bin/tcpdum
 RUN setcap cap_net_raw,cap_net_admin=eip $(which nmap || echo /usr/bin/nmap) || true
 ENV NMAP_PRIVILEGED=1
 
+ARG SPOTTER_VERSION=unknown
+RUN printf '%s\n' "${SPOTTER_VERSION:-unknown}" > /app/spotter/installed_version.txt
+
 WORKDIR /app
 ENTRYPOINT ["python3", "/app/spotter/agent.py"]
