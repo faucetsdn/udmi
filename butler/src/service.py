@@ -9,64 +9,13 @@ import time
 from typing import Any, Dict, List, Optional, Union
 
 from butler.src.dispatcher import MessageDispatcher
+from butler.src.handlers.upload_ingest import UploadIngestHandler
 from butler.src.rollout import RolloutManager
+from butler.src.topic import parse_mqtt_topic
 from udmi.common.connection import MessageConnection
 from udmi.common.db.influx import InfluxManager
 from udmi.common.db.postgres import PostgresManager
 from udmi.common.project_spec import parse_project_spec
-
-
-def parse_mqtt_topic(topic: str) -> Dict[str, Optional[str]]:
-    """Extracts envelope fields from a standard or UUFI MQTT topic."""
-    parts = [p for p in topic.strip("/").split("/") if p]
-    registry_id = None
-    device_id = None
-    sub_type = "events"
-    sub_folder = "update"
-
-    r_idx = -1
-    d_idx = -1
-    c_idx = -1
-    for i, p in enumerate(parts):
-        if p == "r":
-            r_idx = i
-        elif p == "d":
-            d_idx = i
-        elif p == "c":
-            c_idx = i
-
-    if r_idx >= 0 and r_idx + 1 < len(parts):
-        registry_id = parts[r_idx + 1]
-    if d_idx >= 0 and d_idx + 1 < len(parts):
-        device_id = parts[d_idx + 1]
-
-    if c_idx >= 0:
-        if c_idx + 1 < len(parts):
-            sub_type = parts[c_idx + 1]
-        if c_idx + 2 < len(parts):
-            sub_folder = parts[c_idx + 2]
-    else:
-        if d_idx >= 0:
-            if d_idx + 2 < len(parts):
-                sub_type = parts[d_idx + 2]
-            if d_idx + 3 < len(parts):
-                sub_folder = parts[d_idx + 3]
-        elif r_idx >= 0:
-            if r_idx + 2 < len(parts):
-                sub_type = parts[r_idx + 2]
-            if r_idx + 3 < len(parts):
-                sub_folder = parts[r_idx + 3]
-        elif len(parts) > 0 and parts[0] in ("events", "state", "commands", "config"):
-            sub_type = parts[0]
-            if len(parts) > 1:
-                sub_folder = parts[1]
-
-    return {
-        "deviceRegistryId": registry_id,
-        "deviceId": device_id or "empty",
-        "subType": sub_type or "events",
-        "subFolder": sub_folder or "update",
-    }
 
 
 class ButlerService:
@@ -77,6 +26,10 @@ class ButlerService:
         project_spec: Optional[str] = None,
         site_model: Optional[str] = None,
         always_save_raw: bool = True,
+        *,
+        archive_dir: Optional[str] = None,
+        gcs_bucket: Optional[str] = None,
+        gcs_prefix: str = "",
     ):
         self.project_spec = project_spec
         self.site_model = site_model
@@ -88,11 +41,19 @@ class ButlerService:
         self.postgres_manager.init_default_tables()
 
         self.rollout_manager = RolloutManager(postgres_manager=self.postgres_manager)
+        resolved_archive_dir = archive_dir or os.environ.get("BUTLER_ARCHIVE_DIR")
+        upload_handler = UploadIngestHandler(
+            gcs_bucket=gcs_bucket,
+            gcs_prefix=gcs_prefix,
+            archive_dir=resolved_archive_dir,
+            postgres_manager=self.postgres_manager,
+        )
 
         self.dispatcher = MessageDispatcher(
             postgres_manager=self.postgres_manager,
             influx_manager=self.influx_manager,
             always_save_raw=always_save_raw,
+            upload_handler=upload_handler,
         )
 
         self.connection = MessageConnection(
@@ -131,7 +92,7 @@ class ButlerService:
                 "deviceId": data.get("deviceId") or topic_env.get("deviceId"),
                 "subType": data.get("subType") or topic_env.get("subType"),
                 "subFolder": data.get("subFolder") or topic_env.get("subFolder"),
-                "subSetKey": data.get("subSetKey"),
+                "subSetKey": data.get("subSetKey") or topic_env.get("subSetKey"),
                 "projectId": data.get("projectId") or self.spec_info.get("project"),
                 "publishTime": data.get("publishTime") or (datetime.utcnow().isoformat() + "Z"),
                 "transactionId": data.get("transactionId"),
