@@ -60,6 +60,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -430,8 +431,14 @@ public class DiscoverySequences extends SequenceBase {
     sleepFor("discovery events synchronized", EVENT_JITTER_SLEEP_TIME);
 
     List<DiscoveryEvents> events = popReceivedEvents(DiscoveryEvents.class);
-
     Date generation = deviceConfig.discovery.families.get(scanFamily).generation;
+    validateScanEvents(events, generation, actualCount, effectiveDepth, networks, targets);
+  }
+
+  void validateScanEvents(List<DiscoveryEvents> events, Date generation, int actualCount,
+      Depth effectiveDepth, Set<String> networks, Set<String> targets) {
+    initializeFamilies();
+    final boolean expectedEnumeration = effectiveDepth == Depth.DETAILS;
     SortedSet<Integer> eventNos = events.stream().map(event -> event.event_no)
         .filter(Objects::nonNull).collect(Collectors.toCollection(TreeSet::new));
     debug(format("Received discovery %s events with event_nos %s", generation, eventNos));
@@ -452,13 +459,14 @@ public class DiscoverySequences extends SequenceBase {
 
     checkDiscoveryEventNumbers(eventNos, expectedEvents, actualCount);
 
-    Set<String> discoveredAddresses = events.stream().map(x -> x.addr).filter(Objects::nonNull)
-        .collect(toSet());
+    List<DiscoveryEvents> normalizedEvents = normalizePeerEvents(events, effectiveDepth);
 
     if (effectiveDepth == Depth.BUCKETS) {
+      Set<String> discoveredAddresses = normalizedEvents.stream().map(x -> x.addr)
+          .filter(Objects::nonNull).collect(toSet());
       checkThat("no scan addresses present in buckets scan", discoveredAddresses.isEmpty());
-      List<String> discoveredNetList = events.stream().map(x -> x.network).filter(Objects::nonNull)
-          .toList();
+      List<String> discoveredNetList = normalizedEvents.stream().map(x -> x.network)
+          .filter(Objects::nonNull).toList();
       Set<String> duplicateNets = discoveredNetList.stream()
           .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()))
           .entrySet().stream().filter(p -> p.getValue() > 1).map(Entry::getKey)
@@ -473,19 +481,40 @@ public class DiscoverySequences extends SequenceBase {
       checkThat("all scan addresses are unique", duplicates.isEmpty(),
           "duplicates: " + CSV_JOINER.join(duplicates));
 
+      Set<String> discoveredAddresses = normalizedEvents.stream().map(x -> x.addr)
+          .filter(Objects::nonNull).collect(toSet());
       Set<String> expTargets = expectedTargetDevices(networks, targets);
       SetView<String> diffTargets = symmetricDifference(discoveredAddresses, expTargets);
       checkThat("all expected addresses were found", diffTargets.isEmpty(),
           format("expected %s, found %s", expTargets, discoveredAddresses));
     }
 
-    Set<String> discoveredNetworks = events.stream().map(x -> x.network).filter(Objects::nonNull)
-        .collect(toSet());
+    Set<String> discoveredNetworks = normalizedEvents.stream().map(x -> x.network)
+        .filter(Objects::nonNull).collect(Collectors.toCollection(HashSet::new));
     Set<String> expNet = Optional.ofNullable(networks)
         .orElseGet(() -> expectedTargetNetworks(targets));
+    if (effectiveDepth == Depth.BUCKETS) {
+      String selfNet = selfScanNetwork();
+      if (selfNet != null && !expNet.contains(selfNet)) {
+        discoveredNetworks.remove(selfNet);
+      }
+    }
     SetView<String> diffNetworks = symmetricDifference(discoveredNetworks, expNet);
     checkThat("all expected networks were found", diffNetworks.isEmpty(),
         format("expected %s, found %s", expNet, discoveredNetworks));
+  }
+
+  List<DiscoveryEvents> normalizePeerEvents(List<DiscoveryEvents> events, Depth effectiveDepth) {
+    if (effectiveDepth == Depth.BUCKETS) {
+      return events;
+    }
+    String selfAddr = selfScanAddr();
+    if (selfAddr == null) {
+      return events;
+    }
+    return events.stream()
+        .filter(event -> event.addr == null || !Objects.equals(selfAddr, event.addr))
+        .toList();
   }
 
   private void checkDiscoveryEventNumbers(SortedSet<Integer> eventNos, int expectedEvents,
@@ -508,9 +537,10 @@ public class DiscoverySequences extends SequenceBase {
     return expectedTargetDevices(networks, null);
   }
 
-  private SortedSet<String> expectedTargetDevices(Set<String> networks, Set<String> targets) {
+  SortedSet<String> expectedTargetDevices(Set<String> networks, Set<String> targets) {
     initializeFamilies();
     return siteModel.metadataStream()
+        .filter(this::isExpectedScanTarget)
         .filter(entry -> onExpectedNetwork(entry, networks))
         .map(this::scanFamilyAddr)
         .filter(Objects::nonNull)
@@ -549,16 +579,34 @@ public class DiscoverySequences extends SequenceBase {
         entry.getValue().localnet.families.get(scanFamily).network));
   }
 
-  private SortedSet<String> expectedTargetNetworks(Set<String> targets) {
+  SortedSet<String> expectedTargetNetworks(Set<String> targets) {
     initializeFamilies();
     return siteModel.metadataStream()
-        .filter(entry -> matchesTarget(targets, getLocalnetAddr(entry)))
+        .filter(this::isExpectedScanTarget)
+        .filter(entry -> matchesTarget(targets, scanFamilyAddr(entry)))
         .map(this::scanFamilyNetwork)
         .filter(Objects::nonNull).collect(Collectors.toCollection(TreeSet::new));
   }
 
-  private String getLocalnetAddr(Entry<String, Metadata> entry) {
-    return catchToNull(() -> entry.getValue().localnet.families.get(scanFamily).addr);
+  private boolean isExpectedScanTarget(Entry<String, Metadata> entry) {
+    return !getDeviceId().equals(entry.getKey());
+  }
+
+  private Metadata selfMetadata() {
+    if (deviceMetadata != null) {
+      return deviceMetadata;
+    }
+    return catchToNull(() -> siteModel.getMetadata(getDeviceId()));
+  }
+
+  private String selfScanAddr() {
+    requireNonNull(scanFamily, "no scan family defined");
+    return catchToNull(() -> selfMetadata().localnet.families.get(scanFamily).addr);
+  }
+
+  private String selfScanNetwork() {
+    requireNonNull(scanFamily, "no scan family defined");
+    return catchToNull(() -> selfMetadata().localnet.families.get(scanFamily).network);
   }
 
   private String detailScanPending() {
@@ -705,7 +753,7 @@ public class DiscoverySequences extends SequenceBase {
             deviceEntry.getKey(), extraMetadata, extraDiscovered);
   }
 
-  private Entry<String, Metadata> targetMetadata(String scanAddr) {
+  Entry<String, Metadata> targetMetadata(String scanAddr) {
     return siteModel.allMetadata().entrySet().stream()
         .filter(entry -> scanAddr.equals(scanFamilyAddr(entry)))
         .findFirst()
@@ -775,6 +823,19 @@ public class DiscoverySequences extends SequenceBase {
     final int activeCount = namedState.active_count;
     sleepFor("discovery events synchronized", EVENT_JITTER_SLEEP_TIME);
     List<DiscoveryEvents> events = popReceivedEvents(DiscoveryEvents.class);
+    validateNamedScanEvents(events, generation, activeCount);
+
+    namedScan.family = "invalid_family";
+    waitUntil("changed unsupported family reported as scan error", WAITING_PERIOD,
+        this::detailNamedScanError);
+
+    deviceConfig.discovery.scans = null;
+    untilTrue("named scan state removed", () -> deviceState.discovery.scans == null
+        || !deviceState.discovery.scans.containsKey(NAMED_SCAN));
+  }
+
+  void validateNamedScanEvents(List<DiscoveryEvents> events, Date generation, int activeCount) {
+    initializeFamilies();
     int expectedEvents = activeCount + EVENT_MARKERS;
     checkThat("received expected number of discovery events", events.size() == expectedEvents);
     checkThat("all events attributed to named scan", events.stream().allMatch(
@@ -785,20 +846,13 @@ public class DiscoverySequences extends SequenceBase {
         .filter(Objects::nonNull).collect(Collectors.toCollection(TreeSet::new));
     checkDiscoveryEventNumbers(eventNos, expectedEvents, activeCount);
 
-    Set<String> discoveredAddresses = events.stream().map(event -> event.addr)
+    List<DiscoveryEvents> normalizedEvents = normalizePeerEvents(events, ENTRIES);
+    Set<String> discoveredAddresses = normalizedEvents.stream().map(event -> event.addr)
         .filter(Objects::nonNull).collect(toSet());
     Set<String> expectedAddresses = expectedTargetDevices(null);
     checkThat("all expected addresses were found",
         discoveredAddresses.equals(expectedAddresses),
         format("expected %s, found %s", expectedAddresses, discoveredAddresses));
-
-    namedScan.family = "invalid_family";
-    waitUntil("changed unsupported family reported as scan error", WAITING_PERIOD,
-        this::detailNamedScanError);
-
-    deviceConfig.discovery.scans = null;
-    untilTrue("named scan state removed", () -> deviceState.discovery.scans == null
-        || !deviceState.discovery.scans.containsKey(NAMED_SCAN));
   }
 
   private String detailFamilyPending(Date familyGeneration) {
