@@ -1,2 +1,2 @@
-Exceptions for DDC-1
-  invalid modbus adjunct key 'bits'; allowed keys are [protocol, device, baud, parity, data_bits, stop_bits]
+Warnings for DDC-1 (1):
+  [validation] invalid modbus adjunct key 'bits'; allowed keys are [protocol, device, baud, parity, data_bits, stop_bits]

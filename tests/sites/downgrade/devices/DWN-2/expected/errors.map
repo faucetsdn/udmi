@@ -1,5 +1,5 @@
-Exceptions for DWN-2
-  While loading device metadata for DWN-2
+Errors for DWN-2 (1):
+  [loading] While loading device metadata for DWN-2
     While converting strict to udmi.schema.Metadata
       While converting string/string to udmi.schema.Metadata
         Unrecognized field "grumpy" (class udmi.schema.Metadata), not marked as ignorable (18 known properties: "upgraded_from", "gateway", "operation", "externals", "hash", "system", "discovery", "alarmset", "localnet", "structure", "cloud", "timestamp", "version", "relationships", "features", "testing", "pointset", "policy") at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 5, column: 15] (through reference chain: udmi.schema.Metadata["grumpy"])

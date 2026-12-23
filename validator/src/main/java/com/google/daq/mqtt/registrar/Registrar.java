@@ -58,7 +58,10 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.google.daq.mqtt.external.ExternalProcessor;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceAction;
 import com.google.daq.mqtt.registrar.LocalDevice.DeviceKind;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceOutcome;
+import com.google.daq.mqtt.registrar.LocalDevice.DeviceStatus;
 import com.google.daq.mqtt.util.CloudDeviceSettings;
 import com.google.daq.mqtt.util.CloudIotManager;
 import com.google.daq.mqtt.util.DeviceGatewayBoundException;
@@ -77,6 +80,7 @@ import com.google.udmi.util.MessageValidator;
 import com.google.udmi.util.PubSubReflector;
 import com.google.udmi.util.SiteModel;
 import com.google.udmi.util.ValidationError;
+import com.google.udmi.util.ValidationWarning;
 import com.networknt.schema.Schema;
 import java.io.File;
 import java.io.FileInputStream;
@@ -88,6 +92,7 @@ import java.time.Instant;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -103,6 +108,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -132,6 +138,9 @@ public class Registrar {
   static final String ENVELOPE_SCHEMA_JSON = "envelope.json";
   static final String METADATA_SCHEMA_JSON = "metadata.json";
   static final String DEVICE_ERRORS_MAP = "errors.map";
+  static final String ERRORS_KEY = "errors";
+  static final String WARNINGS_KEY = "warnings";
+  static final String OUTCOMES_KEY = "outcomes";
   private static final String SCHEMA_SUFFIX = ".json";
   private static final String SCHEMA_NAME = "UDMI";
   private static final String SWARM_SUBFOLDER = "swarm";
@@ -158,6 +167,8 @@ public class Registrar {
   private final AtomicInteger updatedDevices = new AtomicInteger();
   private final Map<String, ExternalProcessor> processors = new ConcurrentHashMap<>();
   private Map<Credential, Set<String>> credentialDevices;
+  private BiFunction<ExecutionConfiguration, String, CloudIotManager> cloudIotManagerFactory =
+      CloudIotManager::new;
   private CloudIotManager cloudIotManager;
   private File schemaBase;
   private PubSubPusher updatePusher;
@@ -233,17 +244,6 @@ public class Registrar {
         altRegistry);
     siteModel.resetRegistryId(altRegistry);
     execute();
-  }
-
-  @SuppressWarnings("unchecked")
-  private static Map<String, String> getErrorKeyMap(Map<String, Object> resultMap,
-      String errorKey) {
-    return (Map<String, String>) resultMap.computeIfAbsent(errorKey, cat -> new TreeMap<>());
-  }
-
-  @SuppressWarnings("unchecked")
-  private static int getErrorSummaryDetail(Object value) {
-    return ((Map<String, Object>) value).size();
   }
 
   private static boolean isNotGateway(CloudModel device) {
@@ -406,6 +406,14 @@ public class Registrar {
 
   @VisibleForTesting
   protected void execute(Runnable modelMunger) {
+    workingDevices = null;
+    extraDevices = null;
+    cloudModels = null;
+    lastErrorSummary = null;
+    operationCounts.clear();
+    updatedDevices.set(0);
+    summarizers.forEach(summarizer -> summarizer.outFile.delete());
+    boolean errorsWritten = false;
     try {
       if (projectId != null) {
         initializeCloudProject();
@@ -421,6 +429,13 @@ public class Registrar {
         processSiteMetadata();
         processAllDevices(modelMunger);
       }
+      if (workingDevices != null) {
+        try {
+          writeDeviceErrorMaps();
+        } finally {
+          errorsWritten = true;
+        }
+      }
       writeErrors();
     } catch (ExceptionMap em) {
       ExceptionMap.format(em).write(System.err);
@@ -428,6 +443,9 @@ public class Registrar {
     } catch (Exception ex) {
       throw new RuntimeException("main exception", ex);
     } finally {
+      if (!errorsWritten && workingDevices != null) {
+        writeDeviceErrorMapsOnAbort();
+      }
       shutdown();
     }
   }
@@ -467,6 +485,17 @@ public class Registrar {
   @VisibleForTesting
   protected Map<String, LocalDevice> getWorkingDevices() {
     return workingDevices;
+  }
+
+  @VisibleForTesting
+  Map<ModelOperation, Integer> getOperationCounts() {
+    return operationCounts.entrySet().stream()
+        .collect(Collectors.toMap(Entry::getKey, entry -> entry.getValue().get()));
+  }
+
+  @VisibleForTesting
+  int getUpdatedDevices() {
+    return updatedDevices.get();
   }
 
   private void processSiteMetadata() {
@@ -533,43 +562,110 @@ public class Registrar {
     return lastErrorSummary;
   }
 
+  private void writeDeviceErrorMaps() {
+    if (doNotUpdate) {
+      return;
+    }
+    RuntimeException firstFailure = null;
+    for (LocalDevice device : new TreeMap<>(workingDevices).values()) {
+      try {
+        device.writeErrors();
+      } catch (RuntimeException e) {
+        if (firstFailure == null) {
+          firstFailure = e;
+        } else {
+          firstFailure.addSuppressed(e);
+        }
+      }
+    }
+    if (firstFailure != null) {
+      throw firstFailure;
+    }
+  }
+
+  private void writeDeviceErrorMapsOnAbort() {
+    if (doNotUpdate) {
+      return;
+    }
+    for (LocalDevice device : new TreeMap<>(workingDevices).values()) {
+      try {
+        device.writeErrorsOnAbort();
+      } catch (Exception secondary) {
+        System.err.printf("Error writing device errors for %s during failure cleanup: %s%n",
+            device.getDeviceId(), friendlyStackTrace(secondary));
+      }
+    }
+  }
+
   private void writeErrors() throws RuntimeException {
-    Map<String, Object> errorSummary = new TreeMap<>();
     if (workingDevices == null) {
       return;
     }
-    ifNotTrueThen(doNotUpdate, () -> workingDevices.values().forEach(LocalDevice::writeErrors));
-    workingDevices.values().forEach(device -> {
-      getErrorKeyMap(errorSummary, ExceptionCategory.status.toString())
-          .put(device.getDeviceId(), device.getStatus().toString());
-      getDeviceErrorEntries(device).forEach(error -> getErrorKeyMap(errorSummary, error.getKey())
-          .put(device.getDeviceId(), error.getValue().message));
-    });
+
+    Map<String, String> statusMap = new TreeMap<>();
+    Map<String, Map<String, String>> errorsByCategory = new TreeMap<>();
+    Map<String, Map<String, String>> warningsByCategory = new TreeMap<>();
+    Map<String, DeviceOutcome> outcomesMap = new TreeMap<>();
+    Map<DeviceStatus, Integer> statusCounts = new EnumMap<>(DeviceStatus.class);
+    Map<DeviceAction, Integer> actionCounts = new EnumMap<>(DeviceAction.class);
+    int configGeneratedCount = 0;
+    int metadataNormalizedCount = 0;
+
+    for (LocalDevice device : workingDevices.values()) {
+      String deviceId = device.getDeviceId();
+      DeviceOutcome outcome = device.getOutcome();
+      statusMap.put(deviceId, outcome.status.toString());
+      outcomesMap.put(deviceId, outcome);
+      statusCounts.merge(outcome.status, 1, Integer::sum);
+      if (outcome.action != null) {
+        actionCounts.merge(outcome.action, 1, Integer::sum);
+      }
+      if (outcome.config_generated) {
+        configGeneratedCount++;
+      }
+      if (outcome.metadata_normalized) {
+        metadataNormalizedCount++;
+      }
+      collectCategoryMessages(errorsByCategory, deviceId, device.getErrorEntries());
+      collectCategoryMessages(warningsByCategory, deviceId, device.getWarningEntries());
+    }
+
+    Map<String, Object> errorSummary = new TreeMap<>();
+    errorSummary.put(ExceptionCategory.status.toString(), statusMap);
+    if (!errorsByCategory.isEmpty()) {
+      errorSummary.put(ERRORS_KEY, errorsByCategory);
+    }
+    if (!warningsByCategory.isEmpty()) {
+      errorSummary.put(WARNINGS_KEY, warningsByCategory);
+    }
+    errorSummary.put(OUTCOMES_KEY, outcomesMap);
+
+    Map<String, String> extraMap = null;
     if (extraDevices != null && !extraDevices.isEmpty()) {
-      errorSummary.put(ExceptionCategory.extra.toString(),
-          extraDevices.stream().collect(Collectors.toMap(Function.identity(),
-              id -> cloudModels.get(id).operation.toString())));
+      extraMap = extraDevices.stream().collect(Collectors.toMap(Function.identity(),
+          id -> ofNullable(catchToNull(() -> cloudModels.get(id).operation))
+              .orElse(ModelOperation.READ).toString(), (a, b) -> a, TreeMap::new));
+      errorSummary.put(ExceptionCategory.extra.toString(), extraMap);
     }
-    System.err.println("\nSummary:");
-    errorSummary.forEach((key, value) -> System.err.println(
-        "  Device " + key + ": " + getErrorSummaryDetail(value)));
-    System.err.println("Out of " + workingDevices.size() + " total.");
-    if (!operationCounts.isEmpty()) {
-      System.err.println("Operations:");
-      operationCounts.forEach((op, count) -> System.err.println(
-          "  " + op + ": " + count.get()));
-    }
-    // WARNING! entries inserted into `errorSummary` ABOVE this comment must have a map value ^^^^^^
+
+    List<String> siteMetadataIssues = siteModel.siteMetadataExceptionMap == null
+        ? List.of()
+        : siteModel.siteMetadataExceptionMap.stream()
+            .map(Entry::getValue)
+            .map(Exception::getMessage)
+            .collect(Collectors.toList());
+
+    printConsoleSummary(workingDevices.size(), statusCounts, actionCounts, configGeneratedCount,
+        metadataNormalizedCount, errorsByCategory, warningsByCategory, siteMetadataIssues,
+        extraMap);
+
     errorSummary.put(CLOUD_VERSION_KEY, getCloudVersionInfo());
     errorSummary.put(TIMESTAMP_KEY, currentRunTimestamp);
-    lastErrorSummary = errorSummary;
     errorSummary.put(UDMI_VERSION_KEY, Common.getUdmiVersion());
-    ifNotNullThen(siteModel.siteMetadataExceptionMap,
-        exceptions -> ifNotTrueThen(exceptions.isEmpty(), () ->
-            errorSummary.put(SITE_METADATA_KEY, exceptions.stream()
-                .map(Entry::getValue)
-                .map(Exception::getMessage)
-                .collect(Collectors.toList()))));
+    if (!siteMetadataIssues.isEmpty()) {
+      errorSummary.put(SITE_METADATA_KEY, siteMetadataIssues);
+    }
+    lastErrorSummary = errorSummary;
     summarizers.forEach(summarizer -> {
       File outFile = summarizer.outFile;
       try {
@@ -581,8 +677,63 @@ public class Registrar {
     });
   }
 
-  private Set<Entry<String, ErrorTree>> getDeviceErrorEntries(LocalDevice device) {
-    return device.getTreeChildren();
+  private static void collectCategoryMessages(Map<String, Map<String, String>> target,
+      String deviceId, List<Entry<String, ErrorTree>> entries) {
+    for (Entry<String, ErrorTree> entry : entries) {
+      String message = LocalDevice.summarizeErrorTree(entry.getValue());
+      target.computeIfAbsent(entry.getKey(), k -> new TreeMap<>())
+          .merge(deviceId, message, (a, b) -> a + "; " + b);
+    }
+  }
+
+  private void printConsoleSummary(int totalDevices, Map<DeviceStatus, Integer> statusCounts,
+      Map<DeviceAction, Integer> actionCounts, int configGeneratedCount,
+      int metadataNormalizedCount, Map<String, Map<String, String>> errorsByCategory,
+      Map<String, Map<String, String>> warningsByCategory, List<String> siteMetadataIssues,
+      Map<String, String> extraMap) {
+    System.err.println("\nSummary:");
+    String statusBreakdown = formatEnumCounts(statusCounts);
+    System.err.printf("  Total devices: %d%s%n", totalDevices,
+        statusBreakdown.isEmpty() ? "" : " (" + statusBreakdown + ")");
+    String actionBreakdown = formatEnumCounts(actionCounts);
+    System.err.printf("  Outcomes: %sconfig_generated: %d/%d, metadata_normalized: %d/%d%n",
+        actionBreakdown.isEmpty() ? "" : actionBreakdown + " | ",
+        configGeneratedCount, totalDevices, metadataNormalizedCount, totalDevices);
+    printCategorySummary("Errors:", errorsByCategory);
+    printCategorySummary("Warnings (non-blocking):", warningsByCategory);
+    if (!siteMetadataIssues.isEmpty()) {
+      String label = siteModel.getStrictWarnings()
+          ? "Site metadata errors:" : "Site metadata warnings:";
+      System.err.printf("  %s %d%n", label, siteMetadataIssues.size());
+      siteMetadataIssues.forEach(msg -> System.err.printf("    %s%n", msg));
+    }
+    if (extraMap != null && !extraMap.isEmpty()) {
+      System.err.printf("  Extra devices: %d%n", extraMap.size());
+    }
+    if (!operationCounts.isEmpty()) {
+      System.err.println("Operations:");
+      operationCounts.forEach((op, count) -> System.err.println(
+          "  " + op + ": " + count.get()));
+    }
+  }
+
+  private static <E extends Enum<E>> String formatEnumCounts(Map<E, Integer> counts) {
+    return counts.entrySet().stream()
+        .map(entry -> entry.getKey() + ": " + entry.getValue())
+        .collect(Collectors.joining(", "));
+  }
+
+  private static void printCategorySummary(String heading,
+      Map<String, Map<String, String>> byCategory) {
+    if (byCategory.isEmpty()) {
+      return;
+    }
+    System.err.println("  " + heading);
+    byCategory.forEach((category, devices) -> {
+      Entry<String, String> sample = devices.entrySet().iterator().next();
+      System.err.printf("    %s: %d (e.g. %s: %s)%n",
+          category, devices.size(), sample.getKey(), sample.getValue());
+    });
   }
 
   private SetupUdmiConfig getCloudVersionInfo() {
@@ -637,7 +788,7 @@ public class Registrar {
 
   private void initializeCloudProject() {
     PubSubReflector.setReflectTopic(reflectTopic);
-    cloudIotManager = new CloudIotManager(siteModel.getExecutionConfiguration(),
+    cloudIotManager = cloudIotManagerFactory.apply(siteModel.getExecutionConfiguration(),
         REGISTRAR_TOOL_NAME);
     System.err.printf(
         "Working with project %s registry %s/%s%n",
@@ -654,6 +805,12 @@ public class Registrar {
     blockUnknown = ofNullable(blockUnknown)
         .orElse(Objects.requireNonNullElse(cloudIotManager.executionConfiguration.block_unknown,
             DEFAULT_BLOCK_UNKNOWN));
+  }
+
+  @VisibleForTesting
+  void setCloudIotManagerFactory(
+      BiFunction<ExecutionConfiguration, String, CloudIotManager> factory) {
+    cloudIotManagerFactory = requireNonNull(factory);
   }
 
   private <T> void ifNullUpdate(T old, T next, Consumer<T> update) {
@@ -837,7 +994,7 @@ public class Registrar {
 
     executeDelete(toDelete, reason);
 
-    if (expungeDevices) {
+    if (expungeDevices && !dryRun) {
       Set<String> existingExtras = siteModel.getExtraDevices();
       Set<String> toExpunge = ofNullable(explicitDevices).orElse(existingExtras);
       Set<String> toReap = intersection(existingExtras, toExpunge);
@@ -868,10 +1025,12 @@ public class Registrar {
       double seconds = between.getSeconds() + between.getNano() / 1e9;
       System.err.printf("Deleted %d devices in %.03fs%n", original.size(), seconds);
 
-      Set<String> deviceIds = fetchCloudModels().keySet();
-      Set<String> remaining = intersection(deviceIds, original);
-      if (!remaining.isEmpty()) {
-        throw new RuntimeException("Did not delete all devices! " + CSV_JOINER.join(remaining));
+      if (!dryRun) {
+        Set<String> deviceIds = fetchCloudModels().keySet();
+        Set<String> remaining = intersection(deviceIds, original);
+        if (!remaining.isEmpty()) {
+          throw new RuntimeException("Did not delete all devices! " + CSV_JOINER.join(remaining));
+        }
       }
     } catch (Exception e) {
       throw new RuntimeException("While deleting cloud devices", e);
@@ -893,6 +1052,25 @@ public class Registrar {
       deleteDevice(allDevices, id);
     } catch (Exception e) {
       System.err.println("Exception caught during execution: " + friendlyStackTrace(e));
+      LocalDevice localDevice = workingDevices.get(id);
+      if (localDevice != null) {
+        localDevice.captureError(ExceptionCategory.registering, e);
+        localDevice.setAction(DeviceAction.FAILED);
+        localDevice.setOutcomeDetail(safeSummarize(e));
+      } else if (cloudModels != null) {
+        ifNotNullThen(cloudModels.get(id), cloudModel -> {
+          cloudModel.operation = ModelOperation.ERROR;
+          cloudModel.detail = friendlyStackTrace(e);
+          if (!doNotUpdate && !dryRun) {
+            try {
+              writeExtraCloudModel(id, cloudModel);
+            } catch (Exception secondary) {
+              System.err.printf("Error writing extra device model for %s: %s%n",
+                  id, friendlyStackTrace(secondary));
+            }
+          }
+        });
+      }
     }
   }
 
@@ -934,6 +1112,8 @@ public class Registrar {
       throw new RuntimeException("While deleting device " + deviceId, e);
     }
 
+    ifNotNullThen(workingDevices.get(deviceId),
+        d -> d.setAction(dryRun ? DeviceAction.DRY_RUN_DELETE : DeviceAction.DELETED));
     cloudModels.remove(deviceId);
   }
 
@@ -974,15 +1154,18 @@ public class Registrar {
       int totalCount) {
     LocalDevice localDevice = workingDevices.get(localName);
     if (!localDevice.isValid()) {
+      localDevice.setAction(DeviceAction.SKIPPED_INVALID);
       System.err.println("Skipping invalid device " + localName);
       return false;
     }
     if (shouldLimitDevice(localDevice)) {
+      localDevice.setAction(DeviceAction.SKIPPED_ACTIVE);
       System.err.println("Skipping active device " + localDevice.getDeviceId());
       return false;
     }
 
-    if (doNotUpdate && cloudModels.containsKey(localName)) {
+    if (doNotUpdate && cloudModels != null && cloudModels.containsKey(localName)) {
+      localDevice.setAction(DeviceAction.SKIPPED_EXISTS);
       return false;
     }
 
@@ -993,19 +1176,36 @@ public class Registrar {
       localDevice.writeConfigFile();
       if (cloudModels != null && updateCloudIoT) {
         created = pushToCloudIoT(localName, localDevice);
-        sendUpdateMessages(localDevice);
-        cloudModels.computeIfAbsent(localName, name -> fetchDevice(localName, true));
-        sendSwarmMessage(localDevice);
+        if (!dryRun) {
+          sendUpdateMessages(localDevice);
+          cloudModels.computeIfAbsent(localName, name -> fetchDevice(localName, true));
+          sendSwarmMessage(localDevice);
+        }
+        localDevice.setAction(dryRun
+            ? (created ? DeviceAction.DRY_RUN_CREATE : DeviceAction.DRY_RUN_UPDATE)
+            : (created ? DeviceAction.CREATED : DeviceAction.UPDATED));
 
         Duration between = Duration.between(start, Instant.now());
         double seconds = (between.getSeconds() + between.getNano() / 1e9) / runnerThreads;
         System.err.printf("Processed %s (%d/%d) in %.03fs (%s)%n", localName, count, totalCount,
             seconds, created ? "add" : "update");
+      } else {
+        localDevice.setAction(DeviceAction.LOCAL_ONLY);
       }
       ifTrueThen(updateMetadata, () -> updateDeviceMetadata(localName));
     } catch (Exception e) {
       System.err.printf("Error processing %s: %s%n", localDevice.getDeviceId(), e);
       localDevice.captureError(ExceptionCategory.registering, e);
+      localDevice.setAction(DeviceAction.FAILED);
+      localDevice.setOutcomeDetail(safeSummarize(e));
+      if (cloudModels != null && updateCloudIoT && localDevice.getConfigPushed() == null) {
+        // Assumes CloudIotManager.registerDevice still runs writeDeviceConfig on create/update
+        // failure and only throws its aggregated ExceptionMap afterward.
+        boolean configFailed = !(e instanceof ExceptionMap em)
+            || em.hasCategory(ExceptionCategory.configuring);
+        localDevice.setConfigPushed(!dryRun && !configFailed
+            && catchToNull(() -> localDevice.getSettings().config) != null);
+      }
     }
     return created;
   }
@@ -1054,9 +1254,22 @@ public class Registrar {
     return true;
   }
 
+  private static String safeSummarize(Exception e) {
+    try {
+      return LocalDevice.summarizeErrorTree(ExceptionMap.format(e));
+    } catch (Exception formatError) {
+      return friendlyStackTrace(e);
+    }
+  }
+
   private boolean pushToCloudIoT(String localName, LocalDevice localDevice) {
     System.err.println("Registering device " + localName + " with IoT provider...");
     boolean created = updateCloudIoT && updateCloudIoT(localDevice);
+    localDevice.setConfigPushed(
+        !dryRun && catchToNull(() -> localDevice.getSettings().config) != null);
+    if (dryRun) {
+      return created;
+    }
     CloudModel device =
         checkNotNull(fetchDevice(localName, created), "missing device " + localName);
     localDevice.updateModel(device);
@@ -1066,7 +1279,8 @@ public class Registrar {
   private boolean updateCloudIoT(LocalDevice localDevice) {
     String localName = localDevice.getDeviceId();
     fetchDevice(localName, false);
-    if (preDeleteDevice(localName)) {
+    boolean preDeleted = preDeleteDevice(localName);
+    if (preDeleted) {
       System.err.println("Deleting to incite recreation " + localName);
       if (dryRun) {
         System.err.println("Dry run: would delete device " + localName);
@@ -1076,7 +1290,7 @@ public class Registrar {
       recordOperation(ModelOperation.DELETE);
     }
 
-    ModelOperation registerOp = cloudIotManager.getRegisteredDevice(localName) == null
+    ModelOperation registerOp = preDeleted || cloudIotManager.getRegisteredDevice(localName) == null
         ? ModelOperation.CREATE : ModelOperation.UPDATE;
 
     if (dryRun) {
@@ -1084,9 +1298,10 @@ public class Registrar {
       recordOperation(registerOp);
       return registerOp == ModelOperation.CREATE;
     }
-    recordOperation(registerOp);
     CloudDeviceSettings localDeviceSettings = localDevice.getSettings();
-    return cloudIotManager.registerDevice(localName, localDeviceSettings);
+    boolean created = cloudIotManager.registerDevice(localName, localDeviceSettings);
+    recordOperation(registerOp);
+    return created;
   }
 
   private boolean preDeleteDevice(String localName) {
@@ -1180,19 +1395,24 @@ public class Registrar {
   }
 
   private void writeExtraDevice(String extraName, CloudModel augmentedModel) {
-    String devPath = format(SiteModel.EXTRA_DEVICES_FORMAT, extraName);
-    File extraDir = new File(siteDir, devPath);
+    File extraDir = new File(siteDir, format(SiteModel.EXTRA_DEVICES_FORMAT, extraName));
     try {
-      extraDir.mkdirs();
-      File modelFile = new File(extraDir, SiteModel.CLOUD_MODEL_FILE);
-      ifNotTrueThen(augmentedModel.equals(loadFile(CloudModel.class, modelFile)), () -> {
-        System.err.println("Writing extra device model to " + devPath);
-        writeFile(augmentedModel, modelFile);
-      });
+      writeExtraCloudModel(extraName, augmentedModel);
       updateExtraMetadata(extraName, extraDir);
     } catch (Exception e) {
       throw new RuntimeException("Writing extra device data " + extraDir.getAbsolutePath(), e);
     }
+  }
+
+  private void writeExtraCloudModel(String extraName, CloudModel augmentedModel) {
+    String devPath = format(SiteModel.EXTRA_DEVICES_FORMAT, extraName);
+    File extraDir = new File(siteDir, devPath);
+    extraDir.mkdirs();
+    File modelFile = new File(extraDir, SiteModel.CLOUD_MODEL_FILE);
+    ifNotTrueThen(augmentedModel.equals(loadFile(CloudModel.class, modelFile)), () -> {
+      System.err.println("Writing extra device model to " + devPath);
+      writeFile(augmentedModel, modelFile);
+    });
   }
 
   private void updateExtraMetadata(String extraName, File extraDir) {
@@ -1548,7 +1768,7 @@ public class Registrar {
     allWorking(LocalDevice::writeNormalized, "writing normalized", ExceptionCategory.metadata);
     allWorking(this::previewModel, "previewing model", ExceptionCategory.updating);
     allWorking(LocalDevice::validateExpectedFiles, "validating expected", ExceptionCategory.files);
-    allWorking(LocalDevice::validateSamples, "validate samples", ExceptionCategory.samples);
+    allWorking(LocalDevice::validateSamples, "validate samples", ExceptionCategory.samples, true);
 
     credentialDevices = new HashMap<>();
     workingDevices.values().forEach(device -> {
@@ -1565,20 +1785,35 @@ public class Registrar {
 
   private void processExternals(LocalDevice localDevice) {
     List<Exception> exceptionList = new ArrayList<>();
+    List<Exception> missingProcessors = new ArrayList<>();
     Map<String, LinkExternalsModel> ext = catchToNull(() -> localDevice.getMetadata().externals);
     ifNotNullThen(ext, map -> map.forEach((key, value) -> {
+      ExternalProcessor processor = processors.get(key);
+      if (processor == null) {
+        missingProcessors.add(new ValidationWarning("Missing external processor " + key));
+        return;
+      }
       try {
-        requireNonNull(processors.get(key), "Missing external processor " + key).process(
-            localDevice);
+        processor.process(localDevice);
       } catch (Exception e) {
         exceptionList.add(e);
       }
     }));
+    if (!missingProcessors.isEmpty()) {
+      Exception combined = missingProcessors.size() == 1
+          ? missingProcessors.get(0) : new ExceptionList(missingProcessors);
+      localDevice.captureWarning(ExceptionCategory.externals, combined);
+    }
     ExceptionList.throwIfNotEmpty(exceptionList);
   }
 
   private void allWorking(Consumer<LocalDevice> action, String message,
       ExceptionCategory category) {
+    allWorking(action, message, category, false);
+  }
+
+  private void allWorking(Consumer<LocalDevice> action, String message,
+      ExceptionCategory category, boolean warning) {
     AtomicInteger actionCount = new AtomicInteger();
     int setSize = workingDevices.size();
     System.err.printf("Starting %s for %d devices...%n", message, setSize);
@@ -1589,7 +1824,11 @@ public class Registrar {
       try {
         action.accept(localDevice);
       } catch (Exception e) {
-        localDevice.captureError(category, e);
+        if (warning) {
+          localDevice.captureWarning(category, e);
+        } else {
+          localDevice.captureError(category, e);
+        }
       }
     }));
 
@@ -1664,7 +1903,7 @@ public class Registrar {
           localDevice.validateEnvelope(
               cloudIotManager.getRegistryId(), cloudIotManager.getSiteName());
         } catch (Exception e) {
-          localDevice.captureError(ExceptionCategory.envelope,
+          localDevice.captureWarning(ExceptionCategory.envelope,
               new RuntimeException("While validating envelope", e));
         }
       }

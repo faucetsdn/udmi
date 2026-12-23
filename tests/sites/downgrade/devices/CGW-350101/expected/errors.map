@@ -1,2 +1,2 @@
-Exceptions for CGW-350101
-  Specified gateway_id DDC-35 not found in site model
+Errors for CGW-350101 (1):
+  [proxy] Specified gateway_id DDC-35 not found in site model

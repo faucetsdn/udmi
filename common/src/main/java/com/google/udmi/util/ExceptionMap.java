@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -62,25 +63,47 @@ public class ExceptionMap extends RuntimeException {
     } else if (e instanceof ErrorMapException errorMap) {
       errorMap.getMap().forEach((key, sub) ->
           errorTree.children.put(key, format(sub, newPrefix, indent)));
-    } else if (e instanceof ValidationException) {
-      ((ValidationException) e)
-          .getCausingExceptions()
-          .forEach(sub -> errorTree.children.put(multiTrim(sub.getMessage()),
-              format(sub, newPrefix, indent)));
+    } else if (e instanceof ValidationException validationException) {
+      for (ValidationException sub : validationException.getCausingExceptions()) {
+        putUniqueChild(errorTree.children, childKey(sub), format(sub, newPrefix, indent));
+      }
     } else if (e instanceof ExceptionList exceptionList) {
-      exceptionList.exceptions().forEach(sub -> {
-        errorTree.children.put(sub.getMessage(), format(sub, newPrefix, indent));
-      });
+      for (Exception sub : exceptionList.exceptions()) {
+        putUniqueChild(errorTree.children, childKey(sub), format(sub, newPrefix, indent));
+      }
     } else if (e.getCause() != null) {
       errorTree.child = format(e.getCause(), newPrefix, indent);
     }
     if (errorTree.children.isEmpty()) {
       errorTree.children = null;
     }
-    if (errorTree.child == null && errorTree.children == null && errorTree.message == null) {
-      errorTree.message = e.toString();
+    if (errorTree.child == null && errorTree.children == null
+        && (errorTree.message == null || errorTree.message.isBlank())) {
+      errorTree.message = formatExceptionFallback(e);
     }
     return errorTree;
+  }
+
+  private static String childKey(Throwable sub) {
+    String trimmed = multiTrim(sub.getMessage());
+    return trimmed.isBlank() ? formatExceptionFallback(sub) : trimmed;
+  }
+
+  private static String formatExceptionFallback(Throwable e) {
+    String localized = multiTrim(e.getLocalizedMessage());
+    return localized.isBlank()
+        ? e.getClass().getName()
+        : e.getClass().getName() + ": " + localized;
+  }
+
+  private static void putUniqueChild(Map<String, ErrorTree> children, String baseKey,
+      ErrorTree child) {
+    String key = baseKey;
+    int suffix = 1;
+    while (children.containsKey(key)) {
+      key = baseKey + " (" + (++suffix) + ")";
+    }
+    children.put(key, child);
   }
 
   private void forEach(BiConsumer<ExceptionCategory, Exception> consumer) {
@@ -115,11 +138,25 @@ public class ExceptionMap extends RuntimeException {
    * @param exception exception to add
    */
   public void put(ExceptionCategory key, Exception exception) {
-    Exception previous = exceptions.put(key, exception);
-    if (previous instanceof ExceptionList exceptionList) {
-      exceptionList.exceptions().add(exception);
-    } else if (previous != null) {
-      exceptions.put(key, new ExceptionList(List.of(previous, exception)));
+    if (exception == null) {
+      return;
+    }
+    Exception previous = exceptions.get(key);
+    if (previous == null) {
+      exceptions.put(key, exception);
+      return;
+    }
+    List<Exception> combined = new ArrayList<>();
+    appendFlattened(combined, previous);
+    appendFlattened(combined, exception);
+    exceptions.put(key, new ExceptionList(combined));
+  }
+
+  private static void appendFlattened(List<Exception> target, Exception exception) {
+    if (exception instanceof ExceptionList exceptionList) {
+      exceptionList.exceptions().forEach(sub -> appendFlattened(target, sub));
+    } else if (exception != null) {
+      target.add(exception);
     }
   }
 
@@ -228,7 +265,8 @@ public class ExceptionMap extends RuntimeException {
         children =
             children.entrySet().stream()
                 .filter(entry -> !entry.getValue().purge(ignoreErrors))
-                .collect(Collectors.toMap(Entry::getKey, Entry::getValue));
+                .collect(Collectors.toMap(
+                    Entry::getKey, Entry::getValue, (first, second) -> first, TreeMap::new));
         return children.isEmpty();
       }
       return false;

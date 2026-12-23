@@ -122,10 +122,11 @@ Waiting 61s for 4 tasks to complete...
 Updating errors site_model/devices/AHU-1/out/errors.map
 
 Summary:
-  Device envelope: 1
-  Device status: 4
-  Device validation: 1
-Out of 4 total.
+  Total devices: 4 (CLEAN: 3, WARNING: 1)
+  Outcomes: CREATED: 4 | config_generated: 4/4, metadata_normalized: 4/4
+  Warnings (non-blocking):
+    envelope: 1 (e.g. AHU-1: system.location.site ZZ-TRI-FECTA-AHU does not match expected ZZ-TRI-FECTA)
+    validation: 1 (e.g. AHU-1: $.system.location.site: does not match the regex pattern ^[A-Z]{2}-[A-Z]{3,4}-[A-Z0-9]{2,9}$)
 Registration summary available in /root/site_model/out/registration_summary.json
 Registration summary available in /root/site_model/out/registration_summary.csv
 ```

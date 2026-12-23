@@ -1,5 +1,5 @@
-Exceptions for AHU-22
-  While loading credentials for local device AHU-22
+Errors for AHU-22 (2):
+  [credentials] While loading credentials for local device AHU-22
     Proxied devices should not have cloud.auth_type defined
-  1 schema violations found
+  [validation] 1 schema violations found
     $.system.location: required property 'site' not found

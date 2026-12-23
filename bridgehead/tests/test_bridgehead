@@ -22,7 +22,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo ""
     echo "Expected Result:"
     echo "  - UDMIS becomes ready within timeout and Tomcat serves /bridgeheadManager/."
-    echo "  - Output matches expected summary count (Device extra: 6, Device status: 5)."
+    echo "  - Output matches expected summary count (Total devices: 5, validation: 1)."
     echo "  - Registrar processes discovery results for expected devices (AHU-22, SNS-4, GAT-123, UNK-1)."
     echo "  - Sequencer passes system_last_update and generates results.md and sequencer_GAT-123.json."
     echo "  - Prints 'Test PASSED' with exit code 0."
@@ -456,8 +456,9 @@ echo "Verifying registrar output..."
 cat out/registrar_output.txt
 
 # Verify expected summary
-grep -q "Device validation: 1" out/registrar_output.txt || failed=1
-grep -q "Device status: 5" out/registrar_output.txt || failed=1
+grep -q "Total devices: 5 (" out/registrar_output.txt || failed=1
+grep -q "  Warnings (non-blocking):" out/registrar_output.txt || failed=1
+grep -q "    validation: 1 (" out/registrar_output.txt || failed=1
 
 # Also verify specific processed lines as per sample output
 grep -q "Processed AHU-22" out/registrar_output.txt || failed=1

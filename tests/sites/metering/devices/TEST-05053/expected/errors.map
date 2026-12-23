@@ -1,13 +1,20 @@
-Exceptions for TEST-05053
-  schema validation errors
-    While converting device config
-      While converting point HOLDING_REGISTER_153
-        Point reference not allowed for family iot
+Errors for TEST-05053 (1):
+  [proxy] Specified gateway_id CGW-05 not found in site model
+
+Warnings for TEST-05053 (2):
+  [schema] schema validation errors
     While converting device config
       While converting point HOLDING_REGISTER_53
         Point reference not allowed for family iot
-  Specified gateway_id CGW-05 not found in site model
-  3 schema violations found
-    $.pointset.points: property 'HOLDING_REGISTER_53' is not defined in the schema and the schema does not allow additional properties
-    $.pointset.points: property 'HOLDING_REGISTER_153' is not defined in the schema and the schema does not allow additional properties
-    $.gateway.gateway_id: does not match the regex pattern ^[A-Z]{2,6}-[1-9][0-9]*$
+    While converting device config
+      While converting point HOLDING_REGISTER_153
+        Point reference not allowed for family iot
+  [validation] List of 3 exceptions
+    3 schema violations found
+      $.gateway.gateway_id: does not match the regex pattern ^[A-Z]{2,6}-[1-9][0-9]*$
+      $.pointset.points: property 'HOLDING_REGISTER_153' is not defined in the schema and the schema does not allow additional properties
+      $.pointset.points: property 'HOLDING_REGISTER_53' is not defined in the schema and the schema does not allow additional properties
+    While validating URL for point HOLDING_REGISTER_153: Point reference not allowed for family iot
+      Point reference not allowed for family iot
+    While validating URL for point HOLDING_REGISTER_53: Point reference not allowed for family iot
+      Point reference not allowed for family iot
