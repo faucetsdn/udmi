@@ -5,6 +5,8 @@ AHUs
 APDU
 APIs
 ARP
+ATN
+ATNs
 Ack
 Acks
 Agentic
@@ -34,6 +36,7 @@ DBO
 DBP
 DNS
 DUT
+DUTs
 Deduplication
 Dev
 Dockerized
@@ -55,6 +58,7 @@ GitOps
 Github
 GlobalId
 Gmail
+Grafana
 GraphQL
 Graphviz
 IAM

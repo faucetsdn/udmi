@@ -2,6 +2,7 @@
 
 # Guides
   
+- [Bridgehead and Device Cadre Testing](bridgehead_device_cadre.md) - Architecture and operational guide for local containerized device qualification using Bridgehead
 - [Device Testing with Sequencer](device_testing.md) - A guide on how to use Sequencer for device testing
 - [Development](development.md) - Information on contribution to the UDMI specification
 - [Sequencing](sequencing.md) - Additional notes about (developing) sequence tests
