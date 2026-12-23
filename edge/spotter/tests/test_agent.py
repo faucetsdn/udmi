@@ -16,6 +16,7 @@ from edge.spotter.src.agent import build_bacnet_provider
 from edge.spotter.src.agent import build_endpoint_config
 from edge.spotter.src.agent import calculate_local_password
 from edge.spotter.src.agent import enable_non_null_serialization
+from edge.spotter.src.agent import get_installed_version
 from edge.spotter.src.agent import load_config
 from edge.spotter.src.agent import merge_dicts
 from edge.spotter.src.agent import normalize_discovery_config
@@ -1481,6 +1482,282 @@ class TestSpotterDiscoveryManager(unittest.TestCase):
         setattr(DataModel, "_spotter_non_null_patched", orig_flag)
       elif hasattr(DataModel, "_spotter_non_null_patched"):
         delattr(DataModel, "_spotter_non_null_patched")
+
+
+class TestInstalledVersionAndPublicKeyWiring(unittest.TestCase):
+  """Tests installed version discovery and agent.main wiring."""
+
+  def setUp(self):
+    # pylint: disable=consider-using-with
+    self.test_dir = tempfile.TemporaryDirectory()
+
+  def tearDown(self):
+    self.test_dir.cleanup()
+
+  def test_get_installed_version_strips_and_falls_back(self):
+    """Reads first non-blank version file and defaults to 'unknown'."""
+    missing = os.path.join(self.test_dir.name, "missing.txt")
+    blank = os.path.join(self.test_dir.name, "blank.txt")
+    valid = os.path.join(self.test_dir.name, "installed_version.txt")
+    with open(blank, "w", encoding="utf-8") as f:
+      f.write("  \n\t ")
+    with open(valid, "w", encoding="utf-8") as f:
+      f.write(" 20261222_abc1234\n")
+
+    self.assertEqual(get_installed_version([valid]), "20261222_abc1234")
+    self.assertEqual(
+        get_installed_version([missing, blank, valid]), "20261222_abc1234"
+    )
+    self.assertEqual(get_installed_version([missing, blank]), "unknown")
+    self.assertEqual(get_installed_version([]), "unknown")
+
+    unreadable_dir = os.path.join(self.test_dir.name, "ver_dir")
+    os.mkdir(unreadable_dir)
+    bad_utf8 = os.path.join(self.test_dir.name, "bad_utf8.txt")
+    with open(bad_utf8, "wb") as f:
+      f.write(b"\xff\xfe")
+    oversized = os.path.join(self.test_dir.name, "oversized.txt")
+    with open(oversized, "wb") as f:
+      f.write(b"v" * 1025)
+    exact = os.path.join(self.test_dir.name, "exact.txt")
+    with open(exact, "wb") as f:
+      f.write(b"v" * 1024)
+
+    self.assertEqual(
+        get_installed_version([unreadable_dir, bad_utf8, oversized]), "unknown"
+    )
+    self.assertEqual(
+        get_installed_version([unreadable_dir, bad_utf8, oversized, valid]),
+        "20261222_abc1234",
+    )
+    self.assertEqual(get_installed_version([exact]), "v" * 1024)
+
+  def test_get_installed_version_default_paths_and_cwd_independence(self):
+    """Uses agent dir before parent dir and ignores current working dir."""
+    pkg_dir = os.path.join(self.test_dir.name, "pkg")
+    src_dir = os.path.join(pkg_dir, "src")
+    other_cwd = os.path.join(self.test_dir.name, "other_cwd")
+    os.makedirs(src_dir)
+    os.makedirs(other_cwd)
+    fake_agent = os.path.join(src_dir, "agent.py")
+    with open(fake_agent, "w", encoding="utf-8") as f:
+      f.write("")
+    with open(
+        os.path.join(other_cwd, "installed_version.txt"), "w", encoding="utf-8"
+    ) as f:
+      f.write("wrong-cwd-version\n")
+
+    parent_ver = os.path.join(pkg_dir, "installed_version.txt")
+    src_ver = os.path.join(src_dir, "installed_version.txt")
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(other_cwd)
+      with patch("edge.spotter.src.agent.__file__", fake_agent):
+        self.assertEqual(get_installed_version(), "unknown")
+        with open(parent_ver, "w", encoding="utf-8") as f:
+          f.write("20261222_parent1\n")
+        self.assertEqual(get_installed_version(), "20261222_parent1")
+        with open(src_ver, "w", encoding="utf-8") as f:
+          f.write("20261222_srcwin1\n")
+        self.assertEqual(get_installed_version(), "20261222_srcwin1")
+    finally:
+      os.chdir(orig_cwd)
+
+  def _run_main(
+      self,
+      config,
+      extra_argv=(),
+      os_info=None,
+      installed_version=None,
+  ):
+    from edge.spotter.src.agent import main as agent_main  # pylint: disable=import-outside-toplevel
+
+    config_path = os.path.join(self.test_dir.name, "config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+      json.dump(config, f)
+
+    captured_managers = []
+    failure_handlers = []
+    mock_device = MagicMock()
+    mock_device.register_connect_failure_handler.side_effect = (
+        failure_handlers.append
+    )
+
+    def fake_create_device(unused_endpoint, managers, **_kwargs):
+      captured_managers.extend(managers)
+      return mock_device
+
+    os_patch = (
+        patch("edge.spotter.src.agent.get_host_os_info", return_value=os_info)
+        if os_info is not None
+        else patch("edge.spotter.src.agent.get_host_os_info", return_value={})
+    )
+    ver_patch = (
+        patch(
+            "edge.spotter.src.agent.get_installed_version",
+            return_value=installed_version,
+        )
+        if installed_version is not None
+        else patch(
+            "edge.spotter.src.agent.get_installed_version",
+            return_value="unknown",
+        )
+    )
+    argv = ["agent.py", "--config_file", config_path, *extra_argv]
+    with (
+        patch("sys.argv", argv),
+        patch("edge.spotter.src.agent.signal.signal"),
+        patch("edge.spotter.src.agent.enable_non_null_serialization"),
+        patch("edge.spotter.src.agent.logging.basicConfig"),
+        patch("edge.spotter.src.agent.logging.FileHandler"),
+        patch(
+            "edge.spotter.src.agent.wait_for_broker_readiness",
+            return_value=True,
+        ),
+        os_patch,
+        ver_patch,
+        patch(
+            "edge.spotter.src.agent.create_device",
+            side_effect=fake_create_device,
+        ),
+    ):
+      agent_main()
+
+    sys_mgr = next(
+        m for m in captured_managers if isinstance(m, SpotterSystemManager)
+    )
+    return sys_mgr, mock_device, failure_handlers
+
+  def test_main_sets_software_version_and_resolves_public_key_file(self):
+    """Populates software.version and resolves relative/remapped public keys."""
+    keys_dir = os.path.join(self.test_dir.name, "keys")
+    os.mkdir(keys_dir)
+    pub_key_pem = (
+        "-----BEGIN PUBLIC KEY-----\nTESTKEYDATA\n-----END PUBLIC KEY-----\n"
+    )
+    with open(
+        os.path.join(keys_dir, "rsa_public.pem"), "w", encoding="utf-8"
+    ) as f:
+      f.write(pub_key_pem)
+    with open(
+        os.path.join(keys_dir, "rsa_private.pem"), "w", encoding="utf-8"
+    ) as f:
+      f.write("PRIVATE_SECRET_DO_NOT_LOG\n")
+
+    missing_host_pub = os.path.join(
+        self.test_dir.name,
+        "nonexistent_host",
+        "configs",
+        "keys",
+        "rsa_public.pem",
+    )
+    for configured_pub in ("keys/rsa_public.pem", missing_host_pub):
+      with self.subTest(public_key_file=configured_pub):
+        config = {
+            "mqtt": {
+                "registry_id": "US-TST-1",
+                "device_id": "DSN-1",
+                "key_file": "keys/rsa_private.pem",
+                "public_key_file": configured_pub,
+            },
+            "udmi": {"discovery": {"mode": "capture_only"}},
+        }
+        sys_mgr, unused_device, handlers = self._run_main(
+            config,
+            os_info={"PRETTY_NAME": "Debian 12", "VERSION_ID": "12"},
+            installed_version="20261222_abc1234",
+        )
+        self.assertEqual(
+            sys_mgr.system_state.software,
+            {
+                "os": "Debian 12",
+                "os_version": "12",
+                "version": "20261222_abc1234",
+            },
+        )
+        self.assertEqual(len(handlers), 1)
+        with self.assertLogs("mqtt", level="WARNING") as captured:
+          handlers[0](4)
+        msg = captured.records[0].getMessage()
+        self.assertIn("US-TST-1/DSN-1 not authenticated.", msg)
+        self.assertIn("TESTKEYDATA", msg)
+        self.assertNotIn("PRIVATE_SECRET_DO_NOT_LOG", msg)
+
+    for omitted_pub in (None, "", "   "):
+      with self.subTest(omitted_public_key_file=omitted_pub):
+        mqtt_cfg = {"registry_id": "US-TST-1", "device_id": "DSN-1"}
+        if omitted_pub is not None:
+          mqtt_cfg["public_key_file"] = omitted_pub
+        with self.assertNoLogs("spotter_agent", level="WARNING"):
+          _, _, handlers = self._run_main({
+              "mqtt": mqtt_cfg,
+              "udmi": {"discovery": {"mode": "capture_only"}},
+          })
+        self.assertEqual(handlers, [])
+
+    bad_cases = ((123, "int"), (True, "bool"), (["s"], "list"))
+    for bad_pub, expected_type in bad_cases:
+      with self.subTest(non_string_public_key_file=bad_pub):
+        with self.assertLogs("spotter_agent", level="WARNING") as captured:
+          _, _, handlers = self._run_main({
+              "mqtt": {
+                  "registry_id": "US-TST-1",
+                  "device_id": "DSN-1",
+                  "public_key_file": bad_pub,
+              },
+              "udmi": {"discovery": {"mode": "capture_only"}},
+          })
+        self.assertEqual(handlers, [])
+        joined = "\n".join(r.getMessage() for r in captured.records)
+        self.assertIn(f"type={expected_type}", joined)
+        self.assertNotIn(str(bad_pub), joined)
+
+    for nul_pub in ("bad\x00.pem", "/nonexistent/bad\x00.pem"):
+      with self.subTest(nul_public_key_file=nul_pub):
+        _, _, handlers = self._run_main({
+            "mqtt": {
+                "registry_id": "US-TST-1",
+                "device_id": "DSN-1",
+                "public_key_file": nul_pub,
+            },
+            "udmi": {"discovery": {"mode": "capture_only"}},
+        })
+        self.assertEqual(len(handlers), 1)
+        with self.assertLogs("mqtt", level="WARNING") as captured:
+          handlers[0](4)
+        msg = captured.records[0].getMessage()
+        self.assertNotIn("\x00", msg)
+        self.assertIn("\\x00", msg)
+
+  def test_main_populates_system_serial_no(self):
+    """Populates and logs state.system.serial_no with 'NA' fallback."""
+    config = {
+        "mqtt": {"registry_id": "US-TST-1", "device_id": "DSN-1"},
+        "udmi": {"discovery": {"mode": "capture_only"}},
+    }
+    cases = (
+        ([], "NA"),
+        (["--serial_no", "SN-12345"], "SN-12345"),
+        (["--serial_no", "  SN-12345  "], "SN-12345"),
+        (["--serial_no", ""], "NA"),
+        (["--serial_no", "   "], "NA"),
+    )
+    for extra_argv, expected in cases:
+      with self.subTest(extra_argv=extra_argv):
+        with self.assertLogs("spotter_agent", level="INFO") as captured:
+          sys_mgr, _, _ = self._run_main(config, extra_argv=extra_argv)
+        self.assertTrue(
+            any(
+                f"(Serial: {expected})..." in r.getMessage()
+                for r in captured.records
+            )
+        )
+        self.assertIsInstance(sys_mgr.system_state.serial_no, str)
+        self.assertEqual(sys_mgr.system_state.serial_no, expected)
+        state = State(version="1.5.7")
+        sys_mgr.update_state(state)
+        payload = strip_none_fields(json.loads(state.to_json()))
+        self.assertEqual(payload["system"]["serial_no"], expected)
 
 
 if __name__ == "__main__":

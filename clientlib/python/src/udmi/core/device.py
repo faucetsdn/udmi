@@ -26,6 +26,7 @@ from udmi.constants import UDMI_VERSION
 from udmi.core.auth.credential_manager import CredentialManager
 from udmi.core.blob import parse_blob_as_object
 from udmi.core.managers.base_manager import BaseManager
+from udmi.core.messaging.abstract_client import OnConnectFailureHandler
 from udmi.core.messaging.abstract_dispatcher import AbstractMessageDispatcher
 from udmi.core.persistence import DevicePersistence
 from udmi.core.persistence.file_backend import FilePersistenceBackend
@@ -139,6 +140,7 @@ class Device:
         self._state_lock = threading.RLock()
         self._redirection_handler: Optional[RedirectionHandler] = None
         self._connection_handler: Optional[ConnectionHandler] = None
+        self._connect_failure_handlers: List[OnConnectFailureHandler] = []
         LOGGER.info("Device initialized with %s managers.", len(self.managers))
 
     @property
@@ -173,18 +175,53 @@ class Device:
         self._connection_handler = handler
         LOGGER.info("Registered connection handler.")
 
+    def register_connect_failure_handler(
+        self, handler: OnConnectFailureHandler
+    ) -> None:
+        """
+        Registers a callback that is invoked when a connection attempt is
+        rejected by the broker.
+
+        Multiple distinct handlers may be registered and are called in
+        registration order; duplicate registrations of the same handler are
+        ignored.
+
+        Args:
+            handler: A function accepting the protocol reason code (int).
+        """
+        if handler not in self._connect_failure_handlers:
+            self._connect_failure_handlers.append(handler)
+        dispatcher = self.dispatcher
+        client = dispatcher.client if dispatcher is not None else None
+        if client is not None:
+            client.set_on_connect_failure_handler(self._on_connect_failure)
+        LOGGER.info("Registered connection failure handler.")
+
     def wire_up_dispatcher(self, dispatcher: AbstractMessageDispatcher) -> None:
         """
         Connects the device to its message dispatcher and finalizes setup.
         This must be called before .run()
         """
         LOGGER.debug("Wiring up dispatcher...")
-        if self.dispatcher is not None:
+        old_dispatcher = self.dispatcher
+        if old_dispatcher is not None:
             LOGGER.warning("Dispatcher already wired. Overwriting.")
+        if (
+            old_dispatcher is not None
+            and old_dispatcher is not dispatcher
+            and self._connect_failure_handlers
+        ):
+            old_client = old_dispatcher.client
+            if old_client is not None:
+                old_client.set_on_connect_failure_handler(None)
         self.dispatcher = dispatcher
         for manager in self.managers:
             manager.set_device_context(self, self.dispatcher)
         self._setup_message_handlers()
+        if self._connect_failure_handlers:
+            client = dispatcher.client
+            if client is not None:
+                client.set_on_connect_failure_handler(self._on_connect_failure)
 
     def _setup_message_handlers(self) -> None:
         """Registers handlers with the message dispatcher."""
@@ -196,6 +233,13 @@ class Device:
         LOGGER.debug("Registered config and command handlers.")
 
     # --- Connection Callbacks ---
+
+    def _on_connect_failure(self, rc: int) -> None:
+        for handler in list(self._connect_failure_handlers):
+            try:
+                handler(rc)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                LOGGER.error("Error in connection failure handler: %s", e)
 
     def on_ready(self) -> None:
         """

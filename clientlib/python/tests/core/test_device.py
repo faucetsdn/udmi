@@ -323,3 +323,71 @@ def test_publish_state_blocking_synchronization(test_device, mock_dispatcher):
     mock_dispatcher.publish_state.reset_mock()
     test_device._publish_state(bypass_throttle=True, blocking=True)
     assert mock_dispatcher.publish_state.call_args[1]["wait"] is True
+
+
+def test_wire_up_dispatcher_skips_connect_failure_without_handlers(
+    mock_endpoint_config,
+):
+    """Duck-typed dispatchers without a connect-failure hook work untouched."""
+    class _DuckDispatcher:
+        def __init__(self):
+            self.client = object()
+            self.registered = []
+
+        def register_handler(self, channel, handler):
+            self.registered.append((channel, handler))
+
+    persistence = MagicMock()
+    persistence.get_effective_endpoint.return_value = mock_endpoint_config
+    device = Device(managers=[], persistence_manager=persistence)
+    dispatcher = _DuckDispatcher()
+    device.wire_up_dispatcher(dispatcher)
+    assert [ch for ch, _ in dispatcher.registered] == ["config", "commands/#"]
+
+
+def test_register_connect_failure_handler_wires_rewires_and_isolates_errors(
+    test_device, mock_dispatcher
+):
+    """Connect-failure handlers wire immediately, dedupe, clear old, and isolate errors."""
+    seen = []
+    failing = MagicMock(side_effect=RuntimeError("boom"))
+
+    test_device.register_connect_failure_handler(failing)
+    test_device.register_connect_failure_handler(seen.append)
+    test_device.register_connect_failure_handler(seen.append)
+    mock_dispatcher.client.set_on_connect_failure_handler.assert_called_with(
+        test_device._on_connect_failure
+    )
+
+    test_device._on_connect_failure(4)
+    failing.assert_called_once_with(4)
+    assert seen == [4]
+
+    new_dispatcher = MagicMock(spec=AbstractMessageDispatcher)
+    test_device.wire_up_dispatcher(new_dispatcher)
+    mock_dispatcher.client.set_on_connect_failure_handler.assert_called_with(
+        None
+    )
+    new_dispatcher.client.set_on_connect_failure_handler.assert_called_once_with(
+        test_device._on_connect_failure
+    )
+
+
+def test_register_connect_failure_handler_before_wire_up_dispatcher(
+    mock_endpoint_config,
+):
+    """Handlers registered while dispatcher is None attach on wire_up_dispatcher."""
+    persistence = MagicMock()
+    persistence.get_effective_endpoint.return_value = mock_endpoint_config
+    device = Device(managers=[], persistence_manager=persistence)
+    assert device.dispatcher is None
+
+    seen = []
+    device.register_connect_failure_handler(seen.append)
+    dispatcher = MagicMock(spec=AbstractMessageDispatcher)
+    device.wire_up_dispatcher(dispatcher)
+    dispatcher.client.set_on_connect_failure_handler.assert_called_once_with(
+        device._on_connect_failure
+    )
+    device._on_connect_failure(5)
+    assert seen == [5]

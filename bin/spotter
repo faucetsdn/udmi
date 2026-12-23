@@ -194,8 +194,21 @@ if [[ "${MODE}" == "container" ]]; then
         CONTAINER_ENGINE="podman"
     fi
 
+    SPOTTER_VERSION="${SPOTTER_VERSION:-}"
+    if [[ -z "${SPOTTER_VERSION//[[:space:]]/}" ]]; then
+        SPOTTER_VERSION=""
+    fi
+    if [[ -z "${SPOTTER_VERSION}" && ! -f "${WORKSPACE_DIR}/edge/spotter/src/installed_version.txt" ]]; then
+        if git_sha=$(git -C "${WORKSPACE_DIR}" rev-parse --short=7 HEAD 2>/dev/null); then
+            SPOTTER_VERSION="$(date -u +%Y%m%d)_${git_sha}"
+        fi
+    fi
+    BUILD_ARGS=()
+    if [[ -n "${SPOTTER_VERSION}" ]]; then
+        BUILD_ARGS=(--build-arg "SPOTTER_VERSION=${SPOTTER_VERSION}")
+    fi
     echo "Building udmi-spotter:latest image with ${CONTAINER_ENGINE}..."
-    ${CONTAINER_ENGINE} build -t udmi-spotter:latest -f "${WORKSPACE_DIR}/edge/spotter/container/Dockerfile" "${WORKSPACE_DIR}"
+    ${CONTAINER_ENGINE} build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} -t udmi-spotter:latest -f "${WORKSPACE_DIR}/edge/spotter/container/Dockerfile" "${WORKSPACE_DIR}"
 
     mkdir -p "${WORKSPACE_DIR}/out/spotter"
 
