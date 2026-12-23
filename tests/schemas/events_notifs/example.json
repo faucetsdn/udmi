@@ -1,0 +1,20 @@
+{
+  "version": "1.5.7",
+  "timestamp": "2018-08-26T21:39:29.364Z",
+  "notif_id": {
+    "42a8a8f1": {
+      "point": "filter_alarm_pressure_status",
+      "current": "offnormal",
+      "previous": "normal",
+      "timestamp": "2018-08-26T21:39:28.100Z",
+      "transition": "to_offnormal",
+      "alarm": {
+        "priority": 100,
+        "notification_class": 5,
+        "event_type": "change_of_state",
+        "ack_required": true,
+        "message": "Filter differential pressure high limit exceeded"
+      }
+    }
+  }
+}

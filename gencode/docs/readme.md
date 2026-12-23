@@ -9,8 +9,8 @@
 * [**config**](config.html) - The config block controls a device's intended behavior. [Config Documentation](../../docs/messages/config.md)
 * [**control_uufi**](control_uufi.html) - Control-plane payload for UUFI actions, terminal results, progress, and error status
 * [**downloads_blobset**](downloads_blobset.html) - Sequential chunk transport for ephemeral cloud-to-device blob delivery (opaque Base64 data) framed by `config.blobset` and `state.blobset`. [Uploads and Downloads Specification](../../docs/specs/uploads_downloads.md)
-* [**events_alarmset**](events_alarmset.html) - A set of alarms reporting telemetry data. [Alarmset Events Documentation](../../docs/messages/alarmset.md#telemetry)
 * [**events_discovery**](events_discovery.html) - [Discovery result](../../docs/specs/discovery.md) with implicit discovery
+* [**events_notifs**](events_notifs.html) - A set of notification events reporting state transitions. [Notifs Events Documentation](../../docs/messages/notifs.md#telemetry)
 * [**events_pointset**](events_pointset.html) - A set of points reporting telemetry data. [Pointset Events Documentation](../../docs/messages/pointset.md#telemetry)
 * [**events_system**](events_system.html) - Used for system events such as logging. [System Event Documentation](../../docs/messages/system.md#event)
 * [**events_udmi**](events_udmi.html) - Used for udmi events such as logging.

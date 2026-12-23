@@ -1,0 +1,30 @@
+{
+  "$udmi_version": "1.5.7",
+  "title": "Notifs Config",
+  "description": "[Notifs Config Documentation](../docs/messages/notifs.md#config)",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "timestamp": {
+      "description": "RFC 3339 UTC timestamp the configuration was generated",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2019-01-17T14:02:29.364Z"]
+    },
+    "version": {
+      "description": "Version of the UDMI schema",
+      "type": "string"
+    },
+    "notif_id": {
+      "description": "Map of notification acknowledgment entries keyed by opaque notification identifier. [Notifs documentation](../docs/messages/notifs.md)",
+      "additionalProperties": false,
+      "existingJavaType": "java.util.HashMap<String, NotifNotifsConfig>",
+      "patternProperties": {
+        "^[0-9a-f]{8}$": {
+          "$ref": "file:config_notifs_notif.json#"
+        }
+      }
+    }
+  }
+}

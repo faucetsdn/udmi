@@ -100,7 +100,8 @@
         "pointset",
         "validation",
         "blobset",
-        "monitoring"
+        "monitoring",
+        "notifs"
       ]
     },
     "subType": {

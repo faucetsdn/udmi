@@ -8,6 +8,7 @@ from typing import Optional
 
 from ._base import DataModel
 from ._internal import DiscoveryEvents
+from .events_notifs import NotifsEvents
 from .events_pointset import PointsetEvents
 from .events_system import SystemEvents
 
@@ -21,3 +22,4 @@ class Events(DataModel):
     system: Optional[SystemEvents] = None
     pointset: Optional[PointsetEvents] = None
     discovery: Optional[DiscoveryEvents] = None
+    notifs: Optional[NotifsEvents] = None

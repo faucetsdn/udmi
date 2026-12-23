@@ -159,7 +159,8 @@ public class Envelope {
         POINTSET("pointset"),
         VALIDATION("validation"),
         BLOBSET("blobset"),
-        MONITORING("monitoring");
+        MONITORING("monitoring"),
+        NOTIFS("notifs");
         private final java.lang.String value;
         private final static Map<java.lang.String, Envelope.SubFolder> CONSTANTS = new HashMap<java.lang.String, Envelope.SubFolder>();
 

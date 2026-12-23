@@ -43,13 +43,23 @@ public class Events {
     @JsonProperty("discovery")
     @JsonPropertyDescription("[Discovery result](../docs/specs/discovery.md) with implicit discovery")
     public DiscoveryEvents discovery;
+    /**
+     * Notifs Events
+     * <p>
+     * A set of notification events reporting state transitions. [Notifs Events Documentation](../docs/messages/notifs.md#telemetry)
+     * 
+     */
+    @JsonProperty("notifs")
+    @JsonPropertyDescription("A set of notification events reporting state transitions. [Notifs Events Documentation](../docs/messages/notifs.md#telemetry)")
+    public NotifsEvents notifs;
 
     @Override
     public int hashCode() {
         int result = 1;
         result = ((result* 31)+((this.pointset == null)? 0 :this.pointset.hashCode()));
-        result = ((result* 31)+((this.discovery == null)? 0 :this.discovery.hashCode()));
         result = ((result* 31)+((this.system == null)? 0 :this.system.hashCode()));
+        result = ((result* 31)+((this.notifs == null)? 0 :this.notifs.hashCode()));
+        result = ((result* 31)+((this.discovery == null)? 0 :this.discovery.hashCode()));
         return result;
     }
 
@@ -62,7 +72,7 @@ public class Events {
             return false;
         }
         Events rhs = ((Events) other);
-        return ((((this.pointset == rhs.pointset)||((this.pointset!= null)&&this.pointset.equals(rhs.pointset)))&&((this.discovery == rhs.discovery)||((this.discovery!= null)&&this.discovery.equals(rhs.discovery))))&&((this.system == rhs.system)||((this.system!= null)&&this.system.equals(rhs.system))));
+        return (((((this.pointset == rhs.pointset)||((this.pointset!= null)&&this.pointset.equals(rhs.pointset)))&&((this.system == rhs.system)||((this.system!= null)&&this.system.equals(rhs.system))))&&((this.notifs == rhs.notifs)||((this.notifs!= null)&&this.notifs.equals(rhs.notifs))))&&((this.discovery == rhs.discovery)||((this.discovery!= null)&&this.discovery.equals(rhs.discovery))));
     }
 
 }

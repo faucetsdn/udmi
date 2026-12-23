@@ -8,7 +8,6 @@ ARP
 Ack
 Acks
 Agentic
-Alarmset
 Auth
 BACnet
 BACnetEngineeringUnits
@@ -88,6 +87,8 @@ Mosquitto
 NOP
 NPDU
 Nonces
+Notif
+Notifs
 OEM
 OIDC
 OOM
@@ -152,7 +153,6 @@ Writeback
 Zanzara
 acked
 addr
-alarmset
 anagement
 analytics
 api
@@ -283,6 +283,8 @@ niversal
 nmap
 nonce
 nonces
+notif
+notifs
 npm
 ns
 nterface

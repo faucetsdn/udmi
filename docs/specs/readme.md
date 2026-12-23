@@ -24,6 +24,8 @@
 - [Uploads and Downloads](uploads_downloads.md)
 - [Categories](categories.md)
 - [Log/Status Entries](entries.md)
+- [Notifications](notifs.md)
+  - [Client Flow](udmi_notifs.md)
 - [System Mode](system_mode.md)
 
 ## System Modeling

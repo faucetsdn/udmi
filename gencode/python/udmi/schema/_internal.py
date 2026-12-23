@@ -13,13 +13,13 @@ from .discovery_family import FamilyDiscovery
 from .discovery_feature import FeatureDiscovery
 from .discovery_ref import RefDiscovery
 from .entry import Entry
-from .model_alarmset import AlarmsetModel
 from .model_cloud import CloudModel
 from .model_discovery import DiscoveryModel
 from .model_externals import ExternalsModel
 from .model_features import TestingModel as TestingModel_1
 from .model_gateway import GatewayModel
 from .model_localnet import LocalnetModel
+from .model_notifs import NotifsModel
 from .model_pointset import PointsetModel
 from .model_pointset_point import PointPointsetModel
 from .model_policy import PolicyModel
@@ -84,7 +84,7 @@ class Metadata(DataModel):
     localnet: Optional[LocalnetModel] = None
     testing: Optional[TestingModel] = None
     features: Optional[TestingModel_1] = None
-    alarmset: Optional[AlarmsetModel] = None
+    notifs: Optional[NotifsModel] = None
     pointset: Optional[PointsetModel] = None
     structure: Optional[Dict[str, DiscoveryEvents]] = None
     policy: Optional[PolicyModel] = None

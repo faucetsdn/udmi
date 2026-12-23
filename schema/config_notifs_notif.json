@@ -1,0 +1,21 @@
+{
+  "$udmi_version": "1.5.7",
+  "title": "Notif Notifs Config",
+  "description": "Server acknowledgment and control configuration for a single active notification.",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "event_ack": {
+      "description": "RFC 3339 UTC transition timestamp of the most recently received notification event, acknowledging event receipt by the server.",
+      "type": "string",
+      "format": "date-time",
+      "examples": ["2018-08-26T21:39:28.100Z"]
+    },
+    "acknowledged": {
+      "description": "Indicates that the notification condition has been acknowledged by an operator (corresponding to ack_required), instructing the device to clear/remove the notification from state.",
+      "type": "boolean",
+      "examples": [true]
+    }
+  }
+}
